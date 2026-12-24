@@ -1,0 +1,86 @@
+//! Keeps coded pictures near a bit rate.
+
+/// Keeps the size of the stream near what was asked for.
+pub struct RateControl {
+    /// How many bits a picture may have on average.
+    budget: f64,
+    spent: f64,
+    count: f64,
+    /// How far off the size may be, in pictures.
+    window: f64,
+    /// Bits times the quantizer's step of recent I and P pictures.
+    size: [f64; 2],
+    qp: f64,
+}
+
+/// The step of a QP of H.264, and the other way around. Other codecs translate theirs.
+pub fn step_of(qp: f64) -> f64 {
+    0.625 * 2f64.powf(qp / 6.0)
+}
+
+pub fn qp_of(step: f64) -> f64 {
+    6.0 * (step / 0.625).max(0.001).log2()
+}
+
+impl RateControl {
+    /// For so many bits and pictures a second, and so many samples in each picture.
+    pub fn new(bit_rate: i64, rate: f64, samples: usize) -> RateControl {
+        let budget = bit_rate as f64 / rate;
+        // A guess, which the first picture corrects.
+        let per_sample = budget / samples as f64;
+        let qp = (30.0 - 5.0 * (per_sample / 0.1).log2()).clamp(12.0, 45.0);
+        RateControl { budget, spent: 0.0, count: 0.0, window: (rate * 1.5).max(10.0), size: [0.0; 2], qp }
+    }
+
+    /// How many bits the next picture should have.
+    fn target(&self, is_key: bool, gop: usize) -> f64 {
+        // What earlier pictures left over is spread over the ones to come.
+        let ahead = self.count * self.budget - self.spent;
+        let v = (self.budget + ahead / self.window).clamp(self.budget * 0.2, self.budget * 3.0);
+        // An I picture helps all that follow it.
+        v * if is_key { (gop as f64 / 5.0).clamp(1.0, 12.0) } else { 1.0 }
+    }
+
+    /// The QP for the next picture.
+    pub fn pick(&self, is_key: bool, gop: usize) -> f64 {
+        let target = self.target(is_key, gop);
+        let size = self.size[is_key as usize];
+        if size <= 0.0 {
+            return if is_key { self.qp } else { self.qp + 3.0 };
+        }
+        let q = qp_of(size / target);
+        if is_key && self.count > 0.0 {
+            return q.clamp(self.qp - 8.0, self.qp + 3.0).clamp(1.0, 51.0);
+        }
+        if self.size[0] > 0.0 && !is_key {
+            // Going down quickly would code again what didn't even move.
+            return q.clamp(self.qp - 1.0, self.qp + 3.0).clamp(1.0, 51.0);
+        }
+        q.clamp(1.0, 51.0)
+    }
+
+    /// Another QP, if a picture's size is far off. The first guess can be, and so can any after a sudden change.
+    pub fn again(&self, is_key: bool, gop: usize, qp: i32, bits: usize) -> Option<f64> {
+        let bits = bits as f64;
+        let target = self.target(is_key, gop);
+        let first = self.count == 0.0;
+        if first && bits < target * 0.6 || bits > target * if first { 1.4 } else { 4.0 } {
+            let aim = if first { target } else { target * 2.0 };
+            return Some(qp_of(bits * step_of(qp as f64) / aim));
+        }
+        None
+    }
+
+    pub fn learn(&mut self, is_key: bool, qp: i32, bits: usize) {
+        let v = bits as f64 * step_of(qp as f64);
+        let s = &mut self.size[is_key as usize];
+        *s = if *s <= 0.0 { v } else { 0.7 * *s + 0.3 * v };
+        self.spent += bits as f64;
+        self.count += 1.0;
+        if !is_key {
+            self.qp = 0.6 * self.qp + 0.4 * qp as f64;
+        } else if self.count <= 1.0 {
+            self.qp = qp as f64;
+        }
+    }
+}

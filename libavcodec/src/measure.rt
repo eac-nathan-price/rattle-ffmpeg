@@ -1,0 +1,52 @@
+//! How far blocks of pixels are apart.
+
+/// The sum of the differences between two blocks. It may stop early once it's past `limit`.
+pub fn difference(a: &[u8], at: usize, stride: usize, b: &[u8], to: usize, other: usize, w: usize, h: usize, limit: u32) -> u32 {
+    let mut sum = 0;
+    for y in 0..h {
+        let p = &a[at + y * stride..at + y * stride + w];
+        let q = &b[to + y * other..to + y * other + w];
+        let mut s = 0u32;
+        for x in 0..w {
+            s += p[x].abs_diff(q[x]) as u32;
+        }
+        sum += s;
+        if sum > limit {
+            break;
+        }
+    }
+    sum
+}
+
+/// The size of a difference after a Hadamard transform, which tells better than plain sums how much it costs to code.
+pub fn hadamard(a: &[u8], at: usize, stride: usize, b: &[u8], to: usize, other: usize, w: usize, h: usize) -> u32 {
+    let mut sum = 0u32;
+    let mut y = 0;
+    while y < h {
+        let mut x = 0;
+        while x < w {
+            let mut t = [0i32; 16];
+            for j in 0..4 {
+                let p = &a[at + (y + j) * stride + x..at + (y + j) * stride + x + 4];
+                let q = &b[to + (y + j) * other + x..to + (y + j) * other + x + 4];
+                let d0 = p[0] as i32 - q[0] as i32;
+                let d1 = p[1] as i32 - q[1] as i32;
+                let d2 = p[2] as i32 - q[2] as i32;
+                let d3 = p[3] as i32 - q[3] as i32;
+                let (s0, s1, s2, s3) = (d0 + d1, d0 - d1, d2 + d3, d2 - d3);
+                t[4 * j] = s0 + s2;
+                t[4 * j + 1] = s1 + s3;
+                t[4 * j + 2] = s0 - s2;
+                t[4 * j + 3] = s1 - s3;
+            }
+            for i in 0..4 {
+                let (s0, s1) = (t[i] + t[i + 4], t[i] - t[i + 4]);
+                let (s2, s3) = (t[i + 8] + t[i + 12], t[i + 8] - t[i + 12]);
+                sum += (s0 + s2).unsigned_abs() + (s1 + s3).unsigned_abs() + (s0 - s2).unsigned_abs() + (s1 - s3).unsigned_abs();
+            }
+            x += 4;
+        }
+        y += 4;
+    }
+    sum >> 1
+}

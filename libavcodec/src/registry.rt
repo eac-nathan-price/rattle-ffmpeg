@@ -21,6 +21,7 @@ use crate::opus::OpusDecoder;
 use crate::opusenc::OpusEncoder;
 use crate::vorbis::VorbisDecoder;
 use crate::vp8::Vp8Decoder;
+use crate::vp8enc::Vp8Encoder;
 use avutil::error::{fail, Result};
 use avutil::pixfmt::{self, PixFmt};
 use avutil::samplefmt::SampleFmt;
@@ -53,7 +54,7 @@ pub fn has_decoder(id: CodecId) -> bool {
 }
 
 pub fn has_encoder(id: CodecId) -> bool {
-    is_text(id) || has_decoder(id) && id != CodecId::Mp1 && id != CodecId::Vorbis && id != CodecId::Vp8
+    is_text(id) || has_decoder(id) && id != CodecId::Mp1 && id != CodecId::Vorbis
 }
 
 pub fn open_decoder(info: &StreamInfo) -> Result<Box<dyn Decoder>> {
@@ -85,6 +86,7 @@ pub fn open_encoder(config: &EncoderConfig) -> Result<Box<dyn Encoder>> {
         CodecId::Mp2 => Box::new(Mp2Encoder::new(config)?),
         CodecId::Mp3 => Box::new(Mp3Encoder::new(config)?),
         CodecId::Opus => Box::new(OpusEncoder::new(config)?),
+        CodecId::Vp8 => Box::new(Vp8Encoder::new(config)?),
         CodecId::H264 => Box::new(H264Encoder::new(config)?),
         CodecId::Mjpeg => Box::new(JpegEncoder::new(config)?),
         CodecId::Png => Box::new(PngEncoder::new(config)?),
@@ -101,6 +103,7 @@ pub fn open_encoder(config: &EncoderConfig) -> Result<Box<dyn Encoder>> {
 pub fn pixel_formats(id: CodecId) -> Vec<PixFmt> {
     match id {
         CodecId::H264 => vec![PixFmt::Yuv420p, PixFmt::Yuvj420p],
+        CodecId::Vp8 => vec![PixFmt::Yuv420p],
         CodecId::Mjpeg => vec![PixFmt::Yuvj420p, PixFmt::Yuvj422p, PixFmt::Yuvj444p],
         CodecId::Png => vec![PixFmt::Rgb24, PixFmt::Rgba, PixFmt::Pal8, PixFmt::Gray8, PixFmt::Ya8, PixFmt::Monob],
         CodecId::Gif => vec![PixFmt::Pal8],

@@ -1,0 +1,1036 @@
+//! Chooses how each block of VP8 is coded, and rebuilds it as a decoder will.
+
+use crate::measure::hadamard;
+use crate::motion::{Hunt, SearchPlanes, REACH};
+use crate::vp8::*;
+use avutil::frame::Plane;
+
+/// What a bit costs, in 256ths of a bit, by its odds.
+pub struct Prices {
+    of: [u32; 257],
+}
+
+impl Prices {
+    pub fn new() -> Prices {
+        let mut of = [4096; 257];
+        for i in 1..257 {
+            of[i] = (-(i as f64 / 256.0).log2() * 256.0).round() as u32;
+        }
+        Prices { of }
+    }
+
+    #[inline]
+    pub fn bit(&self, odds: u8, bit: bool) -> u32 {
+        self.of[if bit { 256 - odds as usize } else { odds as usize }]
+    }
+
+    pub fn tree(&self, tree: &[i8], odds: &[u8], leaf: usize) -> u32 {
+        let mut sum = 0;
+        walk_tree(tree, leaf, |i, bit| sum += self.bit(odds[i], bit));
+        sum
+    }
+}
+
+/// Goes from the root of a tree to a leaf. `put` gets each place in the odds, and the bit.
+pub fn walk_tree<F: FnMut(usize, bool)>(tree: &[i8], leaf: usize, mut put: F) {
+    let mut way = [0usize; 12];
+    let mut n = 0;
+    let mut at = tree.iter().position(|&v| v as i32 == -(leaf as i32)).unwrap_or(0);
+    loop {
+        way[n] = at;
+        n += 1;
+        if at < 2 {
+            break;
+        }
+        let parent = (at & !1) as i8;
+        at = tree.iter().position(|&v| v == parent).unwrap_or(0);
+    }
+    for &i in way[..n].iter().rev() {
+        put(i >> 1, i & 1 == 1);
+    }
+}
+
+/// The bits of a coefficient's size, without the one that says that it isn't the end. `put` gets places from 1 to 10
+/// in the odds, or 11 and more for fixed odds.
+pub fn walk_size<F: FnMut(usize, bool)>(v: u32, mut put: F) {
+    put(1, v > 0);
+    if v == 0 {
+        return;
+    }
+    put(2, v > 1);
+    if v == 1 {
+        return;
+    }
+    put(3, v > 4);
+    if v <= 4 {
+        put(4, v > 2);
+        if v > 2 {
+            put(5, v > 3);
+        }
+        return;
+    }
+    let (base, bits): (u32, &[u8]) = if v < 11 {
+        put(6, false);
+        put(7, v > 6);
+        if v < 7 { (5, &[159]) } else { (7, &[165, 145]) }
+    } else {
+        put(6, true);
+        put(8, v > 34);
+        if v < 35 {
+            put(9, v > 18);
+            if v < 19 { (11, &[173, 148, 140]) } else { (19, &[176, 155, 140, 135]) }
+        } else {
+            put(10, v > 66);
+            if v < 67 { (35, &[180, 157, 141, 134, 130]) } else { (67, &[254, 254, 243, 230, 196, 177, 153, 140, 133, 130, 129]) }
+        }
+    };
+    let rest = v - base;
+    for (i, &p) in bits.iter().enumerate() {
+        put(11 + p as usize, rest >> (bits.len() - 1 - i) & 1 == 1);
+    }
+}
+
+/// The bits of one direction of a movement. `put` gets the place in the odds.
+pub fn walk_part<F: FnMut(usize, bool)>(v: i32, mut put: F) {
+    let size = v.unsigned_abs();
+    if size < 8 {
+        put(0, false);
+        walk_tree(&MOVE_TREE, size as usize, |i, bit| put(2 + i, bit));
+    } else {
+        put(0, true);
+        for i in [0, 1, 2, 9, 8, 7, 6, 5, 4] {
+            put(9 + i, size >> i & 1 == 1);
+        }
+        // One bit is only written if it isn't clear from the others.
+        if size > 15 {
+            put(12, size >> 3 & 1 == 1);
+        }
+    }
+    if v != 0 {
+        put(1, v < 0);
+    }
+}
+
+/// Coefficients larger than this cost the same as this one, and then a bit.
+const SIZES: usize = 68;
+/// The furthest that a movement may differ from the one that it's coded from.
+pub const FURTHEST: i32 = 1023;
+
+/// What everything costs that depends on a frame's odds.
+pub struct Costs {
+    /// The end, and going on, for each kind, band and what came before.
+    ends: Vec<[u32; 2]>,
+    sizes: Vec<[u32; SIZES]>,
+    /// Movements down and across, from the furthest up or left on.
+    moves: [Vec<u32>; 2],
+}
+
+impl Costs {
+    pub fn new(prices: &Prices, odds: &Odds) -> Costs {
+        let mut c = Costs { ends: Vec::new(), sizes: Vec::new(), moves: [Vec::new(), Vec::new()] };
+        for kind in &odds.coefficients {
+            for band in kind {
+                for p in band {
+                    c.ends.push([prices.bit(p[0], false), prices.bit(p[0], true)]);
+                    let mut own = [0; SIZES];
+                    for (v, o) in own.iter_mut().enumerate() {
+                        let mut sum = if v > 0 { 256 } else { 0 };
+                        walk_size(v as u32, |i, bit| sum += prices.bit(if i < 11 { p[i] } else { (i - 11) as u8 }, bit));
+                        *o = sum;
+                    }
+                    c.sizes.push(own);
+                }
+            }
+        }
+        for (o, p) in c.moves.iter_mut().zip(odds.moves.iter()) {
+            for v in -FURTHEST..FURTHEST + 1 {
+                let mut sum = 0;
+                walk_part(v, |i, bit| sum += prices.bit(p[i], bit));
+                o.push(sum);
+            }
+        }
+        c
+    }
+
+    pub fn movement(&self, y: i32, x: i32) -> u32 {
+        self.moves[0][(y + FURTHEST) as usize] + self.moves[1][(x + FURTHEST) as usize]
+    }
+}
+
+/// Turns differences into frequencies, in rows.
+fn forward(d: &[i32; 16]) -> [i32; 16] {
+    let mut t = [0; 16];
+    for i in 0..4 {
+        let r = &d[4 * i..4 * i + 4];
+        let (a, b) = ((r[0] + r[3]) * 8, (r[1] + r[2]) * 8);
+        let (c, e) = ((r[1] - r[2]) * 8, (r[0] - r[3]) * 8);
+        t[4 * i] = a + b;
+        t[4 * i + 1] = (c * 2217 + e * 5352 + 14500) >> 12;
+        t[4 * i + 2] = a - b;
+        t[4 * i + 3] = (e * 2217 - c * 5352 + 7500) >> 12;
+    }
+    let mut o = [0; 16];
+    for i in 0..4 {
+        let (a, b) = (t[i] + t[12 + i], t[4 + i] + t[8 + i]);
+        let (c, e) = (t[4 + i] - t[8 + i], t[i] - t[12 + i]);
+        o[i] = (a + b + 7) >> 4;
+        o[4 + i] = ((c * 2217 + e * 5352 + 12000) >> 16) + (e != 0) as i32;
+        o[8 + i] = (a - b + 7) >> 4;
+        o[12 + i] = (e * 2217 - c * 5352 + 51000) >> 16;
+    }
+    o
+}
+
+/// The second transform, of the first coefficients of all 16 blocks.
+fn fold(d: &[i32; 16]) -> [i32; 16] {
+    let mut t = [0; 16];
+    for i in 0..4 {
+        let r = &d[4 * i..4 * i + 4];
+        let (a, b) = (r[0] + r[3], r[1] + r[2]);
+        let (c, e) = (r[1] - r[2], r[0] - r[3]);
+        t[4 * i] = a + b;
+        t[4 * i + 1] = e + c;
+        t[4 * i + 2] = a - b;
+        t[4 * i + 3] = e - c;
+    }
+    let mut o = [0; 16];
+    for i in 0..4 {
+        let (a, b) = (t[i] + t[12 + i], t[4 + i] + t[8 + i]);
+        let (c, e) = (t[4 + i] - t[8 + i], t[i] - t[12 + i]);
+        for (k, v) in [a + b, e + c, a - b, e - c].iter().enumerate() {
+            o[4 * k + i] = (*v + (*v > 0) as i32) >> 1;
+        }
+    }
+    o
+}
+
+fn differences(src: &Plane, to: &Plane, x: usize, y: usize) -> [i32; 16] {
+    let mut o = [0; 16];
+    for i in 0..4 {
+        let a = &src.bytes[(y + i) * src.stride + x..(y + i) * src.stride + x + 4];
+        let b = &to.bytes[(y + i) * to.stride + x..(y + i) * to.stride + x + 4];
+        for k in 0..4 {
+            o[4 * i + k] = a[k] as i32 - b[k] as i32;
+        }
+    }
+    o
+}
+
+fn squares(src: &Plane, to: &Plane, x: usize, y: usize, n: usize) -> u32 {
+    let mut sum = 0;
+    for i in 0..n {
+        let a = &src.bytes[(y + i) * src.stride + x..(y + i) * src.stride + x + n];
+        let b = &to.bytes[(y + i) * to.stride + x..(y + i) * to.stride + x + n];
+        for (p, q) in a.iter().zip(b.iter()) {
+            let d = p.abs_diff(*q) as u32;
+            sum += d * d;
+        }
+    }
+    sum
+}
+
+/// One way to code a block, and what comes of it.
+#[derive(Clone)]
+pub struct Choice {
+    pub block: Block,
+    pub parts: [Move; 16],
+    pub shape: usize,
+    /// How the small blocks are predicted.
+    pub modes: [u8; 16],
+    /// In the order that they're written: 16 of luma, 4 of each color, and the second layer.
+    pub levels: [[i32; 16]; 25],
+    pub ends: [usize; 25],
+    /// Which blocks at the lower and the right edge have coefficients.
+    up: [u8; 9],
+    left: [u8; 9],
+    pixels: [u8; 384],
+    /// Squared error, and bits by their worth.
+    pub cost: f32,
+}
+
+impl Choice {
+    fn new() -> Choice {
+        Choice {
+            block: OUTSIDE,
+            parts: [STILL; 16],
+            shape: 0,
+            modes: [0; 16],
+            levels: [[0; 16]; 25],
+            ends: [0; 25],
+            up: [0; 9],
+            left: [0; 9],
+            pixels: [0; 384],
+            cost: f32::MAX,
+        }
+    }
+}
+
+/// An earlier picture that blocks can come from.
+pub struct Reference {
+    pub planes: [Plane; 3],
+    pub search: SearchPlanes,
+}
+
+/// The odds that only one frame has.
+#[derive(Clone, Copy)]
+pub struct FrameOdds {
+    pub bare: u8,
+    pub inter: u8,
+    pub last: u8,
+    pub golden: u8,
+}
+
+pub struct Picker<'a> {
+    pub src: &'a [Plane; 3],
+    pub key: bool,
+    /// The last frame and the golden one, if they are of use.
+    pub references: [Option<&'a Reference>; 2],
+    pub prices: &'a Prices,
+    pub costs: Costs,
+    pub odds: &'a Odds,
+    pub frame: FrameOdds,
+    pub steps: Steps,
+    /// What a 256th of a bit is worth in squared error, and what a bit is in plain differences.
+    pub worth: f32,
+    pub plain: f32,
+    pub effort: u32,
+    pub columns: usize,
+    pub rows: usize,
+    pub to: [Plane; 3],
+    /// One more column at the left and at the right, and a row above.
+    pub blocks: Vec<Block>,
+    pub parts: Vec<[Move; 16]>,
+    pub modes: Vec<[u8; 16]>,
+    pub shapes: Vec<u8>,
+    above: Vec<[u8; 9]>,
+    left: [u8; 9],
+    patch: Patch,
+    /// Every bit of the coefficients: twice the place in the odds, or 1056 and the odds themselves, and the bit.
+    pub tokens: Vec<u16>,
+    pub intra: usize,
+}
+
+const NOT_TURNED: [bool; 4] = [false; 4];
+
+impl<'a> Picker<'a> {
+    pub fn new(
+        src: &'a [Plane; 3],
+        references: [Option<&'a Reference>; 2],
+        prices: &'a Prices,
+        odds: &'a Odds,
+        frame: FrameOdds,
+        q: i32,
+        effort: u32,
+    ) -> Picker<'a> {
+        let (w, h) = (src[0].width, src[0].height);
+        let (columns, rows) = (w / 16, h / 16);
+        let count = (columns + 2) * (rows + 1);
+        let steps = Steps::new(q, &[0; 5]);
+        let step = steps.luma[1] as f32;
+        let worth = 0.03 * step * step;
+        Picker {
+            src,
+            key: references[0].is_none(),
+            references,
+            prices,
+            costs: Costs::new(prices, odds),
+            odds,
+            frame,
+            steps,
+            worth: worth / 256.0,
+            plain: worth.sqrt(),
+            effort,
+            columns,
+            rows,
+            to: [Plane::new(w, h, 0), Plane::new(w / 2, h / 2, 0), Plane::new(w / 2, h / 2, 0)],
+            blocks: vec![OUTSIDE; count],
+            parts: vec![[STILL; 16]; count],
+            modes: vec![[0; 16]; count],
+            shapes: vec![0; count],
+            above: vec![[0; 9]; columns],
+            left: [0; 9],
+            patch: Patch::new(),
+            tokens: Vec::new(),
+            intra: 0,
+        }
+    }
+
+    pub fn place(&self, x: usize, y: usize) -> usize {
+        (y + 1) * (self.columns + 2) + x + 1
+    }
+
+    pub fn run(&mut self) {
+        for y in 0..self.rows {
+            self.left = [0; 9];
+            for x in 0..self.columns {
+                let c = self.choose(x, y);
+                self.keep(x, y, &c);
+            }
+        }
+    }
+
+    /// Finds the levels for a block's coefficients that cost the least, and gives where they end and their bits.
+    fn settle(&self, c: &[i32; 16], kind: usize, before: usize, first: usize, steps: [i32; 2], out: &mut [i32; 16]) -> (usize, u32) {
+        *out = [0; 16];
+        let row = |i: usize, before: usize| 24 * kind + 3 * BANDS[i] as usize + before;
+        let mut last = first;
+        for i in first..16 {
+            let step = steps[(i > 0) as usize];
+            if c[ZIGZAG[i] as usize].abs() * 16 > step * 9 {
+                last = i + 1;
+            }
+        }
+        let nothing = self.costs.ends[row(first, before)][0];
+        if last == first {
+            return (first, nothing);
+        }
+        // An error in the second layer is spread over four times as many pixels, at a quarter of the size.
+        let scale = if kind == 1 { 1.0 / 16.0 } else { 0.25 };
+        const NEVER: f32 = 1e30;
+        // What the cheapest way costs that has a zero, a one or more at the place before.
+        let mut costs = [NEVER; 3];
+        let mut bits = [0u32; 3];
+        let mut ways = [[(0u8, 0i32); 3]; 16];
+        let mut rest = [0f32; 17];
+        for i in (first..16).rev() {
+            let v = c[ZIGZAG[i] as usize] as f32;
+            rest[i] = rest[i + 1] + v * v * scale;
+        }
+        let mut best = (rest[first] + self.worth * nothing as f32, first, 0usize, nothing);
+        for i in first..last {
+            let v = c[ZIGZAG[i] as usize];
+            let size = v.abs();
+            let step = steps[(i > 0) as usize];
+            let low = (size / step).min(2047);
+            let high = if (size - low * step) * 3 > step && low < 2047 { low + 1 } else { low };
+            let mut next = [NEVER; 3];
+            let mut sums = [0u32; 3];
+            for from in 0..3 {
+                let start = i == first;
+                if start && from != 0 || !start && costs[from] >= NEVER {
+                    continue;
+                }
+                let r = row(i, if start { before } else { from });
+                let (base, sum) = if start { (0.0, 0) } else { (costs[from], bits[from]) };
+                let more = if start || from > 0 { self.costs.ends[r][1] } else { 0 };
+                let sizes = &self.costs.sizes[r];
+                let mut tried = -1;
+                for l in [high, low, if low == 1 { 0 } else { low }] {
+                    if l == tried {
+                        continue;
+                    }
+                    tried = l;
+                    let e = (size - l * step) as f32;
+                    let b = more + sizes[(l as usize).min(SIZES - 1)];
+                    let cost = base + e * e * scale + self.worth * b as f32;
+                    let to = l.min(2) as usize;
+                    if cost < next[to] {
+                        next[to] = cost;
+                        sums[to] = sum + b;
+                        ways[i][to] = (from as u8, l);
+                    }
+                }
+            }
+            costs = next;
+            bits = sums;
+            for s in 1..3 {
+                if costs[s] < NEVER {
+                    let end = if i < 15 { self.costs.ends[row(i + 1, s)][0] } else { 0 };
+                    let cost = costs[s] + rest[i + 1] + self.worth * end as f32;
+                    if cost < best.0 {
+                        best = (cost, i + 1, s, bits[s] + end);
+                    }
+                }
+            }
+        }
+        let mut s = best.2;
+        for i in (first..best.1).rev() {
+            let (from, l) = ways[i][s];
+            out[i] = if c[ZIGZAG[i] as usize] < 0 { -l } else { l };
+            s = from as usize;
+        }
+        (best.1, best.3)
+    }
+
+    /// What it takes to say how the block is predicted, in 256ths of a bit.
+    fn mode_bits(&self, x: usize, y: usize, c: &Choice, around: &[Around; 2]) -> u32 {
+        let p = self.prices;
+        let b = &c.block;
+        if self.key {
+            let mut sum = p.tree(&KEY_MODE_TREE, &KEY_MODE_ODDS, b.mode as usize);
+            sum += p.tree(&CHROMA_TREE, &KEY_CHROMA_ODDS, b.chroma as usize);
+            return sum;
+        }
+        if b.from == 0 {
+            let mut sum = p.bit(self.frame.inter, false);
+            sum += p.tree(&MODE_TREE, &self.odds.modes, b.mode as usize);
+            sum += p.tree(&CHROMA_TREE, &self.odds.chroma, b.chroma as usize);
+            return sum;
+        }
+        let a = &around[b.from as usize - 1];
+        let mut sum = self.from_bits(b.from) + self.near_bits(a, b.mode);
+        if b.mode == NEW {
+            sum += self.costs.movement(b.movement.y - a.near[0].y, b.movement.x - a.near[0].x);
+        }
+        if b.mode == SPLIT {
+            let at = self.place(x, y);
+            sum += [p.bit(110, true) + p.bit(111, true) + p.bit(150, false), p.bit(110, true) + p.bit(111, true) + p.bit(150, true)]
+                .get(c.shape)
+                .copied()
+                .unwrap_or(if c.shape == 2 { p.bit(110, true) + p.bit(111, false) } else { p.bit(110, false) });
+            for k in 0..[2, 2, 4, 16][c.shape] {
+                let i = first_of(c.shape, k);
+                let (left, up) = self.beside(at, &c.parts, i);
+                sum += self.part_bits(c.parts[i], left, up, a.near[0]);
+            }
+        }
+        sum
+    }
+
+    fn from_bits(&self, from: u8) -> u32 {
+        let p = self.prices;
+        p.bit(self.frame.inter, true)
+            + if from == 1 { p.bit(self.frame.last, false) } else { p.bit(self.frame.last, true) + p.bit(self.frame.golden, from == 3) }
+    }
+
+    fn near_bits(&self, a: &Around, mode: u8) -> u32 {
+        let mut sum = 0;
+        for i in 0..4 {
+            let on = mode > ZERO + i as u8;
+            sum += self.prices.bit(NEAR_ODDS[a.count[i]][i], on);
+            if !on {
+                break;
+            }
+        }
+        sum
+    }
+
+    /// The movements to the left of and above a part.
+    pub fn beside(&self, at: usize, own: &[Move; 16], i: usize) -> (Move, Move) {
+        let left = if i % 4 == 0 { self.parts[at - 1][i + 3] } else { own[i - 1] };
+        let up = if i < 4 { self.parts[at - self.columns - 2][i + 12] } else { own[i - 4] };
+        (left, up)
+    }
+
+    fn part_bits(&self, m: Move, left: Move, up: Move, base: Move) -> u32 {
+        let odds = &SPLIT_ODDS[split_kind(left, up)];
+        let p = self.prices;
+        if m == left {
+            return p.bit(odds[0], false);
+        }
+        if m == up {
+            return p.bit(odds[0], true) + p.bit(odds[1], false);
+        }
+        let sum = p.bit(odds[0], true) + p.bit(odds[1], true);
+        if m == STILL {
+            return sum + p.bit(odds[2], false);
+        }
+        sum + p.bit(odds[2], true) + self.costs.movement(m.y - base.y, m.x - base.x)
+    }
+
+    /// Codes a block in the way that `c` has, and fills in what comes of it.
+    fn attempt(&mut self, x: usize, y: usize, c: &mut Choice, around: &[Around; 2]) {
+        let b = c.block;
+        let (px, py) = (16 * x, 16 * y);
+        let src = self.src;
+        let steps = self.steps;
+        c.up = self.above[x];
+        c.left = self.left;
+        let mut bits = 0;
+        if b.from == 0 {
+            if b.mode != SMALL {
+                predict_square(&mut self.to[0], px, py, 16, b.mode);
+            }
+            predict_square(&mut self.to[1], px / 2, py / 2, 8, b.chroma);
+            predict_square(&mut self.to[2], px / 2, py / 2, 8, b.chroma);
+        } else if let Some(r) = self.references[b.from as usize - 1] {
+            find_block(&b, &c.parts, &r.planes, &mut self.to, (px, py), 0, &mut self.patch);
+        }
+        // Leaving out all coefficients is worth a look if the prediction is good.
+        let mut plain = 0;
+        let mut any = false;
+        if b.from > 0 {
+            plain = self.error(px, py);
+        }
+        let layered = b.mode != SMALL && b.mode != SPLIT;
+        if b.mode == SMALL {
+            bits += self.attempt_small(x, y, c);
+            any = c.ends[..16].iter().any(|&e| e > 0);
+        } else {
+            let mut all = [[0; 16]; 16];
+            for (i, o) in all.iter_mut().enumerate() {
+                *o = forward(&differences(&src[0], &self.to[0], px + 4 * (i % 4), py + 4 * (i / 4)));
+            }
+            let mut firsts = [0; 16];
+            let first = layered as usize;
+            if layered {
+                for i in 0..16 {
+                    firsts[i] = all[i][0];
+                }
+                let second = fold(&firsts);
+                let (end, n) = self.settle(&second, 1, (c.up[8] + c.left[8]) as usize, 0, steps.second, &mut c.levels[24]);
+                bits += n;
+                c.ends[24] = end;
+                c.up[8] = (end > 0) as u8;
+                c.left[8] = c.up[8];
+                any |= end > 0;
+                firsts = unfold(&spread(&c.levels[24], steps.second));
+            }
+            for i in 0..16 {
+                let (u, l) = (i % 4, i / 4);
+                let kind = if layered { 0 } else { 3 };
+                let (end, n) = self.settle(&all[i], kind, (c.up[u] + c.left[l]) as usize, first, steps.luma, &mut c.levels[i]);
+                bits += n;
+                c.ends[i] = end;
+                c.up[u] = (end > first) as u8;
+                c.left[l] = c.up[u];
+                any |= end > first;
+                let mut back = spread(&c.levels[i], steps.luma);
+                if layered {
+                    back[0] = firsts[i];
+                }
+                if end > first || back[0] != 0 {
+                    add_transform(&back, &mut self.to[0], px + 4 * u, py + 4 * l);
+                }
+            }
+        }
+        for i in 16..24 {
+            let p = i / 4 - 3;
+            let k = i % 4;
+            let (sx, sy) = (px / 2 + 4 * (k % 2), py / 2 + 4 * (k / 2));
+            let base = 4 + 2 * (p - 1);
+            let (u, l) = (base + k % 2, base + k / 2);
+            let d = forward(&differences(&src[p], &self.to[p], sx, sy));
+            let (end, n) = self.settle(&d, 2, (c.up[u] + c.left[l]) as usize, 0, steps.chroma, &mut c.levels[i]);
+            bits += n;
+            c.ends[i] = end;
+            c.up[u] = (end > 0) as u8;
+            c.left[l] = c.up[u];
+            if end > 0 {
+                any = true;
+                add_transform(&spread(&c.levels[i], steps.chroma), &mut self.to[p], sx, sy);
+            }
+        }
+        let modes = self.mode_bits(x, y, c, around);
+        let bare = modes + self.prices.bit(self.frame.bare, true);
+        c.block.bare = !any;
+        if any {
+            let all = modes + bits + self.prices.bit(self.frame.bare, false);
+            c.cost = self.error(px, py) as f32 + self.worth * all as f32;
+            let without = plain as f32 + self.worth * bare as f32;
+            if b.from > 0 && without <= c.cost {
+                find_again(self.references[b.from as usize - 1], &b, &c.parts, &mut self.to, (px, py), &mut self.patch);
+                c.block.bare = true;
+            }
+        }
+        if c.block.bare {
+            c.cost = self.error(px, py) as f32 + self.worth * bare as f32;
+            let n = if layered { 9 } else { 8 };
+            c.up = self.above[x];
+            c.left = self.left;
+            c.up[..n].fill(0);
+            c.left[..n].fill(0);
+        }
+        self.save(px, py, &mut c.pixels);
+    }
+
+    /// Chooses the modes of the small blocks one by one, as each builds on the ones before.
+    fn attempt_small(&mut self, x: usize, y: usize, c: &mut Choice) -> u32 {
+        let src = &self.src[0];
+        let at = self.place(x, y);
+        let beyond = beyond(&self.to[0], x, y, self.columns);
+        let mut bits = 0;
+        for i in 0..16 {
+            let (sx, sy) = (16 * x + 4 * (i % 4), 16 * y + 4 * (i / 4));
+            let e = edges(&self.to[0], sx, sy, i, &beyond);
+            let odds = if self.key {
+                let up = if i < 4 { self.modes[at - self.columns - 2][i + 12] } else { c.modes[i - 4] };
+                let left = if i % 4 == 0 { self.modes[at - 1][i + 3] } else { c.modes[i - 1] };
+                &crate::vp8tab::KEY_SMALL_MODES[up as usize][left as usize]
+            } else {
+                &SMALL_ODDS
+            };
+            let mut best = (f32::MAX, 0, 0, [0u8; 16]);
+            let mut o = [0u8; 16];
+            for mode in 0..10u8 {
+                let n = self.prices.tree(&SMALL_TREE, odds, mode as usize);
+                predict_small(mode, &e, &mut o);
+                let v = hadamard(&src.bytes, sy * src.stride + sx, src.stride, &o, 0, 4, 4, 4);
+                let cost = v as f32 + self.plain * n as f32 / 256.0;
+                if cost < best.0 {
+                    best = (cost, mode, n, o);
+                }
+            }
+            c.modes[i] = best.1;
+            bits += best.2;
+            let to = &mut self.to[0];
+            for k in 0..4 {
+                let row = (sy + k) * to.stride + sx;
+                to.bytes[row..row + 4].copy_from_slice(&best.3[4 * k..4 * k + 4]);
+            }
+            let d = forward(&differences(src, to, sx, sy));
+            let (u, l) = (i % 4, i / 4);
+            let steps = self.steps.luma;
+            let (end, n) = self.settle(&d, 3, (c.up[u] + c.left[l]) as usize, 0, steps, &mut c.levels[i]);
+            bits += n;
+            c.ends[i] = end;
+            c.up[u] = (end > 0) as u8;
+            c.left[l] = c.up[u];
+            if end > 0 {
+                add_transform(&spread(&c.levels[i], steps), &mut self.to[0], sx, sy);
+            }
+        }
+        bits
+    }
+
+    fn error(&self, px: usize, py: usize) -> u32 {
+        squares(&self.src[0], &self.to[0], px, py, 16)
+            + squares(&self.src[1], &self.to[1], px / 2, py / 2, 8)
+            + squares(&self.src[2], &self.to[2], px / 2, py / 2, 8)
+    }
+
+    fn save(&self, px: usize, py: usize, o: &mut [u8; 384]) {
+        let mut at = 0;
+        for (i, p) in self.to.iter().enumerate() {
+            let (x, y, n) = if i == 0 { (px, py, 16) } else { (px / 2, py / 2, 8) };
+            for k in 0..n {
+                let row = (y + k) * p.stride + x;
+                o[at..at + n].copy_from_slice(&p.bytes[row..row + n]);
+                at += n;
+            }
+        }
+    }
+
+    fn choose(&mut self, x: usize, y: usize) -> Choice {
+        let none = Around { near: [STILL; 4], count: [0; 4] };
+        let mut around = [none, Around { near: [STILL; 4], count: [0; 4] }];
+        let mut best = Choice::new();
+        let mut bound = u32::MAX;
+        if !self.key {
+            for (i, a) in around.iter_mut().enumerate() {
+                *a = Around::new(&self.blocks, self.columns + 2, (x, y), self.rows, &NOT_TURNED, i as u8 + 1);
+            }
+            bound = self.choose_moving(x, y, &around, &mut best);
+            // What didn't change needs no more looks.
+            if best.block.bare && best.block.mode == ZERO && best.cost < self.worth * 256.0 * 64.0 {
+                return best;
+            }
+        }
+        self.choose_still(x, y, &around, bound, &mut best);
+        best
+    }
+
+    /// Tries the ways to predict from the pixels around it.
+    fn choose_still(&mut self, x: usize, y: usize, around: &[Around; 2], bound: u32, best: &mut Choice) {
+        let (px, py) = (16 * x, 16 * y);
+        let src = self.src;
+        let measure = |p: usize, to: &Plane, n: usize| {
+            let (x, y) = if p == 0 { (px, py) } else { (px / 2, py / 2) };
+            hadamard(&src[p].bytes, y * src[p].stride + x, src[p].stride, &to.bytes, y * to.stride + x, to.stride, n, n)
+        };
+        let (tree, odds, chroma): (&[i8], &[u8], &[u8]) = if self.key {
+            (&KEY_MODE_TREE, &KEY_MODE_ODDS, &KEY_CHROMA_ODDS)
+        } else {
+            (&MODE_TREE, &self.odds.modes, &self.odds.chroma)
+        };
+        let mut luma = (f32::MAX, DC);
+        for mode in [DC, VERTICAL, HORIZONTAL, SLOPE] {
+            predict_square(&mut self.to[0], px, py, 16, mode);
+            let cost = measure(0, &self.to[0], 16) as f32 + self.plain * self.prices.tree(tree, odds, mode as usize) as f32 / 256.0;
+            if cost < luma.0 {
+                luma = (cost, mode);
+            }
+        }
+        // Where movement tells much more, the rest isn't worth the time.
+        if bound != u32::MAX && luma.0 * 0.6 > bound as f32 && best.block.mode != SMALL {
+            return;
+        }
+        let mut color = (f32::MAX, DC);
+        for mode in [DC, VERTICAL, HORIZONTAL, SLOPE] {
+            let mut cost = self.plain * self.prices.tree(&CHROMA_TREE, chroma, mode as usize) as f32 / 256.0;
+            for p in 1..3 {
+                predict_square(&mut self.to[p], px / 2, py / 2, 8, mode);
+                cost += measure(p, &self.to[p], 8) as f32;
+            }
+            if cost < color.0 {
+                color = (cost, mode);
+            }
+        }
+        for mode in [luma.1, SMALL] {
+            let mut c = Choice::new();
+            c.block.mode = mode;
+            c.block.chroma = color.1;
+            if mode != SMALL {
+                c.modes.fill([0, 2, 3, 1][mode as usize]);
+            }
+            self.attempt(x, y, &mut c, around);
+            if c.cost < best.cost {
+                *best = c;
+            }
+        }
+    }
+
+    /// Tries the ways to predict from earlier frames. It gives how far the best is from the block.
+    fn choose_moving(&mut self, x: usize, y: usize, around: &[Around; 2], best: &mut Choice) -> u32 {
+        let src = &self.src[0];
+        let (px, py) = (16 * x, 16 * y);
+        let at = self.place(x, y);
+        let right = (self.columns - 1 - x) as i32 * 16 + REACH;
+        let bottom = (self.rows - 1 - y) as i32 * 16 + REACH;
+        let reaches = |mv: [i16; 2]| {
+            let (mx, my) = (mv[0] as i32 >> 2, mv[1] as i32 >> 2);
+            mx >= -(px as i32) - REACH && mx < right && my >= -(py as i32) - REACH && my < bottom
+        };
+        let plain = self.plain / 256.0;
+        let mut least = (u32::MAX, 0u8, ZERO, STILL);
+        let mut second = (u32::MAX, 0u8, ZERO, STILL);
+        let mut whole = [STILL; 2];
+        for (i, a) in around.iter().enumerate() {
+            let r = match self.references[i] {
+                Some(r) => r,
+                None => continue,
+            };
+            let from = i as u8 + 1;
+            let base = a.near[0];
+            let start = src_hunt(src, (px, py), (16, 16), self.effort);
+            let mut o = [0u8; 256];
+            let mut offer = |v: u32, mode: u8, m: Move| {
+                if v < least.0 {
+                    second = least;
+                    least = (v, from, mode, m);
+                } else if v < second.0 {
+                    second = (v, from, mode, m);
+                }
+            };
+            for (mode, m) in [(ZERO, STILL), (NEAREST, a.near[1]), (NEAR, a.near[2])] {
+                if mode != ZERO && m == STILL || !reaches([m.x as i16, m.y as i16]) {
+                    continue;
+                }
+                r.search.block(px as i32 * 4 + m.x, py as i32 * 4 + m.y, 16, 16, &mut o);
+                let v = hadamard(&src.bytes, start.at, src.stride, &o, 0, 16, 16, 16);
+                offer(v + (plain * (self.from_bits(from) + self.near_bits(a, mode)) as f32) as u32, mode, m);
+            }
+            let price = |mv: [i16; 2]| {
+                let (dy, dx) = (mv[1] as i32 - base.y, mv[0] as i32 - base.x);
+                if dy.abs() > FURTHEST || dx.abs() > FURTHEST { 1 << 24 } else { (plain * self.costs.movement(dy, dx) as f32) as u32 }
+            };
+            let mut starts = vec![[base.x as i16, base.y as i16], vector(a.near[1]), vector(a.near[2])];
+            for place in [at - 1, at - self.columns - 2, at - self.columns - 1] {
+                starts.push(vector(self.blocks[place].movement));
+            }
+            if i == 1 {
+                starts.push(vector(whole[0]));
+            }
+            let (mv, v) = r.search.search(&start, [base.x as i16, base.y as i16], &starts, &price, &reaches);
+            whole[i] = Move { y: mv[1] as i32, x: mv[0] as i32 };
+            if v < 1 << 24 && whole[i] != a.near[1] && whole[i] != a.near[2] && whole[i] != STILL {
+                offer(v + (plain * (self.from_bits(from) + self.near_bits(a, NEW)) as f32) as u32, NEW, whole[i]);
+            }
+        }
+        for (n, o) in [least, second].iter().enumerate() {
+            if o.0 == u32::MAX || n == 1 && (self.effort == 0 || o.0 > least.0 + least.0 / 8) {
+                continue;
+            }
+            let mut c = Choice::new();
+            c.block.from = o.1;
+            c.block.mode = o.2;
+            c.block.movement = o.3;
+            c.parts = [o.3; 16];
+            self.attempt(x, y, &mut c, around);
+            if c.cost < best.cost {
+                *best = c;
+            }
+        }
+        if self.effort > 0 && !best.block.bare && least.0 as f32 > 24.0 * self.plain {
+            self.choose_split(x, y, around, whole, &reaches, best);
+        }
+        least.0
+    }
+
+    /// Tries to move the block's quarters or halves on their own.
+    fn choose_split<R: Fn([i16; 2]) -> bool>(
+        &mut self,
+        x: usize,
+        y: usize,
+        around: &[Around; 2],
+        whole: [Move; 2],
+        reaches: &R,
+        best: &mut Choice,
+    ) {
+        let src = &self.src[0];
+        let (px, py) = (16 * x, 16 * y);
+        let at = self.place(x, y);
+        let from = best.block.from;
+        let r = match self.references[from as usize - 1] {
+            Some(r) => r,
+            None => return,
+        };
+        let base = around[from as usize - 1].near[0];
+        let plain = self.plain / 256.0;
+        let mut found = [STILL; 4];
+        let mut o = [0u8; 256];
+        for shape in [2usize, 0, 1] {
+            let mut own = [STILL; 16];
+            for k in 0..[2, 2, 4][shape] {
+                let i = first_of(shape, k);
+                let (sx, sy) = (px + 4 * (i % 4), py + 4 * (i / 4));
+                let size = [(16, 8), (8, 16), (8, 8)][shape];
+                let (left, up) = self.beside(at, &own, i);
+                let price = |mv: [i16; 2]| {
+                    let m = Move { y: mv[1] as i32, x: mv[0] as i32 };
+                    if m != left && m != up && m != STILL && ((m.y - base.y).abs() > FURTHEST || (m.x - base.x).abs() > FURTHEST) {
+                        1 << 24
+                    } else {
+                        (plain * self.part_bits(m, left, up, base) as f32) as u32
+                    }
+                };
+                let hunt = src_hunt(src, (sx, sy), size, self.effort);
+                let mut least = (u32::MAX, STILL);
+                let mut tries = vec![whole[from as usize - 1], left, up, STILL];
+                if shape == 2 {
+                    let starts = [vector(whole[from as usize - 1]), vector(left), vector(up)];
+                    let (mv, v) = r.search.search(&hunt, vector(base), &starts, &price, &reaches);
+                    least = (v, Move { y: mv[1] as i32, x: mv[0] as i32 });
+                } else {
+                    let other = if shape == 0 { k * 2 + 1 } else { k + 2 };
+                    tries.push(found[if shape == 0 { k * 2 } else { k }]);
+                    tries.push(found[other]);
+                }
+                for m in tries {
+                    if !reaches(vector(m)) {
+                        continue;
+                    }
+                    r.search.block(sx as i32 * 4 + m.x, sy as i32 * 4 + m.y, size.0, size.1, &mut o);
+                    let v = price(vector(m)) + hadamard(&src.bytes, hunt.at, src.stride, &o, 0, 16, size.0, size.1);
+                    if v < least.0 {
+                        least = (v, m);
+                    }
+                }
+                if least.0 >= 1 << 24 {
+                    return;
+                }
+                if shape == 2 {
+                    found[k] = least.1;
+                }
+                for (i, v) in own.iter_mut().enumerate() {
+                    if owner(shape, i) == k {
+                        *v = least.1;
+                    }
+                }
+            }
+            if own.iter().all(|m| *m == own[0]) {
+                continue;
+            }
+            let mut c = Choice::new();
+            c.block.from = from;
+            c.block.mode = SPLIT;
+            c.block.movement = own[15];
+            c.parts = own;
+            c.shape = shape;
+            self.attempt(x, y, &mut c, around);
+            if c.cost < best.cost {
+                *best = c;
+            }
+        }
+    }
+
+    /// Takes a choice: puts it into the picture, and writes its coefficients.
+    fn keep(&mut self, x: usize, y: usize, c: &Choice) {
+        let at = self.place(x, y);
+        let (px, py) = (16 * x, 16 * y);
+        let mut from = 0;
+        for (i, p) in self.to.iter_mut().enumerate() {
+            let (x, y, n) = if i == 0 { (px, py, 16) } else { (px / 2, py / 2, 8) };
+            for k in 0..n {
+                let row = (y + k) * p.stride + x;
+                p.bytes[row..row + n].copy_from_slice(&c.pixels[from..from + n]);
+                from += n;
+            }
+        }
+        self.blocks[at] = c.block;
+        self.parts[at] = c.parts;
+        self.modes[at] = c.modes;
+        self.shapes[at] = c.shape as u8;
+        self.intra += (c.block.from == 0) as usize;
+        if !c.block.bare {
+            let layered = c.block.mode != SMALL && c.block.mode != SPLIT;
+            let mut up = self.above[x];
+            let mut left = self.left;
+            if layered {
+                self.write(1, (up[8] + left[8]) as usize, 0, &c.levels[24], c.ends[24]);
+            }
+            for i in 0..24 {
+                let (u, l, kind, first) = if i < 16 {
+                    (i % 4, i / 4, if layered { 0 } else { 3 }, layered as usize)
+                } else {
+                    let base = if i < 20 { 4 } else { 6 };
+                    (base + i % 2, base + i % 4 / 2, 2, 0)
+                };
+                self.write(kind, (up[u] + left[l]) as usize, first, &c.levels[i], c.ends[i]);
+                up[u] = (c.ends[i] > first) as u8;
+                left[l] = up[u];
+            }
+        }
+        self.above[x] = c.up;
+        self.left = c.left;
+    }
+
+    fn write(&mut self, kind: usize, before: usize, first: usize, levels: &[i32; 16], end: usize) {
+        let tokens = &mut self.tokens;
+        let row = |i: usize, before: usize| 11 * (24 * kind + 3 * BANDS[i] as usize + before);
+        let mut before = before;
+        let mut check = true;
+        for i in first..end {
+            let base = row(i, before);
+            if check {
+                tokens.push((2 * base + 1) as u16);
+            }
+            let size = levels[i].unsigned_abs();
+            walk_size(size, |k, bit| {
+                let place = if k < 11 { base + k } else { COEFFICIENT_ODDS + k - 11 };
+                tokens.push((2 * place + bit as usize) as u16);
+            });
+            if size > 0 {
+                tokens.push((2 * (COEFFICIENT_ODDS + 128) + (levels[i] < 0) as usize) as u16);
+            }
+            check = size > 0;
+            before = size.min(2) as usize;
+        }
+        if end < 16 {
+            tokens.push((2 * row(end, before)) as u16);
+        }
+    }
+}
+
+/// How many odds the coefficients have.
+pub const COEFFICIENT_ODDS: usize = 4 * 8 * 3 * 11;
+
+fn vector(m: Move) -> [i16; 2] {
+    [m.x as i16, m.y as i16]
+}
+
+fn src_hunt<'a>(src: &'a Plane, place: (usize, usize), size: (usize, usize), effort: u32) -> Hunt<'a> {
+    Hunt {
+        src: &src.bytes,
+        at: place.1 * src.stride + place.0,
+        stride: src.stride,
+        place: (place.0 as i32, place.1 as i32),
+        size,
+        effort,
+    }
+}
+
+fn find_again(r: Option<&Reference>, b: &Block, parts: &[Move; 16], to: &mut [Plane; 3], place: (usize, usize), patch: &mut Patch) {
+    if let Some(r) = r {
+        find_block(b, parts, &r.planes, to, place, 0, patch);
+    }
+}
+
+/// Levels in the order that they're written, times their steps and in rows.
+fn spread(levels: &[i32; 16], steps: [i32; 2]) -> [i32; 16] {
+    let mut o = [0; 16];
+    for (i, &l) in levels.iter().enumerate() {
+        o[ZIGZAG[i] as usize] = l * steps[(i > 0) as usize];
+    }
+    o
+}

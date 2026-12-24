@@ -4,9 +4,11 @@ use crate::codec::{Encoder, EncoderConfig};
 use crate::h264common::*;
 use crate::h264filter::{filter_picture, FilterRule};
 use crate::h264par::{Pps, SliceKind};
-use crate::h264pick::{Picker, SearchPlanes};
+use crate::h264pick::Picker;
 use crate::h264write::SliceWriter;
+use crate::motion::SearchPlanes;
 use crate::nal::{self, FLAT4, FLAT8};
+use crate::rate::RateControl;
 use avutil::bits::BitWriter;
 use avutil::color::{Matrix, Range};
 use avutil::error::{err, fail, Result};
@@ -18,68 +20,6 @@ enum Control {
     /// The QP of P pictures. I pictures get a little less.
     Fixed(f64),
     Rate(RateControl),
-}
-
-/// Keeps the size of the stream near what was asked for.
-struct RateControl {
-    /// How many bits a picture may have on average.
-    budget: f64,
-    spent: f64,
-    count: f64,
-    /// How far off the size may be, in pictures.
-    window: f64,
-    /// Bits times the quantizer's step of recent I and P pictures.
-    size: [f64; 2],
-    qp: f64,
-}
-
-fn step_of(qp: f64) -> f64 {
-    0.625 * 2f64.powf(qp / 6.0)
-}
-
-fn qp_of(step: f64) -> f64 {
-    6.0 * (step / 0.625).max(0.001).log2()
-}
-
-impl RateControl {
-    /// How many bits the next picture should have.
-    fn target(&self, is_key: bool, gop: usize) -> f64 {
-        // What earlier pictures left over is spread over the ones to come.
-        let ahead = self.count * self.budget - self.spent;
-        let v = (self.budget + ahead / self.window).clamp(self.budget * 0.2, self.budget * 3.0);
-        // An I picture helps all that follow it.
-        v * if is_key { (gop as f64 / 5.0).clamp(1.0, 12.0) } else { 1.0 }
-    }
-
-    fn pick(&self, is_key: bool, gop: usize) -> f64 {
-        let target = self.target(is_key, gop);
-        let size = self.size[is_key as usize];
-        if size <= 0.0 {
-            return if is_key { self.qp } else { self.qp + 3.0 };
-        }
-        let q = qp_of(size / target);
-        if is_key && self.count > 0.0 {
-            return q.clamp(self.qp - 8.0, self.qp + 3.0).clamp(1.0, 51.0);
-        }
-        if self.size[0] > 0.0 && !is_key {
-            // Going down quickly would code again what didn't even move.
-            return q.clamp(self.qp - 1.0, self.qp + 3.0).clamp(1.0, 51.0);
-        }
-        q.clamp(1.0, 51.0)
-    }
-
-    fn learn(&mut self, is_key: bool, qp: i32, bits: usize) {
-        let v = bits as f64 * step_of(qp as f64);
-        let s = &mut self.size[is_key as usize];
-        *s = if *s <= 0.0 { v } else { 0.7 * *s + 0.3 * v };
-        self.spent += bits as f64;
-        self.count += 1.0;
-        if !is_key {
-            self.qp = 0.6 * self.qp + 0.4 * qp as f64;
-        } else if self.count <= 1.0 {
-            self.qp = qp as f64;
-        }
-    }
 }
 
 pub struct H264Encoder {
@@ -193,11 +133,7 @@ impl H264Encoder {
         } else if let Some(q) = number("crf")? {
             control = Control::Fixed(q);
         } else if c.bit_rate > 0 {
-            let budget = c.bit_rate as f64 / rate;
-            // A guess, which the first picture corrects.
-            let per_sample = budget / (i.width * i.height) as f64;
-            let qp = (30.0 - 5.0 * (per_sample / 0.1).log2()).clamp(12.0, 45.0);
-            control = Control::Rate(RateControl { budget, spent: 0.0, count: 0.0, window: (rate * 1.5).max(10.0), size: [0.0; 2], qp });
+            control = Control::Rate(RateControl::new(c.bit_rate, rate, i.width * i.height));
         } else if c.quality >= 0.0 {
             control = Control::Fixed(c.quality);
         }
@@ -457,12 +393,8 @@ impl Encoder for H264Encoder {
             coded = self.code(&src, true, qp);
         }
         if let Control::Rate(r) = &self.control {
-            // The first guess can be far off, and so can any after a sudden change.
-            let bits = coded.0.len() as f64 * 8.0;
-            let target = r.target(is_key, self.gop);
-            if r.count == 0.0 && bits < target * 0.6 || bits > target * if r.count == 0.0 { 1.4 } else { 4.0 } {
-                let aim = if r.count == 0.0 { target } else { target * 2.0 };
-                let better = (qp_of(bits * step_of(qp as f64) / aim).round() as i32).clamp(8, 51);
+            if let Some(q) = r.again(is_key, self.gop, qp, coded.0.len() * 8) {
+                let better = (q.round() as i32).clamp(8, 51);
                 if better != qp {
                     qp = better;
                     coded = self.code(&src, is_key, qp);

@@ -1,0 +1,644 @@
+//! The VP8 encoder: key frames, and frames that build on the last one and on a golden one.
+
+use crate::codec::{Encoder, EncoderConfig};
+use crate::motion::SearchPlanes;
+use crate::rate::{qp_of, step_of, RateControl};
+use crate::vp8::*;
+use crate::vp8pick::*;
+use crate::vp8tab::{COEFFICIENTS_KEPT, MOVES_KEPT, OTHER_STEPS};
+use avutil::error::{err, fail, Result};
+use avutil::frame::{Frame, Packet, Plane, VideoFrame};
+use avutil::pixfmt::PixFmt;
+use avutil::stream::{CodecId, StreamInfo};
+
+/// Packs bits by how likely they are.
+struct BoolWriter {
+    bytes: Vec<u8>,
+    low: u32,
+    range: u32,
+    /// How many bits are missing until the next byte is ready.
+    wait: u32,
+}
+
+impl BoolWriter {
+    fn new() -> BoolWriter {
+        BoolWriter { bytes: Vec::new(), low: 0, range: 255, wait: 24 }
+    }
+
+    fn carry(&mut self) {
+        for b in self.bytes.iter_mut().rev() {
+            if *b < 255 {
+                *b += 1;
+                break;
+            }
+            *b = 0;
+        }
+    }
+
+    /// Writes a bit that is 0 with odds of `p` in 256.
+    fn put(&mut self, p: u8, bit: bool) {
+        let split = 1 + (((self.range - 1) * p as u32) >> 8);
+        if bit {
+            self.low += split;
+            self.range -= split;
+        } else {
+            self.range = split;
+        }
+        while self.range < 128 {
+            self.range <<= 1;
+            self.shift();
+        }
+    }
+
+    fn shift(&mut self) {
+        if self.low >> 31 != 0 {
+            self.carry();
+        }
+        self.low <<= 1;
+        self.wait -= 1;
+        if self.wait == 0 {
+            self.bytes.push((self.low >> 24) as u8);
+            self.low &= 0xff_ffff;
+            self.wait = 8;
+        }
+    }
+
+    fn flag(&mut self, bit: bool) {
+        self.put(128, bit);
+    }
+
+    fn number(&mut self, n: u32, v: u32) {
+        for i in (0..n).rev() {
+            self.flag(v >> i & 1 == 1);
+        }
+    }
+
+    fn tree(&mut self, tree: &[i8], odds: &[u8], leaf: usize) {
+        walk_tree(tree, leaf, |i, bit| self.put(odds[i], bit));
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        for _ in 0..32 {
+            self.shift();
+        }
+        self.bytes
+    }
+}
+
+/// The odds of a 0, from how often each bit came.
+fn odds_of(counts: [u32; 2]) -> u8 {
+    let all = counts[0] + counts[1];
+    if all == 0 {
+        return 128;
+    }
+    ((counts[0] as u64 * 255 + all as u64 / 2) / all as u64).clamp(1, 255) as u8
+}
+
+enum Control {
+    /// The level of the steps, from 0 to 127.
+    Fixed(i32),
+    Rate(RateControl),
+}
+
+pub struct Vp8Encoder {
+    info: StreamInfo,
+    prices: Prices,
+    odds: Odds,
+    /// The odds of the last frame that hold for one frame only.
+    frame: FrameOdds,
+    last: Option<Reference>,
+    golden: Option<Reference>,
+    /// How many frames ago the golden one was.
+    since_golden: usize,
+    since_key: usize,
+    gop: usize,
+    effort: u32,
+    limits: (i32, i32),
+    control: Control,
+    level: i32,
+}
+
+/// A coded frame, and what it leaves for the next ones.
+struct CodedFrame {
+    bytes: Vec<u8>,
+    odds: Odds,
+    frame: FrameOdds,
+    planes: [Plane; 3],
+    level: i32,
+    /// How much of it isn't from another frame, in hundredths.
+    intra: usize,
+}
+
+/// The level of steps for each quality that `-crf` takes.
+const QUALITIES: [u8; 64] = [
+    0, 1, 2, 3, 4, 5, 7, 8, 9, 10, 12, 13, 15, 17, 18, 19, 20, 21, 23, 24, 25, 26, 27, 28, 29, 30, 31, 33, 35, 37, 39, 41, 43, 45,
+    47, 49, 51, 53, 55, 57, 59, 61, 64, 67, 70, 73, 76, 79, 82, 85, 88, 91, 94, 97, 100, 103, 106, 109, 112, 115, 118, 121, 124, 127,
+];
+
+/// A golden frame helps the ones after it, for as many frames as this.
+const GOLDEN: usize = 12;
+
+/// The level whose steps are the nearest to those of a QP of H.264.
+fn level_of(qp: f64) -> i32 {
+    let step = step_of(qp) * 2.0;
+    let mut best = 0;
+    for (i, &s) in OTHER_STEPS.iter().enumerate() {
+        if (s as f64 - step).abs() < (OTHER_STEPS[best] as f64 - step).abs() {
+            best = i;
+        }
+    }
+    best as i32
+}
+
+fn qp_from(level: i32) -> f64 {
+    qp_of(OTHER_STEPS[level as usize] as f64 / 2.0)
+}
+
+impl Vp8Encoder {
+    pub fn new(c: &EncoderConfig) -> Result<Vp8Encoder> {
+        let i = &c.input;
+        if i.width == 0 || i.height == 0 || i.width > 16383 || i.height > 16383 {
+            return fail(format!("VP8 can't have pictures of {}x{}", i.width, i.height));
+        }
+        let number = |name: &str| -> Result<Option<f64>> {
+            match c.options.get(name) {
+                None => Ok(None),
+                Some(v) => match v.parse::<f64>() {
+                    Ok(v) => Ok(Some(v)),
+                    Err(_) => fail(format!("Unable to parse option value \"{}\" for {}", v, name)),
+                },
+            }
+        };
+        let quality = |v: f64| QUALITIES[(v as i32).clamp(0, 63) as usize] as i32;
+        let limits = (quality(number("qmin")?.unwrap_or(4.0).max(0.0)), quality(number("qmax")?.unwrap_or(63.0)));
+        let rate = if i.frame_rate.is_valid() { i.frame_rate.to_f64() } else { 25.0 };
+        let mut control = Control::Fixed(quality(20.0));
+        if let Some(v) = number("crf")? {
+            control = Control::Fixed(quality(v));
+        } else if c.bit_rate > 0 {
+            control = Control::Rate(RateControl::new(c.bit_rate, rate, i.width * i.height));
+        } else if c.quality >= 0.0 {
+            control = Control::Fixed(quality(c.quality));
+        }
+        let effort = match c.options.get("deadline").or(c.options.get("quality")) {
+            Some("realtime") => 0,
+            None | Some("good") => if number("cpu-used")?.unwrap_or(1.0) > 3.0 { 0 } else { 1 },
+            Some("best") => 2,
+            Some(v) => return fail(format!("Unable to parse option value \"{}\" for deadline", v)),
+        };
+        let mut info = i.clone();
+        info.codec = CodecId::Vp8;
+        info.pix_fmt = PixFmt::Yuv420p;
+        info.bit_rate = c.bit_rate;
+        info.has_b_frames = 0;
+        info.extradata = Vec::new();
+        info.profile = "0".to_string();
+        Ok(Vp8Encoder {
+            info,
+            prices: Prices::new(),
+            odds: Odds::new(),
+            frame: FrameOdds { bare: 200, inter: 20, last: 230, golden: 128 },
+            last: None,
+            golden: None,
+            since_golden: 0,
+            since_key: 0,
+            gop: if c.gop > 0 { c.gop } else { 128 },
+            effort,
+            limits,
+            control,
+            level: -1,
+        })
+    }
+
+    /// The picture's planes, made larger to whole blocks by repeating the last samples.
+    fn load(&self, f: &VideoFrame) -> [Plane; 3] {
+        let (w, h) = (f.width.div_ceil(16) * 16, f.height.div_ceil(16) * 16);
+        let mut o = [Plane::new(w, h, 0), Plane::new(w / 2, h / 2, 0), Plane::new(w / 2, h / 2, 0)];
+        for (to, from) in o.iter_mut().zip(f.planes.iter()) {
+            for y in 0..to.height {
+                let r = from.row(y.min(from.height - 1));
+                let n = from.width.min(to.width);
+                let line = to.row_mut(y);
+                line[..n].copy_from_slice(&r[..n]);
+                line[n..].fill(r[n - 1]);
+            }
+        }
+        o
+    }
+
+    fn code(&self, src: &[Plane; 3], key: bool, q: i32, golden: bool) -> CodedFrame {
+        let fresh = Odds::new();
+        let odds = if key { &fresh } else { &self.odds };
+        let mut references = [None, None];
+        if !key {
+            references[0] = self.last.as_ref();
+            // Right after a golden frame, the last one is the same.
+            if self.since_golden > 0 {
+                references[1] = self.golden.as_ref();
+            }
+        }
+        let mut p = Picker::new(src, references, &self.prices, odds, self.frame, q, self.effort);
+        p.run();
+        let count = p.columns * p.rows;
+        let intra = p.intra * 100 / count;
+        let level = self.smooth(src, &mut p, q);
+
+        // What came how often decides the odds.
+        let mut new = odds.clone();
+        let mut frame = self.frame;
+        let mut w = BoolWriter::new();
+        if key {
+            w.number(2, 0);
+        }
+        w.flag(false);
+        w.flag(false);
+        w.number(6, level as u32);
+        w.number(3, 0);
+        w.flag(false);
+        w.number(2, 0);
+        w.number(7, q as u32);
+        w.number(5, 0);
+        if key {
+            w.flag(true);
+        } else {
+            w.flag(golden);
+            w.flag(false);
+            if !golden {
+                w.number(2, 0);
+            }
+            // The other frame stays as the last key frame left it.
+            w.number(2, 0);
+            w.number(2, 0);
+            w.flag(true);
+            w.flag(true);
+        }
+        let mut counts = vec![[0u32; 2]; COEFFICIENT_ODDS];
+        for &t in &p.tokens {
+            if (t as usize) < 2 * COEFFICIENT_ODDS {
+                counts[t as usize / 2][t as usize & 1] += 1;
+            }
+        }
+        let mut at = 0;
+        for (own, still) in new.coefficients.iter_mut().zip(COEFFICIENTS_KEPT.iter()) {
+            for (own, still) in own.iter_mut().zip(still.iter()) {
+                for (own, still) in own.iter_mut().zip(still.iter()) {
+                    for (o, &s) in own.iter_mut().zip(still.iter()) {
+                        self.renew(&mut w, o, s, counts[at], false);
+                        at += 1;
+                    }
+                }
+            }
+        }
+        let blocks: Vec<usize> = (0..count).map(|i| p.place(i % p.columns, i / p.columns)).collect();
+        let bare = blocks.iter().filter(|&&i| p.blocks[i].bare).count() as u32;
+        frame.bare = odds_of([count as u32 - bare, bare]);
+        w.flag(true);
+        w.number(8, frame.bare as u32);
+        if !key {
+            self.write_odds(&mut w, &p, &blocks, &mut new, &mut frame);
+        }
+        for (n, &i) in blocks.iter().enumerate() {
+            w.put(frame.bare, p.blocks[i].bare);
+            if key {
+                write_key_block(&mut w, &p, i);
+            } else {
+                write_block(&mut w, &p, (n % p.columns, n / p.columns), i, &new, &frame);
+            }
+        }
+        let first = w.finish();
+        let mut w = BoolWriter::new();
+        let mut flat = Vec::with_capacity(COEFFICIENT_ODDS);
+        for kind in &new.coefficients {
+            for band in kind {
+                for o in band {
+                    flat.extend_from_slice(o);
+                }
+            }
+        }
+        for &t in &p.tokens {
+            let place = t as usize / 2;
+            w.put(if place < COEFFICIENT_ODDS { flat[place] } else { (place - COEFFICIENT_ODDS) as u8 }, t & 1 == 1);
+        }
+        let second = w.finish();
+
+        let tag = !key as u32 | 1 << 4 | (first.len() as u32) << 5;
+        let mut bytes = Vec::with_capacity(first.len() + second.len() + 10);
+        bytes.extend_from_slice(&tag.to_le_bytes()[..3]);
+        if key {
+            bytes.extend_from_slice(&[0x9d, 0x01, 0x2a]);
+            bytes.extend_from_slice(&(self.info.width as u16).to_le_bytes());
+            bytes.extend_from_slice(&(self.info.height as u16).to_le_bytes());
+        }
+        bytes.extend_from_slice(&first);
+        bytes.extend_from_slice(&second);
+        CodedFrame { bytes, odds: new, frame, planes: p.to, level, intra }
+    }
+
+    /// Writes new odds if that saves more than it takes.
+    fn renew(&self, w: &mut BoolWriter, old: &mut u8, still: u8, counts: [u32; 2], short: bool) {
+        let mut v = odds_of(counts);
+        if short {
+            v = (v >> 1 << 1).max(1);
+        }
+        let p = &self.prices;
+        let total = |o: u8| counts[0] as u64 * p.bit(o, false) as u64 + counts[1] as u64 * p.bit(o, true) as u64;
+        let more = if short { 7 * 256 } else { 8 * 256 } + p.bit(still, true) as u64;
+        let is_new = v != *old && total(v) + more < total(*old) + p.bit(still, false) as u64;
+        w.put(still, is_new);
+        if is_new {
+            if short {
+                w.number(7, v as u32 >> 1);
+            } else {
+                w.number(8, v as u32);
+            }
+            *old = v;
+        }
+    }
+
+    fn write_odds(&self, w: &mut BoolWriter, p: &Picker, blocks: &[usize], new: &mut Odds, frame: &mut FrameOdds) {
+        let mut inter = [0u32; 2];
+        let mut last = [0u32; 2];
+        let mut golden = [0u32; 2];
+        let mut modes = [[0u32; 2]; 4];
+        let mut chroma = [[0u32; 2]; 3];
+        let mut moves = [[[0u32; 2]; 19]; 2];
+        for (n, &i) in blocks.iter().enumerate() {
+            let b = &p.blocks[i];
+            inter[(b.from > 0) as usize] += 1;
+            if b.from == 0 {
+                walk_tree(&MODE_TREE, b.mode as usize, |k, bit| modes[k][bit as usize] += 1);
+                walk_tree(&CHROMA_TREE, b.chroma as usize, |k, bit| chroma[k][bit as usize] += 1);
+                continue;
+            }
+            last[(b.from > 1) as usize] += 1;
+            if b.from > 1 {
+                golden[(b.from > 2) as usize] += 1;
+            }
+            each_new(p, (n % p.columns, n / p.columns), i, |y, x| {
+                walk_part(y, |k, bit| moves[0][k][bit as usize] += 1);
+                walk_part(x, |k, bit| moves[1][k][bit as usize] += 1);
+            });
+        }
+        frame.inter = odds_of(inter);
+        frame.last = odds_of(last);
+        frame.golden = odds_of(golden);
+        w.number(8, frame.inter as u32);
+        w.number(8, frame.last as u32);
+        w.number(8, frame.golden as u32);
+        self.renew_all(w, &mut new.modes, &modes);
+        self.renew_all(w, &mut new.chroma, &chroma);
+        for ((own, still), counts) in new.moves.iter_mut().zip(MOVES_KEPT.iter()).zip(moves.iter()) {
+            for ((o, &s), &c) in own.iter_mut().zip(still.iter()).zip(counts.iter()) {
+                self.renew(w, o, s, c, true);
+            }
+        }
+    }
+
+    /// The same for odds that only change all at once.
+    fn renew_all(&self, w: &mut BoolWriter, old: &mut [u8], counts: &[[u32; 2]]) {
+        let p = &self.prices;
+        let total = |o: u8, c: &[u32; 2]| c[0] as u64 * p.bit(o, false) as u64 + c[1] as u64 * p.bit(o, true) as u64;
+        let before: u64 = old.iter().zip(counts.iter()).map(|(&o, c)| total(o, c)).sum();
+        let after: u64 = counts.iter().map(|c| total(odds_of(*c), c)).sum();
+        let is_new = after + 8 * 256 * (counts.len() as u64) < before;
+        w.flag(is_new);
+        if is_new {
+            for (o, c) in old.iter_mut().zip(counts.iter()) {
+                *o = odds_of(*c);
+                w.number(8, *o as u32);
+            }
+        }
+    }
+
+    /// Smooths the picture as strongly as brings it nearest to the source, and gives how strongly that is.
+    fn smooth(&self, src: &[Plane; 3], p: &mut Picker, q: i32) -> i32 {
+        let mut full = Vec::with_capacity(p.columns * p.rows);
+        for y in 0..p.rows {
+            for x in 0..p.columns {
+                let b = &p.blocks[p.place(x, y)];
+                full.push(!b.bare || b.mode == SMALL || b.mode == SPLIT);
+            }
+        }
+        let key = p.key;
+        let columns = p.columns;
+        let try_at = |level: i32| -> (u64, [Plane; 3]) {
+            let mut t = p.to.clone();
+            let levels: Vec<(i32, bool)> = full.iter().map(|&f| (level, f)).collect();
+            smooth_picture(&mut t, columns, &levels, key, false, 0);
+            let mut sum = 0u64;
+            for y in 0..src[0].height {
+                for (a, b) in src[0].row(y).iter().zip(t[0].row(y).iter()) {
+                    let d = a.abs_diff(*b) as u64;
+                    sum += d * d;
+                }
+            }
+            (sum, t)
+        };
+        let guess = q * 3 / 8;
+        if self.effort == 0 {
+            p.to = try_at(guess).1;
+            return guess;
+        }
+        let mut level = if self.level < 0 { guess } else { self.level };
+        let mut best = try_at(level);
+        for step in [4, 2, 1] {
+            loop {
+                let mut found = false;
+                for next in [level - step, level + step] {
+                    if !(0..64).contains(&next) {
+                        continue;
+                    }
+                    let t = try_at(next);
+                    if t.0 < best.0 {
+                        best = t;
+                        level = next;
+                        found = true;
+                        break;
+                    }
+                }
+                if !found {
+                    break;
+                }
+            }
+        }
+        p.to = best.1;
+        level
+    }
+
+    fn q_for(&self, key: bool, golden: bool) -> i32 {
+        let q = match &self.control {
+            // A frame that others build on is worth more bits.
+            Control::Fixed(q) => if key { q * 3 / 4 } else if golden { q * 5 / 6 } else { *q },
+            Control::Rate(r) => {
+                let qp = r.pick(key, self.gop.min(100));
+                level_of(if golden { qp - 1.5 } else { qp })
+            }
+        };
+        q.clamp(self.limits.0, self.limits.1.max(self.limits.0))
+    }
+}
+
+fn write_key_block(w: &mut BoolWriter, p: &Picker, i: usize) {
+    let b = &p.blocks[i];
+    w.tree(&KEY_MODE_TREE, &KEY_MODE_ODDS, b.mode as usize);
+    if b.mode == SMALL {
+        let m = &p.modes[i];
+        for k in 0..16 {
+            let up = if k < 4 { p.modes[i - p.columns - 2][k + 12] } else { m[k - 4] };
+            let left = if k % 4 == 0 { p.modes[i - 1][k + 3] } else { m[k - 1] };
+            w.tree(&SMALL_TREE, &crate::vp8tab::KEY_SMALL_MODES[up as usize][left as usize], m[k] as usize);
+        }
+    }
+    w.tree(&CHROMA_TREE, &KEY_CHROMA_ODDS, b.chroma as usize);
+}
+
+fn write_block(w: &mut BoolWriter, p: &Picker, place: (usize, usize), i: usize, odds: &Odds, frame: &FrameOdds) {
+    let b = &p.blocks[i];
+    w.put(frame.inter, b.from > 0);
+    if b.from == 0 {
+        w.tree(&MODE_TREE, &odds.modes, b.mode as usize);
+        if b.mode == SMALL {
+            for &m in &p.modes[i] {
+                w.tree(&SMALL_TREE, &SMALL_ODDS, m as usize);
+            }
+        }
+        w.tree(&CHROMA_TREE, &odds.chroma, b.chroma as usize);
+        return;
+    }
+    w.put(frame.last, b.from > 1);
+    if b.from > 1 {
+        w.put(frame.golden, b.from > 2);
+    }
+    let a = Around::new(&p.blocks, p.columns + 2, place, p.rows, &[false; 4], b.from);
+    for k in 0..4 {
+        let on = b.mode > ZERO + k as u8;
+        w.put(NEAR_ODDS[a.count[k]][k], on);
+        if !on {
+            break;
+        }
+    }
+    let base = a.near[0];
+    let write_move = |w: &mut BoolWriter, m: Move| {
+        walk_part(m.y - base.y, |k, bit| w.put(odds.moves[0][k], bit));
+        walk_part(m.x - base.x, |k, bit| w.put(odds.moves[1][k], bit));
+    };
+    if b.mode == NEW {
+        write_move(w, b.movement);
+    }
+    if b.mode != SPLIT {
+        return;
+    }
+    let shape = p.shapes[i] as usize;
+    w.put(110, shape < 3);
+    if shape < 3 {
+        w.put(111, shape < 2);
+        if shape < 2 {
+            w.put(150, shape == 1);
+        }
+    }
+    for k in 0..[2, 2, 4, 16][shape] {
+        let own = &p.parts[i];
+        let f = first_of(shape, k);
+        let m = own[f];
+        let (left, up) = p.beside(i, own, f);
+        let odds = &SPLIT_ODDS[split_kind(left, up)];
+        w.put(odds[0], m != left);
+        if m != left {
+            w.put(odds[1], m != up);
+            if m != up {
+                w.put(odds[2], m != STILL);
+                if m != STILL {
+                    write_move(w, m);
+                }
+            }
+        }
+    }
+}
+
+/// Calls `f` with each movement that has to be written, down and across.
+fn each_new<F: FnMut(i32, i32)>(p: &Picker, place: (usize, usize), i: usize, mut f: F) {
+    let b = &p.blocks[i];
+    if b.mode != NEW && b.mode != SPLIT {
+        return;
+    }
+    let base = Around::new(&p.blocks, p.columns + 2, place, p.rows, &[false; 4], b.from).near[0];
+    if b.mode == NEW {
+        f(b.movement.y - base.y, b.movement.x - base.x);
+        return;
+    }
+    let shape = p.shapes[i] as usize;
+    for k in 0..[2, 2, 4, 16][shape] {
+        let own = &p.parts[i];
+        let s = first_of(shape, k);
+        let (left, up) = p.beside(i, own, s);
+        let m = own[s];
+        if m != left && m != up && m != STILL {
+            f(m.y - base.y, m.x - base.x);
+        }
+    }
+}
+
+impl Encoder for Vp8Encoder {
+    fn info(&self) -> StreamInfo {
+        self.info.clone()
+    }
+
+    fn encode(&mut self, frame: &Frame, out: &mut Vec<Packet>) -> Result<()> {
+        let f = match frame {
+            Frame::Video(f) => f,
+            _ => return err("the VP8 encoder got something that isn't a picture"),
+        };
+        if f.width != self.info.width || f.height != self.info.height {
+            return err("the pictures change their size, which the VP8 encoder can't do");
+        }
+        let src = self.load(f);
+        let mut key = self.last.is_none() || self.since_key >= self.gop;
+        let mut golden = key || self.since_golden + 1 >= GOLDEN;
+        let mut q = self.q_for(key, golden);
+        let mut coded = self.code(&src, key, q, golden);
+        if !key && coded.intra > 70 && self.since_key >= (self.gop / 10).min(25) {
+            // Nothing was like the frames before, so this may as well be a new start.
+            key = true;
+            golden = true;
+            q = self.q_for(key, golden);
+            coded = self.code(&src, key, q, golden);
+        }
+        let qp = qp_from(q).round() as i32;
+        if let Control::Rate(r) = &self.control {
+            if let Some(better) = r.again(key, self.gop.min(100), qp, coded.bytes.len() * 8) {
+                let better = level_of(better).clamp(self.limits.0, self.limits.1.max(self.limits.0));
+                if better != q {
+                    q = better;
+                    coded = self.code(&src, key, q, golden);
+                }
+            }
+        }
+        if let Control::Rate(r) = &mut self.control {
+            r.learn(key, qp_from(q).round() as i32, coded.bytes.len() * 8);
+        }
+        let search = SearchPlanes::new(&coded.planes[0].bytes, coded.planes[0].width, coded.planes[0].height);
+        if golden {
+            let search = SearchPlanes::new(&coded.planes[0].bytes, coded.planes[0].width, coded.planes[0].height);
+            self.golden = Some(Reference { planes: coded.planes.clone(), search });
+            self.since_golden = 0;
+        } else {
+            self.since_golden += 1;
+        }
+        self.last = Some(Reference { planes: coded.planes, search });
+        self.odds = coded.odds;
+        self.frame = coded.frame;
+        self.level = coded.level;
+        self.since_key = if key { 1 } else { self.since_key + 1 };
+        let mut p = Packet::new(coded.bytes);
+        p.pts = f.pts;
+        p.dts = f.pts;
+        p.duration = f.duration;
+        p.key = key;
+        out.push(p);
+        Ok(())
+    }
+
+    fn flush(&mut self, _out: &mut Vec<Packet>) -> Result<()> {
+        Ok(())
+    }
+}

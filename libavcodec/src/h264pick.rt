@@ -4,149 +4,8 @@ use crate::h264common::*;
 use crate::h264pix::{self as pix, Source};
 use crate::h264tab::*;
 use crate::h264write::{Coded, Kind, SliceWriter, PARTS};
-
-/// How far beyond a picture's edges its search planes go.
-const PAD: usize = 32;
-/// How far vectors may point beyond the edges.
-const REACH: i32 = 20;
-
-/// A reference's luma at whole and half samples, with room around it.
-pub struct SearchPlanes {
-    /// Whole samples, and those halfway across, down, and both.
-    planes: [Vec<u8>; 4],
-    stride: usize,
-}
-
-fn tap(a: i32, b: i32, c: i32, d: i32, e: i32, f: i32) -> i32 {
-    a - 5 * b + 20 * c + 20 * d - 5 * e + f
-}
-
-impl SearchPlanes {
-    pub fn new(luma: &[u8], w: usize, h: usize) -> SearchPlanes {
-        let stride = w + 2 * PAD;
-        let rows = h + 2 * PAD;
-        let mut full = vec![0u8; stride * rows];
-        for y in 0..rows {
-            let from = y.max(PAD).min(PAD + h - 1) - PAD;
-            let row = &luma[from * w..from * w + w];
-            let o = &mut full[y * stride..y * stride + stride];
-            o[..PAD].fill(row[0]);
-            o[PAD..PAD + w].copy_from_slice(row);
-            o[PAD + w..].fill(row[w - 1]);
-        }
-        let mut across = full.clone();
-        let mut down = full.clone();
-        let mut both = full.clone();
-        let mut sums = vec![0i32; stride];
-        for y in 2..rows - 3 {
-            let at = y * stride;
-            {
-                let r = &full[at..at + stride];
-                let o = &mut across[at..at + stride];
-                for x in 2..stride - 3 {
-                    let v = tap(r[x - 2] as i32, r[x - 1] as i32, r[x] as i32, r[x + 1] as i32, r[x + 2] as i32, r[x + 3] as i32);
-                    o[x] = pix::clip((v + 16) >> 5);
-                }
-            }
-            let a = &full[at - 2 * stride..at - stride];
-            let b = &full[at - stride..at];
-            let c = &full[at..at + stride];
-            let d = &full[at + stride..at + 2 * stride];
-            let e = &full[at + 2 * stride..at + 3 * stride];
-            let f = &full[at + 3 * stride..at + 4 * stride];
-            let o = &mut down[at..at + stride];
-            for x in 0..stride {
-                let v = tap(a[x] as i32, b[x] as i32, c[x] as i32, d[x] as i32, e[x] as i32, f[x] as i32);
-                sums[x] = v;
-                o[x] = pix::clip((v + 16) >> 5);
-            }
-            let o = &mut both[at..at + stride];
-            for x in 2..stride - 3 {
-                let v = tap(sums[x - 2], sums[x - 1], sums[x], sums[x + 1], sums[x + 2], sums[x + 3]);
-                o[x] = pix::clip((v + 512) >> 10);
-            }
-        }
-        SearchPlanes { planes: [full, across, down, both], stride }
-    }
-
-    /// Copies a block at a quarter sample position into rows of 16.
-    fn block(&self, x: i32, y: i32, w: usize, h: usize, o: &mut [u8; 256]) {
-        // Quarter samples are the mean of two of the planes.
-        const A: [u8; 16] = [0, 1, 1, 1, 0, 1, 1, 1, 2, 3, 3, 3, 0, 1, 1, 1];
-        const B: [u8; 16] = [0, 0, 1, 0, 2, 2, 3, 2, 2, 2, 3, 2, 2, 2, 3, 2];
-        let i = ((y & 3) * 4 + (x & 3)) as usize;
-        let at = ((y >> 2) + PAD as i32) as usize * self.stride + ((x >> 2) + PAD as i32) as usize;
-        let a = &self.planes[A[i] as usize];
-        let from = at + if y & 3 == 3 { self.stride } else { 0 };
-        if i & 5 == 0 {
-            for j in 0..h {
-                let r = from + j * self.stride;
-                o[16 * j..16 * j + w].copy_from_slice(&a[r..r + w]);
-            }
-            return;
-        }
-        let b = &self.planes[B[i] as usize];
-        let also = at + (x & 3 == 3) as usize;
-        for j in 0..h {
-            let p = &a[from + j * self.stride..from + j * self.stride + w];
-            let q = &b[also + j * self.stride..also + j * self.stride + w];
-            let r = &mut o[16 * j..16 * j + w];
-            for k in 0..w {
-                r[k] = ((p[k] as u32 + q[k] as u32 + 1) >> 1) as u8;
-            }
-        }
-    }
-}
-
-fn difference(a: &[u8], at: usize, stride: usize, b: &[u8], to: usize, other: usize, w: usize, h: usize, limit: u32) -> u32 {
-    let mut sum = 0;
-    for y in 0..h {
-        let p = &a[at + y * stride..at + y * stride + w];
-        let q = &b[to + y * other..to + y * other + w];
-        let mut s = 0u32;
-        for x in 0..w {
-            s += p[x].abs_diff(q[x]) as u32;
-        }
-        sum += s;
-        if sum > limit {
-            break;
-        }
-    }
-    sum
-}
-
-/// The size of a difference after a Hadamard transform, which tells better than plain sums how much it costs to code.
-fn hadamard(a: &[u8], at: usize, stride: usize, b: &[u8], to: usize, other: usize, w: usize, h: usize) -> u32 {
-    let mut sum = 0u32;
-    let mut y = 0;
-    while y < h {
-        let mut x = 0;
-        while x < w {
-            let mut t = [0i32; 16];
-            for j in 0..4 {
-                let p = &a[at + (y + j) * stride + x..at + (y + j) * stride + x + 4];
-                let q = &b[to + (y + j) * other + x..to + (y + j) * other + x + 4];
-                let d0 = p[0] as i32 - q[0] as i32;
-                let d1 = p[1] as i32 - q[1] as i32;
-                let d2 = p[2] as i32 - q[2] as i32;
-                let d3 = p[3] as i32 - q[3] as i32;
-                let (s0, s1, s2, s3) = (d0 + d1, d0 - d1, d2 + d3, d2 - d3);
-                t[4 * j] = s0 + s2;
-                t[4 * j + 1] = s1 + s3;
-                t[4 * j + 2] = s0 - s2;
-                t[4 * j + 3] = s1 - s3;
-            }
-            for i in 0..4 {
-                let (s0, s1) = (t[i] + t[i + 4], t[i] - t[i + 4]);
-                let (s2, s3) = (t[i + 8] + t[i + 12], t[i + 8] - t[i + 12]);
-                sum += (s0 + s2).unsigned_abs() + (s1 + s3).unsigned_abs() + (s0 - s2).unsigned_abs() + (s1 - s3).unsigned_abs();
-            }
-            x += 4;
-        }
-        y += 4;
-    }
-    sum >> 1
-}
+use crate::measure::hadamard;
+use crate::motion::{Hunt, SearchPlanes, REACH};
 
 /// How many bits a number takes in a signed Exp-Golomb code.
 fn golomb_size(v: i32) -> u32 {
@@ -436,103 +295,17 @@ impl<'a> Picker<'a> {
 
     /// Finds the best vector for a part. Places and sizes count 4x4 blocks.
     fn search(&self, planes: &SearchPlanes, part: (usize, usize, usize, usize), expected: [i16; 2], starts: &[[i16; 2]]) -> ([i16; 2], u32) {
-        let (bx, by, w, h) = (part.0 * 4, part.1 * 4, part.2 * 4, part.3 * 4);
+        let (bx, by) = (part.0 * 4, part.1 * 4);
         let (at, stride) = self.luma_at();
-        let at = at + by * stride + bx;
-        let (px, py) = ((self.x * 16 + bx) as i32, (self.y * 16 + by) as i32);
-        let full = &planes.planes[0];
-        let wide = planes.stride;
-        let try_at = |mv: [i16; 2], limit: u32| -> u32 {
-            let cost = self.vector_cost(mv, expected);
-            if cost >= limit {
-                return u32::MAX;
-            }
-            let to = (py + (mv[1] as i32 >> 2) + PAD as i32) as usize * wide + (px + (mv[0] as i32 >> 2) + PAD as i32) as usize;
-            cost + difference(&self.src[0], at, stride, full, to, wide, w, h, limit - cost)
+        let hunt = Hunt {
+            src: &self.src[0],
+            at: at + by * stride + bx,
+            stride,
+            place: ((self.x * 16 + bx) as i32, (self.y * 16 + by) as i32),
+            size: (part.2 * 4, part.3 * 4),
+            effort: self.effort,
         };
-        let mut best = [0i16, 0i16];
-        let mut least = try_at(best, u32::MAX);
-        for s in starts {
-            let v = [((s[0] as i32 + 2) >> 2 << 2) as i16, ((s[1] as i32 + 2) >> 2 << 2) as i16];
-            if v == best || !self.reaches(v) {
-                continue;
-            }
-            let c = try_at(v, least);
-            if c < least {
-                least = c;
-                best = v;
-            }
-        }
-        // A hexagon that moves as long as it finds better places, and then the ones next to it.
-        const HEX: [[i16; 2]; 6] = [[-8, 0], [-4, -8], [4, -8], [8, 0], [4, 8], [-4, 8]];
-        const SQUARE: [[i16; 2]; 8] = [[-4, 0], [4, 0], [0, -4], [0, 4], [-4, -4], [4, -4], [-4, 4], [4, 4]];
-        let rounds = [6, 16, 32][self.effort as usize];
-        for _ in 0..rounds {
-            let from = best;
-            for d in &HEX {
-                let v = [from[0] + d[0], from[1] + d[1]];
-                if !self.reaches(v) {
-                    continue;
-                }
-                let c = try_at(v, least);
-                if c < least {
-                    least = c;
-                    best = v;
-                }
-            }
-            if best == from {
-                break;
-            }
-        }
-        let from = best;
-        for d in &SQUARE {
-            let v = [from[0] + d[0], from[1] + d[1]];
-            if self.reaches(v) {
-                let c = try_at(v, least);
-                if c < least {
-                    least = c;
-                    best = v;
-                }
-            }
-        }
-        // Now between the samples.
-        let mut o = [0u8; 256];
-        let mut try_near = |mv: [i16; 2]| -> u32 {
-            planes.block(px * 4 + mv[0] as i32, py * 4 + mv[1] as i32, w, h, &mut o);
-            self.vector_cost(mv, expected) + hadamard(&self.src[0], at, stride, &o, 0, 16, w, h)
-        };
-        least = try_near(best);
-        if best != expected && self.reaches(expected) {
-            let c = try_near(expected);
-            if c < least {
-                least = c;
-                best = expected;
-            }
-        }
-        for step in [2i16, 1] {
-            let rounds = if self.effort == 0 { 1 } else { 2 };
-            for _ in 0..rounds {
-                let from = best;
-                for d in &SQUARE {
-                    if self.effort == 0 && d[0] != 0 && d[1] != 0 {
-                        continue;
-                    }
-                    let v = [from[0] + d[0] / 4 * step, from[1] + d[1] / 4 * step];
-                    if !self.reaches(v) {
-                        continue;
-                    }
-                    let c = try_near(v);
-                    if c < least {
-                        least = c;
-                        best = v;
-                    }
-                }
-                if best == from {
-                    break;
-                }
-            }
-        }
-        (best, least)
+        planes.search(&hunt, expected, starts, |mv| self.vector_cost(mv, expected), |mv| self.reaches(mv))
     }
 
     /// Looks for motion with each way to divide the macroblock. It gives the cost, and leaves the vectors.
