@@ -53,7 +53,7 @@ From the root of this repository, `pnpm nx run rattle-ffmpeg:rattle-build` does 
 
 ## Status
 
-Rattle's compiler hasn't seen this code yet. So far the tests ran on a build by `rustc`, which accepts the same dialect, and the proofs in `libavproved` haven't been checked.
+All crates compile with Rattle, at commit `3237c1496`, and all 485 tests pass on what it builds. That was the compiler from the first stage of Rattle's bootstrap, which has no optimizer and no prover. So the proofs in `libavproved` haven't been checked yet, and neither has a build with Bazel.
 
 ## Testing
 
