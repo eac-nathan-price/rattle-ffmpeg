@@ -2,6 +2,7 @@ load("@rattle//bazel:rules.bzl", "rattle_library")
 
 rattle_library(
     name = "avutil",
+    const_eval = True,
     deps = [
         "//libavproved:avproved",
         "@rattle//library/std",

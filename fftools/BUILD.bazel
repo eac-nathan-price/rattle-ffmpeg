@@ -2,6 +2,7 @@ load("@rattle//bazel:rules.bzl", "rattle_library")
 
 rattle_library(
     name = "fftools",
+    const_eval = True,
     deps = [
         "//libavcodec:avcodec",
         "//libavfilter:avfilter",

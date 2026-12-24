@@ -11,32 +11,32 @@ build/ffprobe -show_streams -of json talk.mp4
 
 ## What it can do
 
-| | Reads | Writes |
-|---|---|---|
-| Video | H.264 (Baseline, Main and High, with 8 bits), VP8, VP9 (with 8 bits), MJPEG, GIF, PNG, QOI, BMP, PNM, raw | H.264, VP8, MJPEG, GIF, PNG, QOI, BMP, PNM, raw |
-| Sound | AAC-LC, MP3, MP2, MP1, Vorbis, Opus, FLAC, ADPCM, PCM, A-law, µ-law | AAC-LC, MP3, MP2, Opus, FLAC, ADPCM, PCM, A-law, µ-law |
-| Subtitles | SubRip, WebVTT, ASS, MP4 text | The same |
-| Chapters | Matroska, MP4, MOV, FFmpeg's metadata files | The same |
-| Containers | MP4, MOV, Matroska, WebM, MPEG-TS, AVI, Ogg, FLAC, MP3, ADTS, WAV, AIFF, AU, GIF, IVF, Y4M, SRT, VTT, ASS, image files, `concat` lists | The same, but for `concat` |
+|            | Reads                                                                                                                                  | Writes                                                 |
+| ---------- | -------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------ |
+| Video      | H.264 (Baseline, Main and High, with 8 bits), VP8, VP9 (with 8 bits), MJPEG, GIF, PNG, QOI, BMP, PNM, raw                              | H.264, VP8, MJPEG, GIF, PNG, QOI, BMP, PNM, raw        |
+| Sound      | AAC-LC, MP3, MP2, MP1, Vorbis, Opus, FLAC, ADPCM, PCM, A-law, µ-law                                                                    | AAC-LC, MP3, MP2, Opus, FLAC, ADPCM, PCM, A-law, µ-law |
+| Subtitles  | SubRip, WebVTT, ASS, MP4 text                                                                                                          | The same                                               |
+| Chapters   | Matroska, MP4, MOV, FFmpeg's metadata files                                                                                            | The same                                               |
+| Containers | MP4, MOV, Matroska, WebM, MPEG-TS, AVI, Ogg, FLAC, MP3, ADTS, WAV, AIFF, AU, GIF, IVF, Y4M, SRT, VTT, ASS, image files, `concat` lists | The same, but for `concat`                             |
 
 Streams that it can't decode, such as AV1, can still be copied between containers. `build/ffmpeg -codecs`, `-formats` and `-filters` list everything.
 
-It lacks 10-bit video, interlaced H.264, HEVC, AV1, a VP9 encoder, HE-AAC, a Vorbis encoder, subtitles that are pictures, devices, the network and hardware. It uses one thread.
+It lacks 10-bit video, interlaced H.264, HEVC, AV1, a VP9 encoder, HE-AAC, a Vorbis encoder, subtitles that are pictures, devices, the network and hardware. It uses one thread. With one thread too, FFmpeg decodes H.264 and VP9 two to three times as fast, and encodes H.264 five times as fast, as it has code for each processor.
 
 ## Folders
 
 They are named as in FFmpeg. Each library is a crate.
 
-| Folder | What it has |
-|---|---|
-| `libavutil` | Errors, fractions, frames, bits, checksums, expressions |
-| `libavcodec` | Codecs |
-| `libavformat` | Containers |
-| `libavfilter` | Filters, and the graphs that connect them |
-| `libswscale` | Scaling and pixel formats |
-| `libswresample` | Sample rates and channels |
-| `libavproved` | Small functions that the others use, with proofs that they are correct |
-| `fftools` | The two programs |
+| Folder          | What it has                                                            |
+| --------------- | ---------------------------------------------------------------------- |
+| `libavutil`     | Errors, fractions, frames, bits, checksums, expressions                |
+| `libavcodec`    | Codecs                                                                 |
+| `libavformat`   | Containers                                                             |
+| `libavfilter`   | Filters, and the graphs that connect them                              |
+| `libswscale`    | Scaling and pixel formats                                              |
+| `libswresample` | Sample rates and channels                                              |
+| `libavproved`   | Small functions that the others use, with proofs that they are correct |
+| `fftools`       | The two programs                                                       |
 
 ## Building
 
@@ -44,16 +44,25 @@ You need Bazel, whose version is in `.bazelversion`, and a checkout of Rattle wi
 
 ```sh
 export RATTLE_HOME=~/rattle
-scripts/rattle.sh build    # writes build/ffmpeg and build/ffprobe
-scripts/rattle.sh prove    # checks the proofs
-scripts/rattle.sh test     # compares with the FFmpeg on your PATH
+scripts/rattle.sh build    # proves both programs, and writes build/ffmpeg and build/ffprobe
+scripts/rattle.sh prove    # proves only libavproved, for when you change it
+scripts/rattle.sh test     # builds, and compares with the FFmpeg on your PATH
 ```
+
+On 4 cores the first build takes about 8 minutes for Rattle's own library, and 4 for this.
 
 From the root of this repository, `pnpm nx run rattle-ffmpeg:rattle-build` does the same, and so do `rattle-prove` and `rattle-test`. CI has no Rattle, so it runs none of them.
 
-## Status
+## What is proved
 
-All crates compile with Rattle, at commit `3237c1496`, and all 512 tests pass on what it builds. That was the compiler from the first stage of Rattle's bootstrap, which has no optimizer and no prover. So the proofs in `libavproved` haven't been checked yet, and neither has a build with Bazel.
+`build` fails unless Rattle proves the following. It assumes that what [Rattle's threat model](https://github.com/anthropics/rattle/blob/main/rattle/docs/THREAT_MODEL.md) lists as trusted is right.
+
+- **Both programs are memory safe.** They have no undefined behavior for any input, so not even a file that was made to do harm gets them to read or write outside their own memory. No crate is left out, and no axiom is added. They can still stop: when a number or an index goes out of range because of a bug, or when memory runs out.
+- **`libavproved` is correct.** Its functions do what their contracts say, always end and never panic. They escape H.264 units, take the escapes out again, compute Adler-32, and turn signed numbers into H.264's codes and back.
+
+That the codecs, containers and filters give the right results is tested, and not proved.
+
+This was last checked with Rattle at commit `3237c1496`, whose compiler had the SHA-256 `f33002fb…47e0`, and all 512 tests passed on the programs that it built.
 
 ## Testing
 
