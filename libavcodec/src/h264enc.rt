@@ -1,0 +1,499 @@
+//! The H.264 encoder: I and P pictures of 4:2:0, with either entropy coder.
+
+use crate::codec::{Encoder, EncoderConfig};
+use crate::h264common::*;
+use crate::h264filter::{filter_picture, FilterRule};
+use crate::h264par::{Pps, SliceKind};
+use crate::h264pick::{Picker, SearchPlanes};
+use crate::h264write::SliceWriter;
+use crate::nal::{self, FLAT4, FLAT8};
+use avutil::bits::BitWriter;
+use avutil::color::{Matrix, Range};
+use avutil::error::{err, fail, Result};
+use avutil::frame::{Frame, Packet, VideoFrame};
+use avutil::stream::{CodecId, StreamInfo};
+
+/// How each picture's QP is chosen.
+enum Control {
+    /// The QP of P pictures. I pictures get a little less.
+    Fixed(f64),
+    Rate(RateControl),
+}
+
+/// Keeps the size of the stream near what was asked for.
+struct RateControl {
+    /// How many bits a picture may have on average.
+    budget: f64,
+    spent: f64,
+    count: f64,
+    /// How far off the size may be, in pictures.
+    window: f64,
+    /// Bits times the quantizer's step of recent I and P pictures.
+    size: [f64; 2],
+    qp: f64,
+}
+
+fn step_of(qp: f64) -> f64 {
+    0.625 * 2f64.powf(qp / 6.0)
+}
+
+fn qp_of(step: f64) -> f64 {
+    6.0 * (step / 0.625).max(0.001).log2()
+}
+
+impl RateControl {
+    /// How many bits the next picture should have.
+    fn target(&self, is_key: bool, gop: usize) -> f64 {
+        // What earlier pictures left over is spread over the ones to come.
+        let ahead = self.count * self.budget - self.spent;
+        let v = (self.budget + ahead / self.window).clamp(self.budget * 0.2, self.budget * 3.0);
+        // An I picture helps all that follow it.
+        v * if is_key { (gop as f64 / 5.0).clamp(1.0, 12.0) } else { 1.0 }
+    }
+
+    fn pick(&self, is_key: bool, gop: usize) -> f64 {
+        let target = self.target(is_key, gop);
+        let size = self.size[is_key as usize];
+        if size <= 0.0 {
+            return if is_key { self.qp } else { self.qp + 3.0 };
+        }
+        let q = qp_of(size / target);
+        if is_key && self.count > 0.0 {
+            return q.clamp(self.qp - 8.0, self.qp + 3.0).clamp(1.0, 51.0);
+        }
+        if self.size[0] > 0.0 && !is_key {
+            // Going down quickly would code again what didn't even move.
+            return q.clamp(self.qp - 1.0, self.qp + 3.0).clamp(1.0, 51.0);
+        }
+        q.clamp(1.0, 51.0)
+    }
+
+    fn learn(&mut self, is_key: bool, qp: i32, bits: usize) {
+        let v = bits as f64 * step_of(qp as f64);
+        let s = &mut self.size[is_key as usize];
+        *s = if *s <= 0.0 { v } else { 0.7 * *s + 0.3 * v };
+        self.spent += bits as f64;
+        self.count += 1.0;
+        if !is_key {
+            self.qp = 0.6 * self.qp + 0.4 * qp as f64;
+        } else if self.count <= 1.0 {
+            self.qp = qp as f64;
+        }
+    }
+}
+
+pub struct H264Encoder {
+    info: StreamInfo,
+    shape: Shape,
+    cabac: bool,
+    global_header: bool,
+    gop: usize,
+    effort: u32,
+    max_down: i32,
+    find_cuts: bool,
+    control: Control,
+    scales: Scales,
+    /// The parameter sets, with start codes.
+    sets: Vec<u8>,
+    last: Option<(Picture, SearchPlanes)>,
+    since_key: usize,
+    idr_id: u32,
+    next_id: i32,
+}
+
+/// Each level with the most macroblocks a second, in a picture, and in memory, and the most kilobits a second.
+const LEVELS: [(u32, usize, usize, usize, i64); 17] = [
+    (10, 1485, 99, 396, 64),
+    (11, 3000, 396, 900, 192),
+    (12, 6000, 396, 2376, 384),
+    (13, 11880, 396, 2376, 768),
+    (20, 11880, 396, 2376, 2000),
+    (21, 19800, 792, 4752, 4000),
+    (22, 20250, 1620, 8100, 4000),
+    (30, 40500, 1620, 8100, 10000),
+    (31, 108000, 3600, 18000, 14000),
+    (32, 216000, 5120, 20480, 20000),
+    (40, 245760, 8192, 32768, 20000),
+    (41, 245760, 8192, 32768, 50000),
+    (42, 522240, 8704, 34816, 50000),
+    (50, 589824, 22080, 110400, 135000),
+    (51, 983040, 36864, 184320, 240000),
+    (52, 2073600, 36864, 184320, 240000),
+    (62, 16711680, 139264, 696320, 800000),
+];
+
+fn pick_level(blocks: usize, rate: f64, bit_rate: i64) -> u32 {
+    for &(level, per_second, most, memory, kilobits) in &LEVELS {
+        if blocks <= most && blocks <= memory && blocks as f64 * rate <= per_second as f64 && bit_rate <= kilobits * 1000 {
+            return level;
+        }
+    }
+    62
+}
+
+impl H264Encoder {
+    pub fn new(c: &EncoderConfig) -> Result<H264Encoder> {
+        let i = &c.input;
+        if i.width == 0 || i.height == 0 || i.width & 1 != 0 || i.height & 1 != 0 {
+            return fail(format!("H.264 needs an even width and height, not {}x{}", i.width, i.height));
+        }
+        if i.width > 16384 || i.height > 16384 {
+            return err("the picture is too large for H.264");
+        }
+        // Options by our names, or by the ones that x264 takes in its own list.
+        let setting = |name: &str, other: &str| -> Option<String> {
+            for list in ["x264-params", "x264opts"] {
+                for pair in c.options.get(list).unwrap_or("").split(':') {
+                    let (k, v) = pair.split_once('=').unwrap_or((pair, "1"));
+                    if k == other || k == name {
+                        return Some(v.to_string());
+                    }
+                }
+            }
+            c.options.get(name).map(|v: &str| v.to_string())
+        };
+        let number = |name: &str| -> Result<Option<f64>> {
+            match setting(name, name) {
+                None => Ok(None),
+                Some(v) => match v.parse::<f64>() {
+                    Ok(v) => Ok(Some(v)),
+                    Err(_) => fail(format!("Unable to parse option value \"{}\" for {}", v, name)),
+                },
+            }
+        };
+        let mut cabac = match c.options.get("profile") {
+            None | Some("main") | Some("high") => true,
+            Some("baseline") => false,
+            Some(p) => return fail(format!("Error setting profile {}.", p)),
+        };
+        if let Some(v) = setting("coder", "cabac") {
+            cabac &= v != "0" && v != "vlc" && v != "cavlc";
+        }
+        let effort = match c.options.get("preset") {
+            Some("ultrafast") | Some("superfast") | Some("veryfast") => 0,
+            None | Some("faster") | Some("fast") | Some("medium") => 1,
+            Some("slow") | Some("slower") | Some("veryslow") | Some("placebo") => 2,
+            Some(p) => return fail(format!("Error setting preset {}.", p)),
+        };
+        let shape = Shape { mb_width: (i.width + 15) / 16, mb_height: (i.height + 15) / 16, chroma: 1 };
+        let rate = if i.frame_rate.is_valid() { i.frame_rate.to_f64() } else { 25.0 };
+        let gop = match setting("g", "keyint") {
+            Some(v) => v.parse::<usize>().unwrap_or(c.gop).max(1),
+            None if c.gop > 0 => c.gop,
+            None => 250,
+        };
+        let level = match number("level")? {
+            Some(l) if l < 10.0 => (l * 10.0).round() as u32,
+            Some(l) => l as u32,
+            None => pick_level(shape.mb_width * shape.mb_height, rate, c.bit_rate),
+        };
+        let mut control = Control::Fixed(23.0);
+        if let Some(q) = number("qp")? {
+            control = Control::Fixed(q);
+        } else if let Some(q) = number("crf")? {
+            control = Control::Fixed(q);
+        } else if c.bit_rate > 0 {
+            let budget = c.bit_rate as f64 / rate;
+            // A guess, which the first picture corrects.
+            let per_sample = budget / (i.width * i.height) as f64;
+            let qp = (30.0 - 5.0 * (per_sample / 0.1).log2()).clamp(12.0, 45.0);
+            control = Control::Rate(RateControl { budget, spent: 0.0, count: 0.0, window: (rate * 1.5).max(10.0), size: [0.0; 2], qp });
+        } else if c.quality >= 0.0 {
+            control = Control::Fixed(c.quality);
+        }
+        let pps = Pps {
+            sps: 0,
+            cabac,
+            order_present: false,
+            counts: [1, 1],
+            weighted: false,
+            bi_weighted: 0,
+            qp: 26,
+            chroma_offset: [0; 2],
+            deblock_control: false,
+            constrained_intra: false,
+            redundant: false,
+            transform8: false,
+            scaling4: [FLAT4; 6],
+            scaling8: [FLAT8; 6],
+        };
+        let mut info = i.clone();
+        info.codec = CodecId::H264;
+        info.has_b_frames = 0;
+        info.bit_rate = c.bit_rate;
+        let profile = if cabac { (77, 0x40) } else { (66, 0xc0) };
+        info.profile = nal::profile_name(profile.0, profile.1).to_string();
+        info.level = level as i32;
+        let sets = write_sets(i, shape, profile, level, cabac);
+        info.extradata = sets.clone();
+        Ok(H264Encoder {
+            info,
+            shape,
+            cabac,
+            global_header: c.global_header,
+            gop,
+            effort,
+            max_down: if level < 21 { 120 } else { 250 },
+            find_cuts: setting("sc_threshold", "scenecut") != Some("0".to_string()),
+            control,
+            scales: Scales::new(&pps),
+            sets,
+            last: None,
+            since_key: 0,
+            idr_id: 0,
+            next_id: 0,
+        })
+    }
+
+    /// The picture's planes, made larger to whole macroblocks by repeating the last samples.
+    fn load(&self, f: &VideoFrame) -> [Vec<u8>; 3] {
+        let mut o = [Vec::new(), Vec::new(), Vec::new()];
+        for p in 0..3 {
+            let (bw, bh) = self.shape.block(p);
+            let (w, h) = (self.shape.mb_width * bw, self.shape.mb_height * bh);
+            let from = &f.planes[p];
+            let mut v = Vec::with_capacity(w * h);
+            for y in 0..h {
+                let r = &from.bytes[y.min(from.height - 1) * from.stride..];
+                let n = from.width.min(w);
+                v.extend_from_slice(&r[..n]);
+                let last = r[n - 1];
+                v.resize(y * w + w, last);
+            }
+            o[p] = v;
+        }
+        o
+    }
+
+    fn header(&self, is_key: bool, qp: i32) -> BitWriter {
+        let mut w = BitWriter::new();
+        w.ue(0);
+        w.ue(if is_key { 7 } else { 5 });
+        w.ue(0);
+        w.put(8, (self.since_key & 255) as u32);
+        if is_key {
+            w.ue(self.idr_id);
+        } else {
+            w.bit(false);
+            w.bit(false);
+        }
+        // How the references are kept: the newest one, always.
+        if is_key {
+            w.put(2, 0);
+        } else {
+            w.bit(false);
+            if self.cabac {
+                w.ue(0);
+            }
+        }
+        w.se(qp - 26);
+        w
+    }
+
+    /// Codes a picture. It gives the slice, the decoded picture, and how many macroblocks were intra.
+    fn code(&mut self, src: &[Vec<u8>; 3], is_key: bool, qp: i32) -> (Vec<u8>, Picture, usize) {
+        let count = self.shape.mb_width * self.shape.mb_height;
+        let mut pic = Picture {
+            id: self.next_id,
+            planes: [vec![0; count * 256], vec![0; count * 64], vec![0; count * 64]],
+            poc: 0,
+            frame_num: 0,
+            mark: 1,
+            long: -1,
+            waiting: false,
+            epoch: 0,
+            pts: 0,
+            duration: 0,
+            key: is_key,
+            kind: if is_key { SliceKind::I } else { SliceKind::P },
+            mv: [vec![[0; 2]; count * 16], vec![[0; 2]; count * 16]],
+            refs: [vec![-1; count * 4], vec![-1; count * 4]],
+            ids: [vec![-1; count * 4], vec![-1; count * 4]],
+        };
+        self.next_id += 1;
+        let mut grid = vec![EMPTY; count];
+        let mut w = SliceWriter::new(self.header(is_key, qp), self.cabac, !is_key, qp);
+        let reference = match &self.last {
+            Some((p, s)) if !is_key => Some((p, s)),
+            _ => None,
+        };
+        let mut picker = Picker::new(self.shape, src, reference, &mut pic, &mut grid, &self.scales, qp, self.effort, self.max_down);
+        picker.run(&mut w);
+        let intra = picker.intra_count;
+        filter_picture(&mut pic, &grid, &[FilterRule { off: 0, offset_a: 0, offset_b: 0 }], self.shape);
+        (w.finish(), pic, intra)
+    }
+
+    fn qp_for(&self, is_key: bool) -> i32 {
+        let qp = match &self.control {
+            Control::Fixed(q) if is_key => q - if *q >= 6.0 { 3.0 } else { 0.0 },
+            Control::Fixed(q) => *q,
+            Control::Rate(r) => r.pick(is_key, self.gop),
+        };
+        (qp.round() as i32).clamp(0, 51)
+    }
+}
+
+fn write_sets(i: &StreamInfo, shape: Shape, profile: (u32, u32), level: u32, cabac: bool) -> Vec<u8> {
+    let mut w = BitWriter::new();
+    w.put(8, profile.0);
+    w.put(8, profile.1);
+    w.put(8, level);
+    w.ue(0);
+    // Picture numbers have eight bits, and pictures are shown in the order they're coded.
+    w.ue(4);
+    w.ue(2);
+    w.ue(1);
+    w.bit(false);
+    w.ue(shape.mb_width as u32 - 1);
+    w.ue(shape.mb_height as u32 - 1);
+    w.bit(true);
+    w.bit(true);
+    let (right, bottom) = (shape.mb_width * 16 - i.width, shape.mb_height * 16 - i.height);
+    w.bit(right + bottom > 0);
+    if right + bottom > 0 {
+        w.ue(0);
+        w.ue(right as u32 / 2);
+        w.ue(0);
+        w.ue(bottom as u32 / 2);
+    }
+    w.bit(true);
+    w.bit(i.sar.is_valid());
+    if i.sar.is_valid() {
+        let mut sar = i.sar.reduced();
+        while sar.num > 65535 || sar.den > 65535 {
+            sar.num = (sar.num / 2).max(1);
+            sar.den = (sar.den / 2).max(1);
+        }
+        w.put(8, 255);
+        w.put(16, sar.num as u32);
+        w.put(16, sar.den as u32);
+    }
+    w.bit(false);
+    let full = i.pix_fmt.is_full_range() || i.color.range == Range::Full;
+    let matrix = match i.color.matrix {
+        Matrix::Bt709 => 1,
+        Matrix::Bt601 => 6,
+        Matrix::Bt2020 => 9,
+        _ => 2,
+    };
+    w.bit(full || matrix != 2);
+    if full || matrix != 2 {
+        w.put(3, 5);
+        w.bit(full);
+        w.bit(matrix != 2);
+        if matrix != 2 {
+            w.put(8, 2);
+            w.put(8, 2);
+            w.put(8, matrix);
+        }
+    }
+    w.bit(false);
+    let rate = i.frame_rate;
+    let timed = rate.is_valid() && rate.num > 0 && rate.num <= 1 << 30 && rate.den <= 1 << 30;
+    w.bit(timed);
+    if timed {
+        w.put(32, rate.den as u32);
+        w.put(32, rate.num as u32 * 2);
+        w.bit(true);
+    }
+    w.put(3, 0);
+    w.bit(true);
+    w.bit(true);
+    w.ue(0);
+    w.ue(0);
+    w.ue(11);
+    w.ue(11);
+    w.ue(0);
+    w.ue(1);
+    w.trailing();
+    let mut o = Vec::new();
+    nal::write_unit(&mut o, 0x67, &w.finish());
+    let mut w = BitWriter::new();
+    w.ue(0);
+    w.ue(0);
+    w.bit(cabac);
+    w.bit(false);
+    w.ue(0);
+    w.ue(0);
+    w.ue(0);
+    w.bit(false);
+    w.put(2, 0);
+    w.se(0);
+    w.se(0);
+    w.se(0);
+    w.put(3, 0);
+    w.trailing();
+    nal::write_unit(&mut o, 0x68, &w.finish());
+    o
+}
+
+impl Encoder for H264Encoder {
+    fn info(&self) -> StreamInfo {
+        self.info.clone()
+    }
+
+    fn encode(&mut self, frame: &Frame, out: &mut Vec<Packet>) -> Result<()> {
+        let f = match frame {
+            Frame::Video(f) => f,
+            _ => return err("the H.264 encoder got something that isn't a picture"),
+        };
+        if f.width != self.info.width || f.height != self.info.height {
+            return err("the pictures change their size, which the H.264 encoder can't do");
+        }
+        let src = self.load(f);
+        let mut is_key = self.last.is_none() || self.since_key >= self.gop;
+        if is_key {
+            self.since_key = 0;
+        }
+        let mut qp = self.qp_for(is_key);
+        let mut coded = self.code(&src, is_key, qp);
+        let count = self.shape.mb_width * self.shape.mb_height;
+        if !is_key && self.find_cuts && self.since_key >= (self.gop / 10).min(25) && coded.2 * 10 > count * 7 {
+            // Nothing was like the last picture, so this may as well be a new start.
+            is_key = true;
+            self.since_key = 0;
+            qp = self.qp_for(true);
+            coded = self.code(&src, true, qp);
+        }
+        if let Control::Rate(r) = &self.control {
+            // The first guess can be far off, and so can any after a sudden change.
+            let bits = coded.0.len() as f64 * 8.0;
+            let target = r.target(is_key, self.gop);
+            if r.count == 0.0 && bits < target * 0.6 || bits > target * if r.count == 0.0 { 1.4 } else { 4.0 } {
+                let aim = if r.count == 0.0 { target } else { target * 2.0 };
+                let better = (qp_of(bits * step_of(qp as f64) / aim).round() as i32).clamp(8, 51);
+                if better != qp {
+                    qp = better;
+                    coded = self.code(&src, is_key, qp);
+                }
+            }
+        }
+        let (slice, pic, _) = coded;
+        let mut bytes = Vec::with_capacity(slice.len() + 64);
+        if is_key {
+            if !self.global_header {
+                bytes.extend_from_slice(&self.sets);
+            }
+            self.idr_id = (self.idr_id + 1) & 1;
+        }
+        nal::write_unit(&mut bytes, if is_key { 0x65 } else { 0x61 }, &slice);
+        if let Control::Rate(r) = &mut self.control {
+            r.learn(is_key, qp, bytes.len() * 8);
+        }
+        let planes = SearchPlanes::new(&pic.planes[0], self.shape.mb_width * 16, self.shape.mb_height * 16);
+        self.last = Some((pic, planes));
+        self.since_key += 1;
+        let mut p = Packet::new(bytes);
+        p.pts = f.pts;
+        p.dts = f.pts;
+        p.duration = f.duration;
+        p.key = is_key;
+        out.push(p);
+        Ok(())
+    }
+
+    fn flush(&mut self, _out: &mut Vec<Packet>) -> Result<()> {
+        Ok(())
+    }
+}

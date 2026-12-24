@@ -8,6 +8,7 @@ Each case is one of these:
   file    both programs write a file, and the bytes must agree
   back    ours writes a file, and the reference must decode it to what ours was given
   near    both write raw data, which must agree to a PSNR in decibels
+  h264    the reference's x264 writes a stream, and both must decode it to the same pictures
 """
 import argparse, math, os, struct, subprocess, sys
 from array import array
@@ -295,6 +296,9 @@ BACK = {
     "flac-back": (PCM, "flac", ""),
     "flac-24-back": ("-i s24.wav -c:a flac", "flac", "-c:a pcm_s24le"),
     "avi-back": (YUV + " " + PCM + " -c:v rawvideo -c:a pcm_s16le", "avi", ""),
+    "h264-mp4-back": (YUV + " -c:v h264 -g 10", "mp4", "~"),
+    "h264-ts-back": (YUV + " -c:v h264 -preset ultrafast -coder 0", "ts", "~"),
+    "h264-raw-back": (YUV + " -c:v h264 -preset slow -crf 30", "h264", "~"),
     "mp4-copy-back": ("-i av.mp4 -map 0 -c copy", "mp4", "-map 0 -c copy"),
     "mov-copy-back": ("-i pcm.mov -map 0 -c copy", "mov", "-map 0 -c copy"),
     "mp4-frag-back": ("-i av.mp4 -map 0:v -c copy -movflags +frag_keyframe+empty_moov", "mp4", "~-c copy"),
@@ -349,7 +353,51 @@ NEAR = {
     "resample-48": (PCM + " -ar 48000", "s16le", 60),
     "resample-22": (PCM + " -ar 22050", "s16le", 60),
     "resample-8": (PCM + " -ar 8000", "s16le", 50),
-    "jpeg-encode": (YUV + " -c:v mjpeg -q:v 2", "mjpeg", 38),
+    # Ours encodes, and what the reference makes of it must be near the source.
+    "jpeg-encode": (YUV + " -c:v mjpeg -q:v 2", "@avi", 38),
+    "h264-encode": (YUV + " -c:v h264 -crf 20", "@mp4", 40),
+    "h264-encode-rate": (YUV + " -c:v libx264 -b:v 600k", "@mkv", 33),
+    "h264-encode-baseline": (YUV + " -c:v h264 -profile:v baseline -qp 14", "@ts", 45),
+}
+
+# Streams with one feature each, made by x264.
+P420 = "-pix_fmt yuv420p"
+FADE = "-vf fade=in:0:12,fade=out:13:12"
+NOISE = "-vf geq=random(1)*255:random(2)*255:random(3)*255"
+H264 = {
+    "baseline": f"{P420} -profile:v baseline",
+    "intra-vlc": f"{P420} -g 1 -coder 0 -x264-params 8x8dct=0",
+    "intra": f"{P420} -g 1",
+    "main": f"{P420} -profile:v main",
+    "high-slow": f"{P420} -preset slower",
+    "temporal": f"{P420} -x264-params direct=temporal:bframes=3:b-pyramid=normal:ref=4",
+    "temporal-vlc": f"{P420} -x264-params direct=temporal:bframes=3:cabac=0:weightb=1",
+    "spatial": f"{P420} -x264-params direct=spatial:bframes=5:b-pyramid=strict:b-adapt=0:partitions=all",
+    "small-parts": f"{P420} -x264-params direct=auto:bframes=3:partitions=all:subme=9:ref=8:8x8dct=0",
+    "small-parts-vlc": f"{P420} -x264-params direct=auto:bframes=3:partitions=all:subme=9:ref=8:cabac=0",
+    "slices": f"{P420} -x264-params slices=4:bframes=2",
+    "slices-vlc": f"{P420} -x264-params slice-max-mbs=17:bframes=2:cabac=0",
+    "weights": f"{FADE} {P420} -x264-params weightp=2:bframes=2",
+    "weights-vlc": f"{FADE} {P420} -x264-params weightp=2:bframes=0:cabac=0",
+    "422": "-pix_fmt yuv422p -x264-params bframes=3",
+    "422-vlc": "-pix_fmt yuv422p -x264-params bframes=3:cabac=0",
+    "444": "-pix_fmt yuv444p -x264-params bframes=3",
+    "444-vlc": "-pix_fmt yuv444p -x264-params bframes=3:cabac=0",
+    "gray": "-pix_fmt gray -x264-params bframes=3",
+    "lossless": f"{P420} -qp 0",
+    "lossless-444": "-pix_fmt yuv444p -qp 0",
+    "lossless-444-vlc": "-pix_fmt yuv444p -qp 0 -coder 0",
+    "matrices": f"{P420} -x264-params cqm=jvt:bframes=2",
+    "matrices-444": "-pix_fmt yuv444p -x264-params cqm=jvt:bframes=2",
+    "coarse": f"{P420} -qp 51",
+    "fine": f"{P420} -qp 1 -coder 0",
+    "chroma-offset": f"{P420} -qp 40 -x264-params chroma-qp-offset=6:deblock=3,-3",
+    "constrained": f"{P420} -x264-params constrained-intra=1:bframes=2",
+    "refresh": f"{P420} -x264-params intra-refresh=1:keyint=20",
+    "open-gop": f"{P420} -x264-params open-gop=1:keyint=10:bframes=3",
+    "plain-blocks": f"{NOISE} {P420} -qp 1",
+    "plain-blocks-vlc": f"{NOISE} {P420} -qp 1 -coder 0",
+    "plain-blocks-444": f"{NOISE} -pix_fmt yuv444p -qp 1",
 }
 
 
@@ -477,9 +525,9 @@ def main():
             continue
         wide = fmt == "s16le"
         out = "-f s16le" if wide else f"-pix_fmt {fmt} -f rawvideo"
-        if fmt == "mjpeg":
-            y = run(f"{ours} {args} near.avi", work)
-            run(f"{ref} -i near.avi -pix_fmt yuv420p -f rawvideo our.raw", work)
+        if fmt[0] == "@":
+            y = run(f"{ours} {args} near.{fmt[1:]}", work)
+            run(f"{ref} -i near.{fmt[1:]} -pix_fmt yuv420p -f rawvideo our.raw", work)
             run(f"{ref} {YUV} -f rawvideo ref.raw", work)
         else:
             run(f"{ref} {args} {out} ref.raw", work)
@@ -491,6 +539,17 @@ def main():
         d = psnr(bx, by, wide)
         far = abs(len(bx) - len(by)) > (256 if wide else 0)
         check(name, d >= least and not far, f"{d:.1f} dB, {len(bx)} and {len(by)} bytes")
+    for name, args in H264.items():
+        if not chosen("h264-" + name):
+            continue
+        r = run(f"{ref} -f lavfi -i testsrc2=s=176x144:r=25:d=1 -c:v libx264 {args} x264-{name}.h264", work)
+        if r.returncode:
+            print("skip", "h264-" + name, "the reference failed:", r.stderr.strip()[:200])
+            continue
+        x = run(f"{ref} -i x264-{name}.h264 -bitexact -f framemd5 -", work)
+        y = run(f"{ours} -i x264-{name}.h264 -bitexact -f framemd5 -", work)
+        fx, fy = frames(x.stdout), frames(y.stdout)
+        check("h264-" + name, fx == fy and fx, y.stderr.strip()[:300])
     print(f"{good} passed, {len(bad)} failed")
     sys.exit(1 if bad else 0)
 

@@ -2,7 +2,8 @@
 
 use crate::codec::Decoder;
 use crate::h264filter::{filter_picture, FilterRule};
-use crate::h264mb::{Codes, Mb, Picture, Scales, Shape, SliceDecoder, EMPTY};
+use crate::h264common::{Mb, Picture, Scales, Shape, EMPTY};
+use crate::h264mb::{Codes, SliceDecoder};
 use crate::h264par::{make_lists, read_pps, read_slice, Pps, RefInfo, SliceHeader, SliceKind};
 use crate::nal::{self, Sps};
 use avutil::color::{ColorInfo, Matrix, Range};

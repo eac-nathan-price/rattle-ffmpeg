@@ -1,110 +1,13 @@
 //! The slices of H.264: reading macroblocks, and putting them together.
 
 use crate::cabac::{first_state, Cabac, COUNT};
+use crate::h264common::*;
 use crate::h264par::{Pps, SliceHeader, SliceKind};
 use crate::h264pix::{self as pix, Source};
 use crate::h264tab::*;
 use crate::nal::Sps;
 use avutil::bits::BitReader;
 use avutil::error::{err, Result};
-
-pub const INTRA: u8 = 1;
-/// Intra with a mode for each 4x4 or 8x8 block.
-pub const SMALL: u8 = 2;
-pub const PCM: u8 = 4;
-pub const SKIP: u8 = 8;
-/// All of it was predicted with vectors that weren't sent.
-pub const DIRECT: u8 = 16;
-/// It has the same motion everywhere.
-pub const WHOLE: u8 = 32;
-
-/// What's remembered of each macroblock while its picture is decoded.
-#[derive(Clone, Copy)]
-pub struct Mb {
-    /// The slice's number, or -1 before it's decoded.
-    pub slice: i32,
-    pub flags: u8,
-    pub transform8: bool,
-    pub qp: u8,
-    pub chroma_qp: [u8; 2],
-    /// Which 8x8 blocks have levels. Bits 4 and 5 are for chroma, and from bit 8 on for DC levels.
-    pub cbp: u16,
-    pub chroma_mode: u8,
-    /// Which 8x8 blocks were predicted as direct.
-    pub direct: u8,
-    /// Which 4x4 blocks have levels, for the loop filter.
-    pub coded: u16,
-    pub nz: [[u8; 16]; 3],
-    pub modes: [i8; 16],
-    pub mvd: [[[u8; 2]; 16]; 2],
-}
-
-pub const EMPTY: Mb = Mb {
-    slice: -1,
-    flags: 0,
-    transform8: false,
-    qp: 0,
-    chroma_qp: [0; 2],
-    cbp: 0,
-    chroma_mode: 0,
-    direct: 0,
-    coded: 0,
-    nz: [[0; 16]; 3],
-    modes: [2; 16],
-    mvd: [[[0; 2]; 16]; 2],
-};
-
-/// A decoded picture, with the motion that later pictures may borrow.
-pub struct Picture {
-    /// Different for every picture.
-    pub id: i32,
-    pub planes: [Vec<u8>; 3],
-    pub poc: i32,
-    pub frame_num: i32,
-    /// 0 if it's no longer referred to, 1 for a short-term reference and 2 for a long-term one.
-    pub mark: u8,
-    pub long: i32,
-    pub waiting: bool,
-    pub epoch: i64,
-    pub pts: i64,
-    pub duration: i64,
-    pub key: bool,
-    pub kind: SliceKind,
-    /// By macroblock and then by 4x4 block in rows.
-    pub mv: [Vec<[i16; 2]>; 2],
-    /// By macroblock and then by 8x8 block.
-    pub refs: [Vec<i8>; 2],
-    /// The same as picture numbers.
-    pub ids: [Vec<i32>; 2],
-}
-
-/// Which samples each size of plane has.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct Shape {
-    pub mb_width: usize,
-    pub mb_height: usize,
-    /// 0 to 3, for none, 4:2:0, 4:2:2 and 4:4:4.
-    pub chroma: u32,
-}
-
-impl Shape {
-    /// The width and height of a macroblock in a plane.
-    pub fn block(&self, plane: usize) -> (usize, usize) {
-        if plane == 0 {
-            return (16, 16);
-        }
-        match self.chroma {
-            0 => (0, 0),
-            1 => (8, 8),
-            2 => (8, 16),
-            _ => (16, 16),
-        }
-    }
-
-    pub fn stride(&self, plane: usize) -> usize {
-        self.mb_width * self.block(plane).0
-    }
-}
 
 /// Codes of at most four digits after their zeros, found by the zeros and the next three bits.
 #[derive(Clone)]
@@ -177,73 +80,6 @@ impl Codes {
     }
 }
 
-/// The factors that levels are multiplied by, for each list, QP and place.
-pub struct Scales {
-    small: Vec<[i32; 16]>,
-    large: Vec<[i32; 64]>,
-}
-
-/// QPs go up to 51, and 3 more for the DC levels of 4:2:2.
-const QPS: usize = 55;
-
-impl Scales {
-    pub fn new(p: &Pps) -> Scales {
-        let mut s = Scales { small: Vec::new(), large: Vec::new() };
-        for l in 0..6 {
-            for qp in 0..QPS {
-                let mut t = [0i32; 16];
-                for i in 0..16 {
-                    let at = ZIGZAG4[i] as usize;
-                    let class = (at & 1) + (at >> 2 & 1);
-                    t[at] = (p.scaling4[l][i] as i32 * NORM4[qp % 6][class] as i32) << (qp / 6);
-                }
-                s.small.push(t);
-            }
-        }
-        for l in 0..6 {
-            for qp in 0..QPS {
-                let mut t = [0i32; 64];
-                for i in 0..64 {
-                    let at = ZIGZAG8[i] as usize;
-                    let (x, y) = (at & 7, at >> 3);
-                    let class = if x & 3 == 0 && y & 3 == 0 {
-                        0
-                    } else if x & 1 == 1 && y & 1 == 1 {
-                        1
-                    } else if x & 3 == 2 && y & 3 == 2 {
-                        2
-                    } else if x & 1 == 1 && y & 3 == 0 || x & 3 == 0 && y & 1 == 1 {
-                        3
-                    } else if x & 1 == 0 && y & 1 == 0 {
-                        4
-                    } else {
-                        5
-                    };
-                    t[at] = (p.scaling8[l][i] as i32 * NORM8[qp % 6][class] as i32) << (qp / 6);
-                }
-                s.large.push(t);
-            }
-        }
-        s
-    }
-}
-
-pub fn chroma_qp(qp: i32, offset: i32) -> i32 {
-    let v = (qp + offset).clamp(0, 51);
-    if v < 30 {
-        v
-    } else {
-        CHROMA_QP[v as usize - 30] as i32
-    }
-}
-
-const NONE: usize = usize::MAX;
-/// Where the first block lies in the small maps that have the neighbours around them. They are eight wide.
-const FIRST: usize = 12;
-/// References that aren't there, and those that aren't used.
-const AWAY: i8 = -2;
-const UNUSED: i8 = -1;
-
 /// Decodes the macroblocks of one slice.
 pub struct SliceDecoder<'a> {
     sps: &'a Sps,
@@ -277,8 +113,7 @@ pub struct SliceDecoder<'a> {
     last_delta: i32,
     nz: [[u8; 40]; 3],
     modes: [i8; 40],
-    refs: [[i8; 40]; 2],
-    mv: [[[i16; 2]; 40]; 2],
+    motion: [Motion; 2],
     mvd: [[[u8; 2]; 40]; 2],
     direct: [bool; 40],
     coef: Vec<i32>,
@@ -291,10 +126,6 @@ pub struct SliceDecoder<'a> {
 
 fn differs(a: i32, limit: i32) -> bool {
     a < -limit || a > limit
-}
-
-fn median(a: i16, b: i16, c: i16) -> i16 {
-    a.max(b).min(a.min(b).max(c))
 }
 
 /// How far between two references a picture lies, in 256ths. `None` is for no useful answer.
@@ -398,8 +229,7 @@ impl<'a> SliceDecoder<'a> {
             last_delta: 0,
             nz: [[0; 40]; 3],
             modes: [2; 40],
-            refs: [[AWAY; 40]; 2],
-            mv: [[[0; 2]; 40]; 2],
+            motion: [Motion::new(), Motion::new()],
             mvd: [[[0; 2]; 40]; 2],
             direct: [false; 40],
             coef: vec![0; 768],
@@ -545,36 +375,17 @@ impl<'a> SliceDecoder<'a> {
     /// Fills the borders of the maps of vectors and references from the neighbours.
     fn load_motion(&mut self) {
         for l in 0..self.list_count() {
-            self.refs[l] = [AWAY; 40];
-            self.mv[l] = [[0; 2]; 40];
+            self.motion[l].load(self.pic, l, &self.near);
             self.mvd[l] = [[0; 2]; 40];
             if self.near[0] != NONE {
-                let n = self.near[0];
                 for y in 0..4 {
-                    let to = FIRST - 1 + 8 * y;
-                    self.refs[l][to] = self.pic.refs[l][n * 4 + (y >> 1) * 2 + 1];
-                    self.mv[l][to] = self.pic.mv[l][n * 16 + 4 * y + 3];
-                    self.mvd[l][to] = self.grid[n].mvd[l][4 * y + 3];
+                    self.mvd[l][FIRST - 1 + 8 * y] = self.grid[self.near[0]].mvd[l][4 * y + 3];
                 }
             }
             if self.near[1] != NONE {
-                let n = self.near[1];
                 for x in 0..4 {
-                    let to = FIRST - 8 + x;
-                    self.refs[l][to] = self.pic.refs[l][n * 4 + 2 + (x >> 1)];
-                    self.mv[l][to] = self.pic.mv[l][n * 16 + 12 + x];
-                    self.mvd[l][to] = self.grid[n].mvd[l][12 + x];
+                    self.mvd[l][FIRST - 8 + x] = self.grid[self.near[1]].mvd[l][12 + x];
                 }
-            }
-            if self.near[2] != NONE {
-                let n = self.near[2];
-                self.refs[l][FIRST - 4] = self.pic.refs[l][n * 4 + 2];
-                self.mv[l][FIRST - 4] = self.pic.mv[l][n * 16 + 12];
-            }
-            if self.near[3] != NONE {
-                let n = self.near[3];
-                self.refs[l][FIRST - 9] = self.pic.refs[l][n * 4 + 3];
-                self.mv[l][FIRST - 9] = self.pic.mv[l][n * 16 + 15];
             }
         }
         if self.h.kind == SliceKind::B {
@@ -599,11 +410,11 @@ impl<'a> SliceDecoder<'a> {
         for l in 0..self.list_count() {
             for y in 0..4 {
                 for x in 0..4 {
-                    self.pic.mv[l][self.at * 16 + 4 * y + x] = self.mv[l][FIRST + 8 * y + x];
+                    self.pic.mv[l][self.at * 16 + 4 * y + x] = self.motion[l].mv[FIRST + 8 * y + x];
                 }
             }
             for b in 0..4 {
-                let r = self.refs[l][FIRST + 16 * (b >> 1) + 2 * (b & 1)];
+                let r = self.motion[l].refs[FIRST + 16 * (b >> 1) + 2 * (b & 1)];
                 self.pic.refs[l][self.at * 4 + b] = r;
                 self.pic.ids[l][self.at * 4 + b] = if r >= 0 { self.lists[l][r as usize].id } else { -1 };
             }
@@ -618,63 +429,13 @@ impl<'a> SliceDecoder<'a> {
         }
     }
 
-    fn fill_refs(&mut self, l: usize, x: usize, y: usize, w: usize, h: usize, v: i8) {
-        for j in y..y + h {
-            self.refs[l][FIRST + 8 * j + x..FIRST + 8 * j + x + w].fill(v);
-        }
-    }
-
-    fn fill_mv(&mut self, l: usize, x: usize, y: usize, w: usize, h: usize, v: [i16; 2]) {
-        for j in y..y + h {
-            self.mv[l][FIRST + 8 * j + x..FIRST + 8 * j + x + w].fill(v);
-        }
-    }
-
-    /// The neighbour above to the right of a block, or else the one above to the left.
-    fn corner(&self, l: usize, x: usize, y: usize, w: usize) -> usize {
-        let at = FIRST + 8 * y + x;
-        let is_there = if y == 0 {
-            self.refs[l][at - 8 + w] != AWAY
-        } else {
-            x + w < 4 && ORDER[4 * (y - 1) + x + w] < ORDER[4 * y + x]
-        };
-        if is_there {
-            at - 8 + w
-        } else {
-            at - 9
-        }
-    }
-
-    fn predict_mv(&self, l: usize, x: usize, y: usize, w: usize, r: i8) -> [i16; 2] {
-        let at = FIRST + 8 * y + x;
-        let c = self.corner(l, x, y, w);
-        let (ra, rb, rc) = (self.refs[l][at - 1], self.refs[l][at - 8], self.refs[l][c]);
-        let (a, b, c) = (self.mv[l][at - 1], self.mv[l][at - 8], self.mv[l][c]);
-        let same = (ra == r) as u32 + (rb == r) as u32 + (rc == r) as u32;
-        if same == 1 {
-            return if ra == r {
-                a
-            } else if rb == r {
-                b
-            } else {
-                c
-            };
-        }
-        if same == 0 && rb == AWAY && rc == AWAY && ra != AWAY {
-            return a;
-        }
-        [median(a[0], b[0], c[0]), median(a[1], b[1], c[1])]
-    }
-
     fn skip(&mut self) {
         self.load_motion();
         if self.h.kind == SliceKind::P {
             self.grid[self.at].flags = SKIP | WHOLE;
-            let (a, b) = (FIRST - 1, FIRST - 8);
-            let still = |s: &SliceDecoder, i: usize| s.refs[0][i] == AWAY || s.refs[0][i] == 0 && s.mv[0][i] == [0, 0];
-            let mv = if still(self, a) || still(self, b) { [0, 0] } else { self.predict_mv(0, 0, 0, 4, 0) };
-            self.fill_refs(0, 0, 0, 4, 4, 0);
-            self.fill_mv(0, 0, 0, 4, 4, mv);
+            let mv = self.motion[0].skipped();
+            self.motion[0].fill_refs(0, 0, 4, 4, 0);
+            self.motion[0].fill_mv(0, 0, 4, 4, mv);
             self.store_motion();
             self.predict_part(0, 0, 4, 4);
             return;
@@ -695,14 +456,14 @@ impl<'a> SliceDecoder<'a> {
             let mut r = [UNUSED; 2];
             let mut mv = [[0i16; 2]; 2];
             for l in 0..2 {
-                let c = self.corner(l, 0, 0, 4);
-                for v in [self.refs[l][FIRST - 1], self.refs[l][FIRST - 8], self.refs[l][c]] {
+                let c = self.motion[l].corner(0, 0, 4);
+                for v in [self.motion[l].refs[FIRST - 1], self.motion[l].refs[FIRST - 8], self.motion[l].refs[c]] {
                     if v >= 0 && (r[l] < 0 || v < r[l]) {
                         r[l] = v;
                     }
                 }
                 if r[l] >= 0 {
-                    mv[l] = self.predict_mv(l, 0, 0, 4, r[l]);
+                    mv[l] = self.motion[l].predict(0, 0, 4, r[l]);
                 }
             }
             let nothing = r[0] < 0 && r[1] < 0;
@@ -715,8 +476,8 @@ impl<'a> SliceDecoder<'a> {
                 }
                 let (bx, by) = (2 * (b & 1), 2 * (b >> 1));
                 for l in 0..2 {
-                    self.fill_refs(l, bx, by, 2, 2, r[l]);
-                    self.fill_mv(l, bx, by, 2, 2, mv[l]);
+                    self.motion[l].fill_refs(bx, by, 2, 2, r[l]);
+                    self.motion[l].fill_mv(bx, by, 2, 2, mv[l]);
                 }
                 if nothing || col.mark == 2 {
                     continue;
@@ -731,7 +492,7 @@ impl<'a> SliceDecoder<'a> {
                     if !differs(m[0] as i32, 1) && !differs(m[1] as i32, 1) {
                         for l in 0..2 {
                             if r[l] == 0 {
-                                self.fill_mv(l, bx, by, 2, 2, [0, 0]);
+                                self.motion[l].fill_mv(bx, by, 2, 2, [0, 0]);
                             }
                         }
                     }
@@ -742,7 +503,7 @@ impl<'a> SliceDecoder<'a> {
                         if !differs(m[0] as i32, 1) && !differs(m[1] as i32, 1) {
                             for l in 0..2 {
                                 if r[l] == 0 {
-                                    self.fill_mv(l, x, y, 1, 1, [0, 0]);
+                                    self.motion[l].fill_mv(x, y, 1, 1, [0, 0]);
                                 }
                             }
                         }
@@ -768,8 +529,8 @@ impl<'a> SliceDecoder<'a> {
                     }
                 }
             }
-            self.fill_refs(0, bx, by, 2, 2, r as i8);
-            self.fill_refs(1, bx, by, 2, 2, 0);
+            self.motion[0].fill_refs(bx, by, 2, 2, r as i8);
+            self.motion[1].fill_refs(bx, by, 2, 2, 0);
             for i in 0..4 {
                 let (x, y) = (bx + (i & 1), by + (i >> 1));
                 let (cx, cy) = if large { (3 * (b & 1), 3 * (b >> 1)) } else { (x, y) };
@@ -783,8 +544,8 @@ impl<'a> SliceDecoder<'a> {
                         c[j] = (v - m[j] as i32) as i16;
                     }
                 }
-                self.fill_mv(0, x, y, 1, 1, a);
-                self.fill_mv(1, x, y, 1, 1, c);
+                self.motion[0].fill_mv(x, y, 1, 1, a);
+                self.motion[1].fill_mv(x, y, 1, 1, c);
             }
         }
     }
@@ -796,7 +557,7 @@ impl<'a> SliceDecoder<'a> {
             for y in 0..4 {
                 for x in 0..4 {
                     let i = FIRST + 8 * y + x;
-                    same &= self.mv[l][i] == self.mv[l][FIRST] && self.refs[l][i] == self.refs[l][FIRST];
+                    same &= self.motion[l].mv[i] == self.motion[l].mv[FIRST] && self.motion[l].refs[i] == self.motion[l].refs[FIRST];
                 }
             }
         }
@@ -823,7 +584,7 @@ impl<'a> SliceDecoder<'a> {
     /// Predicts the samples of a block from one or two pictures. Places and sizes count 4x4 blocks.
     fn predict_part(&mut self, x: usize, y: usize, w: usize, h: usize) {
         let i = FIRST + 8 * y + x;
-        let r = [self.refs[0][i], if self.h.kind == SliceKind::B { self.refs[1][i] } else { UNUSED }];
+        let r = [self.motion[0].refs[i], if self.h.kind == SliceKind::B { self.motion[1].refs[i] } else { UNUSED }];
         let planes = if self.shape.chroma == 0 { 1 } else { 3 };
         let mut made = [[0u8; 256]; 2];
         for p in 0..planes {
@@ -835,7 +596,7 @@ impl<'a> SliceDecoder<'a> {
                 if r[l] < 0 {
                     continue;
                 }
-                let mv = self.mv[l][i];
+                let mv = self.motion[l].mv[i];
                 let from = self.lists[l][r[l] as usize];
                 let s = Source { bytes: &from.planes[p], stride, w: stride, h: self.shape.mb_height * bh };
                 if bw == 16 {
@@ -1281,7 +1042,7 @@ impl<'a> SliceDecoder<'a> {
             let i = FIRST + 8 * y + x;
             let mut k = 0;
             for (n, add) in [(i - 1, 1), (i - 8, 2)] {
-                if self.refs[l][n] > 0 && !(self.h.kind == SliceKind::B && self.direct[n]) {
+                if self.motion[l].refs[n] > 0 && !(self.h.kind == SliceKind::B && self.direct[n]) {
                     k += add;
                 }
             }
@@ -1384,7 +1145,7 @@ impl<'a> SliceDecoder<'a> {
         for l in 0..self.list_count() {
             for (i, &(x, y, w, h)) in parts.iter().enumerate() {
                 let r = if uses[i] >> l & 1 != 0 { self.read_ref(l, x, y)? } else { UNUSED };
-                self.fill_refs(l, x, y, w, h, r);
+                self.motion[l].fill_refs(x, y, w, h, r);
             }
         }
         for l in 0..self.list_count() {
@@ -1393,21 +1154,21 @@ impl<'a> SliceDecoder<'a> {
                     continue;
                 }
                 let at = FIRST + 8 * y + x;
-                let r = self.refs[l][at];
-                let corner = self.corner(l, x, y, w);
-                let mut p = if shape == 1 && i == 0 && self.refs[l][at - 8] == r {
-                    self.mv[l][at - 8]
-                } else if (shape == 1 && i == 1 || shape == 2 && i == 0) && self.refs[l][at - 1] == r {
-                    self.mv[l][at - 1]
-                } else if shape == 2 && i == 1 && self.refs[l][corner] == r {
-                    self.mv[l][corner]
+                let r = self.motion[l].refs[at];
+                let corner = self.motion[l].corner(x, y, w);
+                let mut p = if shape == 1 && i == 0 && self.motion[l].refs[at - 8] == r {
+                    self.motion[l].mv[at - 8]
+                } else if (shape == 1 && i == 1 || shape == 2 && i == 0) && self.motion[l].refs[at - 1] == r {
+                    self.motion[l].mv[at - 1]
+                } else if shape == 2 && i == 1 && self.motion[l].refs[corner] == r {
+                    self.motion[l].mv[corner]
                 } else {
-                    self.predict_mv(l, x, y, w, r)
+                    self.motion[l].predict(x, y, w, r)
                 };
                 let d = self.read_mvd(l, x, y, w, h);
                 p[0] = p[0].wrapping_add(d[0]);
                 p[1] = p[1].wrapping_add(d[1]);
-                self.fill_mv(l, x, y, w, h, p);
+                self.motion[l].fill_mv(x, y, w, h, p);
             }
         }
         self.store_motion();
@@ -1498,7 +1259,7 @@ impl<'a> SliceDecoder<'a> {
                 } else {
                     self.read_ref(l, x, y)?
                 };
-                self.fill_refs(l, x, y, 2, 2, r);
+                self.motion[l].fill_refs(x, y, 2, 2, r);
             }
         }
         const PARTS: [&[(usize, usize, usize, usize)]; 4] = [
@@ -1515,10 +1276,10 @@ impl<'a> SliceDecoder<'a> {
                 let (bx, by) = (2 * (b & 1), 2 * (b >> 1));
                 for &(px, py, w, h) in PARTS[shapes[b] as usize] {
                     let (x, y) = (bx + px, by + py);
-                    let r = self.refs[l][FIRST + 8 * y + x];
-                    let p = self.predict_mv(l, x, y, w, r);
+                    let r = self.motion[l].refs[FIRST + 8 * y + x];
+                    let p = self.motion[l].predict(x, y, w, r);
                     let d = self.read_mvd(l, x, y, w, h);
-                    self.fill_mv(l, x, y, w, h, [p[0].wrapping_add(d[0]), p[1].wrapping_add(d[1])]);
+                    self.motion[l].fill_mv(x, y, w, h, [p[0].wrapping_add(d[0]), p[1].wrapping_add(d[1])]);
                 }
             }
         }

@@ -3,8 +3,9 @@
 use crate::adpcm::{AdpcmDecoder, AdpcmEncoder};
 use crate::codec::{Decoder, Encoder, EncoderConfig};
 use crate::flac::{FlacDecoder, FlacEncoder};
-use crate::h264dec::H264Decoder;
 use crate::gif::{GifDecoder, GifEncoder};
+use crate::h264dec::H264Decoder;
+use crate::h264enc::H264Encoder;
 use crate::image::{ImageDecoder, ImageEncoder};
 use crate::jpeg::{JpegDecoder, JpegEncoder};
 use crate::pcm::{self, PcmDecoder, PcmEncoder};
@@ -35,7 +36,7 @@ pub fn has_decoder(id: CodecId) -> bool {
 }
 
 pub fn has_encoder(id: CodecId) -> bool {
-    has_decoder(id) && id != CodecId::H264
+    has_decoder(id)
 }
 
 pub fn open_decoder(info: &StreamInfo) -> Result<Box<dyn Decoder>> {
@@ -58,6 +59,7 @@ pub fn open_decoder(info: &StreamInfo) -> Result<Box<dyn Decoder>> {
 pub fn open_encoder(config: &EncoderConfig) -> Result<Box<dyn Encoder>> {
     Ok(match config.input.codec {
         CodecId::RawVideo => Box::new(RawEncoder::new(config)),
+        CodecId::H264 => Box::new(H264Encoder::new(config)?),
         CodecId::Mjpeg => Box::new(JpegEncoder::new(config)?),
         CodecId::Png => Box::new(PngEncoder::new(config)?),
         CodecId::Gif => Box::new(GifEncoder::new(config)?),

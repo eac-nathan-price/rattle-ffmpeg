@@ -41,7 +41,7 @@ const FILE_FLAGS: [&str; 17] = [
     "noautorotate", "copyinkf", "copypriorss", "autoscale", "noautoscale", "ignore_unknown", "seek_timestamp",
 ];
 
-const FILE_VALUES: [&str; 119] = [
+const FILE_VALUES: [&str; 120] = [
     "f", "ss", "sseof", "t", "to", "r", "s", "pix_fmt", "framerate", "video_size", "pixel_format", "ar", "ac",
     "sample_rate", "channels", "loop", "start_number", "stream_loop", "itsoffset", "itsscale", "codec", "pattern_type",
     "thread_queue_size", "probesize", "analyzeduration", "fflags", "display_rotation", "map", "b", "q", "crf", "preset",
@@ -55,7 +55,7 @@ const FILE_VALUES: [&str; 119] = [
     "hls_time", "segment_time", "pass", "passlogfile", "readrate", "err_detect", "ec", "flags2", "deblock", "partitions",
     "me_method", "subq", "trellis", "aq-mode", "qcomp", "video_track_timescale", "cluster_time_limit", "reserve_index_space",
     "write_id3v1", "lpc_coeff_precision", "ignore_loop", "min_delay", "default_delay", "max_gif_delay", "use_wallclock_as_timestamps",
-    "vol",
+    "vol", "qp",
 ];
 
 /// Turns the short names into the full ones.

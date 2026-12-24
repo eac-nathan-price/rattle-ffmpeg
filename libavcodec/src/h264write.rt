@@ -1,0 +1,748 @@
+//! Writes H.264's macroblocks, with variable-length codes or with arithmetic coding.
+
+use crate::cabac::{first_state, COUNT};
+use crate::h264common::*;
+use crate::h264tab::*;
+use avutil::bits::BitWriter;
+
+/// The arithmetic coder.
+pub struct CabacWriter {
+    pub out: BitWriter,
+    low: u32,
+    range: u32,
+    waiting: u32,
+    first: bool,
+    pub states: Vec<u8>,
+}
+
+impl CabacWriter {
+    /// `set` is 0 for I slices, and one more than `cabac_init_idc` for others.
+    pub fn new(out: BitWriter, set: usize, qp: i32) -> CabacWriter {
+        let mut states = Vec::with_capacity(COUNT);
+        for i in 0..COUNT.min(436) {
+            let [m, n] = CONTEXTS[set][i];
+            states.push(first_state(m, n, qp));
+        }
+        CabacWriter { out, low: 0, range: 510, waiting: 0, first: true, states }
+    }
+
+    fn put(&mut self, v: bool) {
+        if self.first {
+            self.first = false;
+        } else {
+            self.out.bit(v);
+        }
+        while self.waiting > 0 {
+            self.out.bit(!v);
+            self.waiting -= 1;
+        }
+    }
+
+    fn settle(&mut self) {
+        while self.range < 256 {
+            if self.low < 256 {
+                self.put(false);
+            } else if self.low >= 512 {
+                self.low -= 512;
+                self.put(true);
+            } else {
+                self.low -= 256;
+                self.waiting += 1;
+            }
+            self.range <<= 1;
+            self.low <<= 1;
+        }
+    }
+
+    pub fn bin(&mut self, context: usize, v: bool) {
+        let s = self.states[context];
+        let less = LPS[(s >> 1) as usize & 63][(self.range >> 6) as usize & 3] as u32;
+        self.range -= less;
+        if v == (s & 1 != 0) {
+            if s < 124 {
+                self.states[context] = s + 2;
+            }
+        } else {
+            self.low += self.range;
+            self.range = less;
+            self.states[context] = if s < 2 { s ^ 1 } else { AFTER_LPS[(s >> 1) as usize & 63] << 1 | s & 1 };
+        }
+        self.settle();
+    }
+
+    pub fn bypass(&mut self, v: bool) {
+        self.low <<= 1;
+        if v {
+            self.low += self.range;
+        }
+        if self.low >= 1024 {
+            self.low -= 1024;
+            self.put(true);
+        } else if self.low < 512 {
+            self.put(false);
+        } else {
+            self.low -= 512;
+            self.waiting += 1;
+        }
+    }
+
+    /// Tells whether this is the end. After it, only the padding is missing.
+    pub fn terminate(&mut self, v: bool) {
+        self.range -= 2;
+        if !v {
+            self.settle();
+            return;
+        }
+        self.low += self.range;
+        self.range = 2;
+        self.settle();
+        self.put(self.low >> 9 & 1 != 0);
+        self.out.put(2, self.low >> 7 & 3 | 1);
+    }
+
+    /// Writes a number in an Exp-Golomb code that starts with `k` digits.
+    fn golomb(&mut self, mut v: u32, mut k: u32) {
+        while v >= 1 << k {
+            self.bypass(true);
+            v -= 1 << k;
+            k += 1;
+        }
+        self.bypass(false);
+        while k > 0 {
+            k -= 1;
+            self.bypass(v >> k & 1 != 0);
+        }
+    }
+}
+
+/// What was chosen for a macroblock.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Small,
+    /// Intra with one mode for the whole.
+    Large(u32),
+    /// In one, two or four parts: 16x16, 16x8, 8x16 and 8x8.
+    Inter(u32),
+}
+
+/// Everything about a macroblock that is written.
+pub struct Coded {
+    pub kind: Kind,
+    /// For each 4x4 block in coding order: -1 if the mode is the expected one, or else what's sent.
+    pub modes: [i8; 16],
+    pub chroma_mode: u32,
+    pub mvd: [[i16; 2]; 4],
+    pub cbp: u32,
+    /// Levels in scan order, with blocks in coding order.
+    pub luma: [[i32; 16]; 16],
+    pub luma_dc: [i32; 16],
+    pub chroma_dc: [[i32; 4]; 2],
+    pub chroma: [[[i32; 16]; 4]; 2],
+}
+
+impl Coded {
+    pub fn new() -> Coded {
+        Coded {
+            kind: Kind::Small,
+            modes: [-1; 16],
+            chroma_mode: 0,
+            mvd: [[0; 2]; 4],
+            cbp: 0,
+            luma: [[0; 16]; 16],
+            luma_dc: [0; 16],
+            chroma_dc: [[0; 4]; 2],
+            chroma: [[[0; 16]; 4]; 2],
+        }
+    }
+}
+
+pub const PARTS: [&[(usize, usize, usize, usize)]; 4] = [
+    &[(0, 0, 4, 4)],
+    &[(0, 0, 4, 2), (0, 2, 4, 2)],
+    &[(0, 0, 2, 4), (2, 0, 2, 4)],
+    &[(0, 0, 2, 2), (2, 0, 2, 2), (0, 2, 2, 2), (2, 2, 2, 2)],
+];
+
+/// Writes the macroblocks of one slice.
+pub struct SliceWriter {
+    cabac: Option<CabacWriter>,
+    bits: BitWriter,
+    is_p: bool,
+    skipped: u32,
+    cbp_intra: [u8; 48],
+    cbp_inter: [u8; 48],
+    near: [usize; 4],
+    /// Counts of levels, with the neighbours' around them.
+    nz: [[u8; 40]; 3],
+}
+
+impl SliceWriter {
+    /// Goes on after a slice header.
+    pub fn new(mut head: BitWriter, cabac: bool, is_p: bool, qp: i32) -> SliceWriter {
+        let mut w = SliceWriter {
+            cabac: None,
+            bits: BitWriter::new(),
+            is_p,
+            skipped: 0,
+            cbp_intra: [0; 48],
+            cbp_inter: [0; 48],
+            near: [NONE; 4],
+            nz: [[0; 40]; 3],
+        };
+        if cabac {
+            while !head.is_aligned() {
+                head.bit(true);
+            }
+            w.cabac = Some(CabacWriter::new(head, is_p as usize, qp));
+        } else {
+            w.bits = head;
+        }
+        for i in 0..48 {
+            w.cbp_intra[CBP_INTRA[i] as usize] = i as u8;
+            w.cbp_inter[CBP_INTER[i] as usize] = i as u8;
+        }
+        w
+    }
+
+    /// Ends the slice and gives its bytes.
+    pub fn finish(mut self) -> Vec<u8> {
+        match self.cabac.take() {
+            Some(mut c) => {
+                // The last bit that the coder wrote is already the one that marks the end.
+                c.out.align_zero();
+                c.out.finish()
+            }
+            None => {
+                if self.skipped > 0 {
+                    self.bits.ue(self.skipped);
+                }
+                self.bits.trailing();
+                self.bits.finish()
+            }
+        }
+    }
+
+    pub fn bit_count(&self) -> usize {
+        match &self.cabac {
+            Some(c) => c.out.bit_count(),
+            None => self.bits.bit_count(),
+        }
+    }
+
+    fn near_has(&self, grid: &[Mb], i: usize, flags: u8) -> bool {
+        self.near[i] != NONE && grid[self.near[i]].flags & flags != 0
+    }
+
+    fn skip_flag(&mut self, grid: &[Mb], v: bool) {
+        let mut k = 11;
+        for i in 0..2 {
+            if self.near[i] != NONE && !self.near_has(grid, i, SKIP) {
+                k += 1;
+            }
+        }
+        if let Some(c) = &mut self.cabac {
+            c.bin(k, v);
+        }
+    }
+
+    pub fn skip(&mut self, grid: &[Mb], near: &[usize; 4], is_last: bool) {
+        self.near = *near;
+        if self.cabac.is_none() {
+            self.skipped += 1;
+            return;
+        }
+        self.skip_flag(grid, true);
+        if let Some(c) = &mut self.cabac {
+            c.terminate(is_last);
+        }
+    }
+
+    /// Writes one macroblock, and notes in the grid what its neighbours will look at.
+    pub fn macroblock(&mut self, grid: &mut [Mb], at: usize, near: &[usize; 4], m: &Coded, is_last: bool) {
+        self.near = *near;
+        let intra = match m.kind {
+            Kind::Inter(_) => false,
+            _ => true,
+        };
+        self.load_counts(grid, intra);
+        if self.is_p {
+            if self.cabac.is_some() {
+                self.skip_flag(grid, false);
+            } else {
+                self.bits.ue(self.skipped);
+                self.skipped = 0;
+            }
+        }
+        match m.kind {
+            Kind::Small => grid[at].flags = INTRA | SMALL,
+            Kind::Large(_) => grid[at].flags = INTRA,
+            Kind::Inter(shape) => grid[at].flags = if shape == 0 { WHOLE } else { 0 },
+        }
+        self.kind(grid, m);
+        if m.kind == Kind::Small {
+            for b in 0..16 {
+                self.mode(m.modes[b]);
+            }
+        }
+        if intra {
+            self.chroma_mode(grid, m.chroma_mode);
+            grid[at].chroma_mode = m.chroma_mode as u8;
+        }
+        if let Kind::Inter(shape) = m.kind {
+            self.vectors(grid, at, m, shape);
+        }
+        let is_large = match m.kind {
+            Kind::Large(_) => true,
+            _ => false,
+        };
+        if !is_large {
+            self.block_pattern(grid, m.cbp, intra);
+        }
+        grid[at].cbp = m.cbp as u16;
+        if m.cbp != 0 || is_large {
+            // The QP stays the same.
+            match &mut self.cabac {
+                Some(c) => c.bin(60, false),
+                None => self.bits.se(0),
+            }
+            self.residual(grid, at, m, is_large, intra);
+        }
+        let mut coded = 0u16;
+        for p in 0..3 {
+            for i in 0..16 {
+                let n = self.nz[p][FIRST + 8 * (i >> 2) + (i & 3)];
+                grid[at].nz[p][i] = n;
+                if p == 0 && n != 0 {
+                    coded |= 1 << i;
+                }
+            }
+        }
+        grid[at].coded = coded;
+        if let Some(c) = &mut self.cabac {
+            c.terminate(is_last);
+        }
+    }
+
+    fn load_counts(&mut self, grid: &[Mb], intra: bool) {
+        let away = if self.cabac.is_none() || intra { 64 } else { 0 };
+        for p in 0..3 {
+            let size = if p == 0 { 4 } else { 2 };
+            self.nz[p] = [0; 40];
+            for i in 0..size {
+                self.nz[p][FIRST - 1 + 8 * i] = match self.near[0] {
+                    NONE => away,
+                    n => grid[n].nz[p][4 * i + size - 1],
+                };
+                self.nz[p][FIRST - 8 + i] = match self.near[1] {
+                    NONE => away,
+                    n => grid[n].nz[p][4 * size - 4 + i],
+                };
+            }
+        }
+    }
+
+    fn kind(&mut self, grid: &[Mb], m: &Coded) {
+        let c = match &mut self.cabac {
+            None => {
+                let base = if self.is_p { 5 } else { 0 };
+                match m.kind {
+                    Kind::Small => self.bits.ue(base),
+                    Kind::Large(mode) => {
+                        self.bits.ue(base + 1 + mode + 4 * (m.cbp >> 4) + if m.cbp & 15 != 0 { 12 } else { 0 })
+                    }
+                    Kind::Inter(shape) => {
+                        self.bits.ue(shape);
+                        if shape == 3 {
+                            // Every quarter has one vector.
+                            self.bits.put(4, 15);
+                        }
+                    }
+                }
+                return;
+            }
+            Some(c) => c,
+        };
+        if let Kind::Inter(shape) = m.kind {
+            c.bin(14, false);
+            c.bin(15, shape == 1 || shape == 2);
+            if shape == 1 || shape == 2 {
+                c.bin(17, shape == 1);
+            } else {
+                c.bin(16, shape == 3);
+            }
+            if shape == 3 {
+                for _ in 0..4 {
+                    c.bin(21, true);
+                }
+            }
+            return;
+        }
+        let mut s = 17;
+        let mut k = 0;
+        let mut first = 17;
+        if self.is_p {
+            c.bin(14, true);
+        } else {
+            first = 3;
+            for i in 0..2 {
+                if self.near[i] != NONE && grid[self.near[i]].flags & SMALL == 0 {
+                    first += 1;
+                }
+            }
+            s = 5;
+            k = 1;
+        }
+        let mode = match m.kind {
+            Kind::Large(mode) => mode,
+            _ => {
+                c.bin(first, false);
+                return;
+            }
+        };
+        c.bin(first, true);
+        c.terminate(false);
+        c.bin(s + 1, m.cbp & 15 != 0);
+        c.bin(s + 2, m.cbp >> 4 != 0);
+        if m.cbp >> 4 != 0 {
+            c.bin(s + 2 + k, m.cbp >> 4 == 2);
+        }
+        c.bin(s + 3 + k, mode & 2 != 0);
+        c.bin(s + 3 + 2 * k, mode & 1 != 0);
+    }
+
+    fn mode(&mut self, v: i8) {
+        match &mut self.cabac {
+            None => {
+                self.bits.bit(v < 0);
+                if v >= 0 {
+                    self.bits.put(3, v as u32);
+                }
+            }
+            Some(c) => {
+                c.bin(68, v < 0);
+                if v >= 0 {
+                    for i in 0..3 {
+                        c.bin(69, v >> i & 1 != 0);
+                    }
+                }
+            }
+        }
+    }
+
+    fn chroma_mode(&mut self, grid: &[Mb], v: u32) {
+        let c = match &mut self.cabac {
+            None => return self.bits.ue(v),
+            Some(c) => c,
+        };
+        let mut k = 64;
+        for i in 0..2 {
+            if self.near[i] != NONE && grid[self.near[i]].chroma_mode != 0 {
+                k += 1;
+            }
+        }
+        c.bin(k, v > 0);
+        if v > 0 {
+            c.bin(67, v > 1);
+            if v > 1 {
+                c.bin(67, v > 2);
+            }
+        }
+    }
+
+    fn vectors(&mut self, grid: &mut [Mb], at: usize, m: &Coded, shape: u32) {
+        let mut sizes = [[0u8; 2]; 40];
+        if let Some(_) = &self.cabac {
+            for i in 0..4 {
+                if self.near[0] != NONE {
+                    sizes[FIRST - 1 + 8 * i] = grid[self.near[0]].mvd[0][4 * i + 3];
+                }
+                if self.near[1] != NONE {
+                    sizes[FIRST - 8 + i] = grid[self.near[1]].mvd[0][12 + i];
+                }
+            }
+        }
+        for (n, &(x, y, w, h)) in PARTS[shape as usize].iter().enumerate() {
+            let d = m.mvd[n];
+            let c = match &mut self.cabac {
+                None => {
+                    self.bits.se(d[0] as i32);
+                    self.bits.se(d[1] as i32);
+                    continue;
+                }
+                Some(c) => c,
+            };
+            let i = FIRST + 8 * y + x;
+            let mut size = [0u8; 2];
+            for j in 0..2 {
+                let base = if j == 0 { 40 } else { 47 };
+                let sum = sizes[i - 1][j] as u32 + sizes[i - 8][j] as u32;
+                let v = (d[j] as i32).unsigned_abs();
+                size[j] = v.min(70) as u8;
+                c.bin(base + (sum > 2) as usize + (sum > 32) as usize, v > 0);
+                if v == 0 {
+                    continue;
+                }
+                let mut k = 3;
+                for b in 1..v.min(9) {
+                    c.bin(base + k, true);
+                    if b < 4 {
+                        k += 1;
+                    }
+                }
+                if v < 9 {
+                    c.bin(base + k, false);
+                } else {
+                    c.golomb(v - 9, 3);
+                }
+                c.bypass(d[j] < 0);
+            }
+            for j in 0..h {
+                sizes[i + 8 * j..i + 8 * j + w].fill(size);
+            }
+        }
+        for y in 0..4 {
+            for x in 0..4 {
+                grid[at].mvd[0][4 * y + x] = sizes[FIRST + 8 * y + x];
+            }
+        }
+    }
+
+    fn block_pattern(&mut self, grid: &[Mb], cbp: u32, intra: bool) {
+        let c = match &mut self.cabac {
+            None => {
+                let t = if intra { &self.cbp_intra } else { &self.cbp_inter };
+                return self.bits.ue(t[cbp as usize] as u32);
+            }
+            Some(c) => c,
+        };
+        let a = if self.near[0] == NONE { 0x0f } else { grid[self.near[0]].cbp as u32 };
+        let b = if self.near[1] == NONE { 0x0f } else { grid[self.near[1]].cbp as u32 };
+        for i in 0..4 {
+            let left = if i & 1 == 0 { a >> (i + 1) } else { cbp >> (i - 1) };
+            let top = if i < 2 { b >> (i + 2) } else { cbp >> (i - 2) };
+            c.bin(73 + (left & 1 == 0) as usize + 2 * (top & 1 == 0) as usize, cbp >> i & 1 != 0);
+        }
+        let (a, b) = (a >> 4 & 3, b >> 4 & 3);
+        c.bin(77 + (a != 0) as usize + 2 * (b != 0) as usize, cbp >> 4 != 0);
+        if cbp >> 4 != 0 {
+            c.bin(81 + (a & 2 != 0) as usize + 2 * (b & 2 != 0) as usize, cbp >> 4 == 2);
+        }
+    }
+
+    fn near_count(&self, p: usize, at: usize) -> i32 {
+        let n = self.nz[p][at - 1] as i32 + self.nz[p][at - 8] as i32;
+        if n < 64 {
+            (n + 1) >> 1
+        } else {
+            n & 31
+        }
+    }
+
+    fn residual(&mut self, grid: &mut [Mb], at: usize, m: &Coded, is_large: bool, intra: bool) {
+        if is_large {
+            if self.cabac.is_some() {
+                self.dc_levels(grid, at, &m.luma_dc, 0, 8, true);
+            } else {
+                let near = self.near_count(0, FIRST);
+                self.run_levels(&m.luma_dc, near);
+            }
+        }
+        for b in 0..16 {
+            if m.cbp >> (b >> 2) & 1 == 0 {
+                continue;
+            }
+            let to = FIRST + 8 * BLOCK_Y[b] as usize + BLOCK_X[b] as usize;
+            if is_large {
+                self.block(0, to, 1, &m.luma[b][1..]);
+            } else {
+                self.block(0, to, 2, &m.luma[b]);
+            }
+        }
+        if m.cbp >> 4 == 0 {
+            return;
+        }
+        for p in 0..2 {
+            if self.cabac.is_some() {
+                self.dc_levels(grid, at, &m.chroma_dc[p], 3, 11 + p, intra);
+            } else {
+                self.run_levels(&m.chroma_dc[p], -1);
+            }
+        }
+        if m.cbp >> 4 == 2 {
+            for p in 0..2 {
+                for b in 0..4 {
+                    self.block(1 + p, FIRST + 8 * (b >> 1) + (b & 1), 4, &m.chroma[p][b][1..]);
+                }
+            }
+        }
+    }
+
+    /// Writes DC levels with arithmetic coding. `bit` is where the grid says whether there are any.
+    fn dc_levels(&mut self, grid: &mut [Mb], at: usize, levels: &[i32], kind: usize, bit: usize, intra: bool) {
+        let mut k = 85 + 4 * kind;
+        for i in 0..2 {
+            let set = if self.near[i] == NONE { intra } else { grid[self.near[i]].cbp >> bit & 1 != 0 };
+            if set {
+                k += 1 + i;
+            }
+        }
+        let some = levels.iter().any(|v: &i32| *v != 0);
+        if let Some(c) = &mut self.cabac {
+            c.bin(k, some);
+        }
+        if some {
+            grid[at].cbp |= 1 << bit;
+            self.map_levels(levels, kind);
+        }
+    }
+
+    fn block(&mut self, p: usize, to: usize, kind: usize, levels: &[i32]) {
+        let n = levels.iter().filter(|v: &&i32| **v != 0).count();
+        if self.cabac.is_some() {
+            let k = 85 + 4 * kind + (self.nz[p][to - 1] != 0) as usize + 2 * (self.nz[p][to - 8] != 0) as usize;
+            if let Some(c) = &mut self.cabac {
+                c.bin(k, n > 0);
+            }
+            if n > 0 {
+                self.map_levels(levels, kind);
+            }
+        } else {
+            let near = self.near_count(p, to);
+            self.run_levels(levels, near);
+        }
+        self.nz[p][to] = n as u8;
+    }
+
+    fn map_levels(&mut self, levels: &[i32], kind: usize) {
+        const PLACE: [usize; 5] = [0, 15, 29, 44, 47];
+        const SIZE: [usize; 5] = [0, 10, 20, 30, 39];
+        let c = match &mut self.cabac {
+            Some(c) => c,
+            None => return,
+        };
+        let max = levels.len();
+        let mut last = 0;
+        for i in 0..max {
+            if levels[i] != 0 {
+                last = i;
+            }
+        }
+        for i in 0..max - 1 {
+            let some = levels[i] != 0;
+            c.bin(105 + PLACE[kind] + i, some);
+            if some {
+                c.bin(166 + PLACE[kind] + i, i == last);
+                if i == last {
+                    break;
+                }
+            }
+        }
+        let base = 227 + SIZE[kind];
+        let most = if kind == 3 { 3 } else { 4 };
+        let mut ones = 0;
+        let mut more = 0;
+        for i in (0..last + 1).rev() {
+            let v = levels[i].unsigned_abs();
+            if v == 0 {
+                continue;
+            }
+            c.bin(base + if more > 0 { 0 } else { (1 + ones).min(4) }, v > 1);
+            if v == 1 {
+                ones += 1;
+            } else {
+                let at = base + 5 + more.min(most);
+                for _ in 2..v.min(15) {
+                    c.bin(at, true);
+                }
+                if v < 15 {
+                    c.bin(at, false);
+                } else {
+                    c.golomb(v - 15, 0);
+                }
+                more += 1;
+            }
+            c.bypass(levels[i] < 0);
+        }
+    }
+
+    /// Writes levels with variable-length codes. `near` is how many levels the neighbours have, or -1 for chroma DC.
+    fn run_levels(&mut self, levels: &[i32], near: i32) {
+        let w = &mut self.bits;
+        let max = levels.len();
+        let mut places = [0usize; 16];
+        let mut total = 0;
+        for i in (0..max).rev() {
+            if levels[i] != 0 {
+                places[total] = i;
+                total += 1;
+            }
+        }
+        let mut ones = 0;
+        while ones < total && ones < 3 && levels[places[ones]].abs() == 1 {
+            ones += 1;
+        }
+        let token = total * 4 + ones;
+        if near < 0 {
+            w.put(DC_TOKEN_LEN[token] as u32, DC_TOKEN_BITS[token] as u32);
+        } else if near >= 8 {
+            w.put(6, if total == 0 { 3 } else { token as u32 - 4 });
+        } else {
+            let t = if near < 2 { 0 } else if near < 4 { 1 } else { 2 };
+            w.put(TOKEN_LEN[t][token] as u32, TOKEN_BITS[t][token] as u32);
+        }
+        if total == 0 {
+            return;
+        }
+        for i in 0..ones {
+            w.bit(levels[places[i]] < 0);
+        }
+        let mut size = if total > 10 && ones < 3 { 1 } else { 0 };
+        for i in ones..total {
+            let v = levels[places[i]];
+            let mut code = 2 * v.unsigned_abs() - 2 + (v < 0) as u32;
+            if i == ones && ones < 3 {
+                code -= 2;
+            }
+            if size == 0 && code < 14 {
+                w.put(code + 1, 1);
+            } else if size == 0 && code < 30 {
+                w.put(15, 1);
+                w.put(4, code - 14);
+            } else if size > 0 && code < 15 << size {
+                w.put((code >> size) + 1, 1);
+                w.put(size, code & ((1 << size) - 1));
+            } else {
+                code -= if size == 0 { 30 } else { 15 << size };
+                let mut prefix = 15;
+                while code >= (1 << (prefix - 2)) - 4096 {
+                    prefix += 1;
+                }
+                w.put(prefix + 1, 1);
+                w.put(prefix - 3, code - ((1 << (prefix - 3)) - 4096));
+            }
+            if size == 0 {
+                size = 1;
+            }
+            if v.abs() > 3 << (size - 1) && size < 6 {
+                size += 1;
+            }
+        }
+        let mut zeros = places[0] + 1 - total;
+        if total < max {
+            if max == 4 {
+                w.put(DC_ZEROS_LEN[total - 1][zeros] as u32, DC_ZEROS_BITS[total - 1][zeros] as u32);
+            } else {
+                w.put(ZEROS_LEN[total - 1][zeros] as u32, ZEROS_BITS[total - 1][zeros] as u32);
+            }
+        }
+        for i in 1..total {
+            if zeros == 0 {
+                break;
+            }
+            let run = places[i - 1] - places[i] - 1;
+            let t = zeros.min(7) - 1;
+            w.put(RUN_LEN[t][run] as u32, RUN_BITS[t][run] as u32);
+            zeros -= run;
+        }
+    }
+}

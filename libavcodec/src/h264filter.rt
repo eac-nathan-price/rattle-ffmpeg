@@ -1,6 +1,6 @@
 //! H.264's loop filter, which smooths the edges of blocks once a picture is decoded.
 
-use crate::h264mb::{Mb, Picture, Shape, INTRA, WHOLE};
+use crate::h264common::{Mb, Picture, Shape, INTRA, WHOLE};
 use crate::h264pix::filter_edge;
 
 /// What a slice says about the filter.
