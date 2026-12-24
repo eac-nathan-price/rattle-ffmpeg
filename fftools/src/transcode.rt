@@ -365,8 +365,7 @@ impl Job {
                     _ => {}
                 }
             }
-            // FFmpeg leaves them in for Matroska, whose times then start below 0.
-            let lead = if start.is_some() || c.format == "matroska" { 0 } else { info.priming };
+            let lead = if start.is_some() && info.codec != CodecId::Opus { 0 } else { c.lead(&info) };
             streams.push(InStream {
                 info,
                 decoder: None,
@@ -1198,8 +1197,8 @@ impl Job {
                             self.flush_decoder(f, s)?;
                             self.inputs[f].streams[s].next = NOPTS;
                             self.inputs[f].streams[s].next_dts = NOPTS;
-                            if self.inputs[f].seek.is_none() && self.inputs[f].demux.container().format != "matroska" {
-                                self.inputs[f].streams[s].lead = self.inputs[f].streams[s].info.priming;
+                            if self.inputs[f].seek.is_none() {
+                                self.inputs[f].streams[s].lead = self.inputs[f].demux.container().lead(&self.inputs[f].streams[s].info);
                             }
                         }
                         return Ok(());

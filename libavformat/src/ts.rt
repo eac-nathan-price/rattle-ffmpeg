@@ -1,6 +1,8 @@
 //! Reads MPEG transport streams.
 
 use crate::format::{Container, Demuxer};
+use crate::ogg::opus_samples;
+use crate::tsenc::{OPUS_MAPS, OPUS_PAIRS, OPUS_STREAMS};
 use avcodec::{aacconf, mpaudio, nal};
 use avutil::bytes::be16;
 use avutil::error::{err, Result};
@@ -78,6 +80,59 @@ fn codec_of(kind: u32, descriptors: &[u8]) -> CodecId {
         }
         _ => CodecId::None,
     }
+}
+
+/// Makes the header that Opus has elsewhere, from a code for its channels.
+fn describe_opus(descriptors: &[u8], s: &mut StreamInfo) {
+    let mut code = 2;
+    let mut at = 0;
+    while at + 2 <= descriptors.len() {
+        let n = descriptors[at + 1] as usize;
+        if descriptors[at] == 0x7f && n >= 2 && at + 4 <= descriptors.len() && descriptors[at + 2] == 0x80 {
+            code = descriptors[at + 3] as usize;
+        }
+        at += 2 + n;
+    }
+    if code > 8 {
+        return;
+    }
+    let channels = if code == 0 { 2 } else { code };
+    let mut x = b"OpusHead\x01".to_vec();
+    x.push(channels as u8);
+    x.resize(if code <= 2 && code > 0 { 19 } else { 21 + channels }, 0);
+    x[12] = 0x80;
+    x[13] = 0xbb;
+    x[18] = if code == 0 { 255 } else { (channels > 2) as u8 };
+    if x.len() > 19 {
+        x[19] = OPUS_STREAMS[code];
+        x[20] = OPUS_PAIRS[code];
+        x[21..].copy_from_slice(&OPUS_MAPS[channels - 1][..channels]);
+    }
+    s.extradata = x;
+    s.channels = channels;
+    s.sample_rate = 48000;
+}
+
+/// Where an Opus packet starts and ends, after the header that says so.
+fn open_opus(b: &[u8]) -> Option<(usize, usize)> {
+    if b.len() < 3 || be16(b, 0) >> 5 != 0x3ff {
+        return None;
+    }
+    let mut at = 2;
+    let mut size = 0;
+    loop {
+        let n = *b.get(at)? as usize;
+        at += 1;
+        size += n;
+        if n != 255 {
+            break;
+        }
+    }
+    at += if b[1] & 0x10 != 0 { 2 } else { 0 } + if b[1] & 8 != 0 { 2 } else { 0 };
+    if b[1] & 4 != 0 {
+        at += 1 + *b.get(at)? as usize;
+    }
+    if size > 0 && at + size <= b.len() { Some((at, at + size)) } else { None }
 }
 
 fn stamp(b: &[u8]) -> i64 {
@@ -244,6 +299,23 @@ impl Track {
                 }
                 self.rest = self.rest[at..].to_vec();
             }
+            CodecId::Opus if open_opus(&unit).is_some() => {
+                let mut at = 0;
+                let mut now = self.pts;
+                while let Some((from, to)) = open_opus(&unit[at..]) {
+                    let mut p = Packet::new(unit[at + from..at + to].to_vec());
+                    p.stream = stream;
+                    p.pos = if at == 0 { self.pos } else { -1 };
+                    p.pts = now;
+                    p.dts = now;
+                    p.duration = opus_samples(&p.bytes) * 90000 / 48000;
+                    if now != NOPTS {
+                        now += p.duration;
+                    }
+                    o.push_back(p);
+                    at += to;
+                }
+            }
             _ => {
                 if unit.is_empty() {
                     return;
@@ -274,7 +346,7 @@ impl Track {
             self.first = if self.first == NOPTS || p.pts < self.first { p.pts } else { self.first };
             // Sound is taken to last until one frame after the last time that is stated, as the reference does.
             let from = if self.info.kind == MediaType::Audio && self.stated != NOPTS { self.stated.min(p.pts) } else { p.pts };
-            let end = from + p.duration;
+            let end = from + if self.info.codec == CodecId::Opus { 0 } else { p.duration };
             self.end = if end > self.end { end } else { self.end };
         }
         let s = &mut self.info;
@@ -427,7 +499,12 @@ impl TsDemuxer {
                         if codec != CodecId::None && !self.tracks.iter().any(|t| t.pid == p) {
                             let mut t = Track::new(p, codec);
                             read_language(&whole[k + 5..(k + 5 + n).min(end)], &mut t.info);
-                            t.info.tag = format!("[{}][0][0][0]", whole[k]);
+                            if codec == CodecId::Opus {
+                                describe_opus(&whole[k + 5..(k + 5 + n).min(end)], &mut t.info);
+                                t.info.tag = "Opus".to_string();
+                            } else {
+                                t.info.tag = format!("[{}][0][0][0]", whole[k]);
+                            }
                             self.tracks.push(t);
                         }
                         k += 5 + n;

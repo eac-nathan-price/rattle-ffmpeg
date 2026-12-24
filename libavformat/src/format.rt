@@ -4,7 +4,7 @@ use avutil::dict::Dict;
 use avutil::error::Result;
 use avutil::frame::Packet;
 use avutil::rational::NOPTS;
-use avutil::stream::StreamInfo;
+use avutil::stream::{CodecId, StreamInfo};
 
 /// What a file says about itself as a whole.
 #[derive(Debug, Clone)]
@@ -29,6 +29,12 @@ impl Container {
             start_time: NOPTS,
             bit_rate: 0,
         }
+    }
+
+    /// How many samples at the start of a stream aren't to be heard.
+    /// FFmpeg leaves them in for Matroska, whose times then start below 0. But Opus drops them itself.
+    pub fn lead(&self, s: &StreamInfo) -> usize {
+        if self.format == "matroska" && s.codec != CodecId::Opus { 0 } else { s.priming }
     }
 }
 

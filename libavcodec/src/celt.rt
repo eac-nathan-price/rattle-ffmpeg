@@ -1,0 +1,1346 @@
+//! The half of Opus that codes sound as lines of a spectrum, called CELT.
+//! It follows the reference decoder, libopus, whose license is in `COPYING.opus`.
+
+use crate::opustab::*;
+use crate::rangedec::RangeDecoder;
+
+const COUNT: usize = 21;
+/// The lines in the shortest frame, and also how far frames overlap.
+const SHORT: usize = 120;
+const HISTORY: usize = 1026;
+
+/// `U(n, k)` of the standard: half the ways to put `k` pulses on `n` places with the first one used.
+struct Pulses {
+    u: Vec<u32>,
+}
+
+const MOST_PULSES: usize = 130;
+const MOST_PLACES: usize = 177;
+
+impl Pulses {
+    fn new() -> Pulses {
+        let mut u = vec![0u32; MOST_PLACES * MOST_PULSES];
+        for n in 1..MOST_PLACES {
+            for k in 1..MOST_PULSES {
+                let (up, left) = (u[(n - 1) * MOST_PULSES + k], u[n * MOST_PULSES + k - 1]);
+                let corner = u[(n - 1) * MOST_PULSES + k - 1];
+                let v = if n == 1 { 1 } else { up.saturating_add(left).saturating_add(corner) };
+                u[n * MOST_PULSES + k] = v;
+            }
+        }
+        Pulses { u }
+    }
+
+    fn at(&self, n: usize, k: usize) -> u32 {
+        self.u[n * MOST_PULSES + k]
+    }
+
+    /// Reads where `k` pulses are, and gives the sum of their squares.
+    fn read(&self, r: &mut RangeDecoder, mut k: usize, out: &mut [i32]) -> f32 {
+        let n = out.len();
+        let mut i = r.uniform(self.at(n, k).saturating_add(self.at(n, k + 1)));
+        let mut sum = 0i32;
+        for j in 0..n {
+            let left = n - j;
+            let half = self.at(left, k + 1);
+            let negative = i >= half;
+            if negative {
+                i -= half;
+            }
+            let before = k;
+            while self.at(left, k) > i {
+                k -= 1;
+            }
+            i -= self.at(left, k);
+            let v = (before - k) as i32;
+            out[j] = if negative { -v } else { v };
+            sum += v * v;
+        }
+        sum as f32
+    }
+}
+
+/// How many pulses the `i`th choice has.
+fn pulse_count(i: usize) -> usize {
+    if i < 8 { i } else { (8 + (i & 7)) << ((i >> 3) - 1) }
+}
+
+/// The cost of each choice of pulses for a band, in eighths of a bit, less one.
+fn costs(band: usize, size: i32) -> &'static [u8] {
+    let at = COST_AT[(size + 1) as usize][band].max(0) as usize;
+    let n = COSTS[at] as usize;
+    &COSTS[at..at + n + 1]
+}
+
+fn best_choice(costs: &[u8], bits: i32) -> usize {
+    let bits = bits - 1;
+    let (mut lo, mut hi) = (0, costs[0] as usize);
+    for _ in 0..6 {
+        let mid = (lo + hi + 1) >> 1;
+        if costs[mid] as i32 >= bits {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    let low = if lo == 0 { -1 } else { costs[lo] as i32 };
+    if bits - low <= costs[hi] as i32 - bits { lo } else { hi }
+}
+
+fn cost(costs: &[u8], choice: usize) -> i32 {
+    if choice == 0 { 0 } else { costs[choice] as i32 + 1 }
+}
+
+fn random(seed: u32) -> u32 {
+    seed.wrapping_mul(1664525).wrapping_add(1013904223)
+}
+
+/// A product of two numbers of 16 bits, scaled by `1 << 15` and rounded.
+fn scaled(a: i32, b: i32) -> i32 {
+    (16384 + a as i16 as i32 * b as i16 as i32) >> 15
+}
+
+/// The cosine that encoders and decoders agree on, for angles from 0 to 16384.
+fn cosine(x: i32) -> i32 {
+    let s = (4096 + x * x) >> 13;
+    1 + (32767 - s) + scaled(s, -7651 + scaled(s, 8277 + scaled(-626, s)))
+}
+
+fn log_tangent(sin: i32, cos: i32) -> i32 {
+    let bits = |v: i32| 32 - (v as u32).leading_zeros() as i32;
+    let (ls, lc) = (bits(sin), bits(cos));
+    let part = |v: i32, l: i32| {
+        let v = v << (15 - l) as u32;
+        scaled(v, scaled(v, -2597) + 7932)
+    };
+    (ls - lc) * 2048 + part(sin, ls) - part(cos, lc)
+}
+
+fn root(v: u32) -> u32 {
+    let mut r = (v as f64).sqrt() as u32;
+    while r as u64 * r as u64 > v as u64 {
+        r -= 1;
+    }
+    while (r as u64 + 1) * (r as u64 + 1) <= v as u64 {
+        r += 1;
+    }
+    r
+}
+
+/// Scales a shape to a length of `gain`.
+fn set_length(x: &mut [f32], gain: f32) {
+    let mut sum = 1e-15f32;
+    for v in x.iter() {
+        sum += *v * *v;
+    }
+    let g = gain / sum.sqrt();
+    for v in x.iter_mut() {
+        *v *= g;
+    }
+}
+
+fn turn(x: &mut [f32], step: usize, c: f32, s: f32) {
+    let n = x.len();
+    if n <= step {
+        return;
+    }
+    for i in 0..n - step {
+        let (a, b) = (x[i], x[i + step]);
+        x[i + step] = c * b + s * a;
+        x[i] = c * a - s * b;
+    }
+    if n > 2 * step {
+        for i in (0..n - 2 * step).rev() {
+            let (a, b) = (x[i], x[i + step]);
+            x[i + step] = c * b + s * a;
+            x[i] = c * a - s * b;
+        }
+    }
+}
+
+/// Spreads pulses over their neighbors.
+fn spread_out(x: &mut [f32], blocks: usize, pulses: usize, spread: usize) {
+    let n = x.len();
+    if 2 * pulses >= n || spread == 0 {
+        return;
+    }
+    let factor = [15, 10, 5][spread - 1];
+    let gain = n as f32 / (n + factor * pulses) as f32;
+    let theta = 0.5 * gain * gain;
+    let c = (0.5 * std::f32::consts::PI * theta).cos();
+    let s = (0.5 * std::f32::consts::PI * (1.0 - theta)).cos();
+    let mut step = 0;
+    if n >= 8 * blocks {
+        step = 1;
+        while (step * step + step) * blocks + (blocks >> 2) < n {
+            step += 1;
+        }
+    }
+    for part in x.chunks_exact_mut(n / blocks) {
+        if step > 0 {
+            turn(part, step, s, c);
+        }
+        turn(part, 1, c, s);
+    }
+}
+
+/// Mixes pairs `step` apart, to trade time for frequency.
+fn mix(x: &mut [f32], step: usize) {
+    const HALF: f32 = 0.70710678;
+    for pair in x.chunks_exact_mut(2 * step) {
+        for i in 0..step {
+            let (a, b) = (HALF * pair[i], HALF * pair[i + step]);
+            pair[i] = a + b;
+            pair[i + step] = a - b;
+        }
+    }
+}
+
+const ORDER: [usize; 30] = [1, 0, 3, 0, 2, 1, 7, 0, 4, 3, 6, 1, 5, 2, 15, 0, 8, 7, 12, 3, 11, 4, 14, 1, 9, 6, 13, 2, 10, 5];
+
+/// Puts each block's lines together, or back with `apart`.
+fn regroup(x: &mut [f32], blocks: usize, ordered: bool, apart: bool) {
+    let n = x.len() / blocks;
+    let from = x.to_vec();
+    for i in 0..blocks {
+        let to = if ordered { ORDER[blocks - 2 + i] } else { i };
+        for j in 0..n {
+            if apart {
+                x[j * blocks + i] = from[to * n + j];
+            } else {
+                x[to * n + j] = from[j * blocks + i];
+            }
+        }
+    }
+}
+
+struct Split {
+    flip: bool,
+    mid: f32,
+    side: f32,
+    delta: i32,
+    angle: i32,
+    spent: i32,
+}
+
+/// What stays the same, or is counted, over the bands of a frame.
+struct Bands<'a, 'b, 'c> {
+    r: &'a mut RangeDecoder<'b>,
+    pulses: &'c Pulses,
+    left: i32,
+    seed: u32,
+    band: usize,
+    joined_from: usize,
+    spread: usize,
+    change: i32,
+}
+
+impl Bands<'_, '_, '_> {
+    /// Reads how a band's energy splits between its halves, or between two channels.
+    fn split(&mut self, n: usize, bits: &mut i32, blocks: usize, blocks_before: usize, size: i32, stereo: bool, fill: &mut u32) -> Split {
+        let cap = LOG_WIDTH[self.band] + size * 8;
+        let offset = (cap >> 1) - if stereo && n == 2 { 16 } else { 4 };
+        let mut steps = {
+            const POWERS: [i32; 8] = [16384, 17866, 19483, 21247, 23170, 25267, 27554, 30048];
+            let n2 = 2 * n as i32 - 1 - (stereo && n == 2) as i32;
+            let q = ((*bits + n2 * offset) / n2).min(*bits - cap - 32).min(64);
+            if q < 4 { 1 } else { ((POWERS[(q & 7) as usize] >> (14 - (q >> 3)) as u32) + 1) >> 1 << 1 }
+        };
+        if stereo && self.band >= self.joined_from {
+            steps = 1;
+        }
+        let before = self.r.used_eighths();
+        let mut angle = 0;
+        let mut flip = false;
+        if steps != 1 {
+            let q = steps as u32;
+            let half = q / 2;
+            let v = if stereo && n > 2 {
+                let total = 3 * (half + 1) + half;
+                let f = self.r.peek(total);
+                let x = if f < (half + 1) * 3 { f / 3 } else { half + 1 + (f - (half + 1) * 3) };
+                if x <= half {
+                    self.r.take(3 * x, 3 * (x + 1), total);
+                } else {
+                    self.r.take(x - 1 - half + (half + 1) * 3, x - half + (half + 1) * 3, total);
+                }
+                x
+            } else if blocks_before > 1 || stereo {
+                self.r.uniform(q + 1)
+            } else {
+                let total = (half + 1) * (half + 1);
+                let f = self.r.peek(total);
+                if f < half * (half + 1) / 2 {
+                    let x = (root(8 * f + 1) - 1) / 2;
+                    let low = x * (x + 1) / 2;
+                    self.r.take(low, low + x + 1, total);
+                    x
+                } else {
+                    let x = (2 * (q + 1) - root(8 * (total - f - 1) + 1)) / 2;
+                    let low = total - (q + 1 - x) * (q + 2 - x) / 2;
+                    self.r.take(low, low + q + 1 - x, total);
+                    x
+                }
+            };
+            angle = v as i32 * 16384 / steps;
+        } else if stereo && *bits > 16 && self.left > 16 {
+            flip = self.r.flag(2);
+        }
+        let spent = self.r.used_eighths() - before;
+        *bits -= spent;
+        let all = (1u32 << blocks) - 1;
+        let (mid, side, delta) = if angle == 0 {
+            *fill &= all;
+            (32767, 0, -16384)
+        } else if angle == 16384 {
+            *fill &= all << blocks;
+            (0, 32767, 16384)
+        } else {
+            let (mid, side) = (cosine(angle), cosine(16384 - angle));
+            (mid, side, scaled((n as i32 - 1) << 7, log_tangent(side, mid)))
+        };
+        Split { flip, mid: mid as f32 / 32768.0, side: side as f32 / 32768.0, delta, angle, spent }
+    }
+
+    /// Bits that one side didn't need go to the other.
+    fn rest(&self, given: i32, before: i32, matters: bool) -> i32 {
+        let rest = given - (before - self.left);
+        if rest > 24 && matters { rest - 24 } else { 0 }
+    }
+
+    /// Reads a shape, split in two as often as needed. Gives which blocks have anything.
+    fn part(&mut self, x: &mut [f32], mut bits: i32, mut blocks: usize, low: Option<&[f32]>, mut size: i32, gain: f32, mut fill: u32) -> u32 {
+        let n = x.len();
+        let prices = costs(self.band, size);
+        if size != -1 && bits > prices[prices[0] as usize] as i32 + 12 && n > 2 {
+            let before = blocks;
+            let half = n / 2;
+            size -= 1;
+            if blocks == 1 {
+                fill = fill & 1 | fill << 1;
+            }
+            blocks = (blocks + 1) >> 1;
+            let s = self.split(half, &mut bits, blocks, before, size, false, &mut fill);
+            let mut delta = s.delta;
+            if before > 1 && s.angle & 0x3fff != 0 {
+                // Quiet blocks that follow loud ones are masked.
+                if s.angle > 8192 {
+                    delta -= delta >> (4 - size) as u32;
+                } else {
+                    delta = (delta + ((half as i32) << 3 >> (5 - size) as u32)).min(0);
+                }
+            }
+            let mut mid_bits = ((bits - delta) / 2).min(bits).max(0);
+            let mut side_bits = bits - mid_bits;
+            self.left -= s.spent;
+            let (low1, low2) = match low {
+                Some(l) => (Some(&l[..half]), Some(&l[half..])),
+                None => (None, None),
+            };
+            let left = self.left;
+            let (a, b) = x.split_at_mut(half);
+            let shift = (before >> 1) as u32;
+            return if mid_bits >= side_bits {
+                let m = self.part(a, mid_bits, blocks, low1, size, gain * s.mid, fill);
+                side_bits += self.rest(mid_bits, left, s.angle != 0);
+                m | self.part(b, side_bits, blocks, low2, size, gain * s.side, fill >> blocks) << shift
+            } else {
+                let m = self.part(b, side_bits, blocks, low2, size, gain * s.side, fill >> blocks) << shift;
+                mid_bits += self.rest(side_bits, left, s.angle != 16384);
+                m | self.part(a, mid_bits, blocks, low1, size, gain * s.mid, fill)
+            };
+        }
+        let mut choice = best_choice(prices, bits);
+        let mut spent = cost(prices, choice);
+        self.left -= spent;
+        while self.left < 0 && choice > 0 {
+            self.left += spent;
+            choice -= 1;
+            spent = cost(prices, choice);
+            self.left -= spent;
+        }
+        let all = (1u32 << blocks) - 1;
+        if choice != 0 {
+            let k = pulse_count(choice);
+            let mut y = [0i32; MOST_PLACES];
+            let y = &mut y[..n];
+            let g = gain / self.pulses.read(self.r, k, y).sqrt();
+            for (v, p) in x.iter_mut().zip(y.iter()) {
+                *v = g * *p as f32;
+            }
+            spread_out(x, blocks, k, self.spread);
+            if blocks <= 1 {
+                return 1;
+            }
+            let mut mask = 0;
+            for (i, block) in y.chunks_exact(n / blocks).enumerate() {
+                if block.iter().any(|v| *v != 0) {
+                    mask |= 1 << i;
+                }
+            }
+            return mask;
+        }
+        fill &= all;
+        if fill == 0 {
+            x.fill(0.0);
+            return 0;
+        }
+        let mask = match low {
+            Some(l) => {
+                for (v, from) in x.iter_mut().zip(l.iter()) {
+                    self.seed = random(self.seed);
+                    *v = *from + if self.seed & 0x8000 != 0 { 1.0 / 256.0 } else { -1.0 / 256.0 };
+                }
+                fill
+            }
+            None => {
+                for v in x.iter_mut() {
+                    self.seed = random(self.seed);
+                    *v = (self.seed as i32 >> 20) as f32;
+                }
+                all
+            }
+        };
+        set_length(x, gain);
+        mask
+    }
+
+    fn one_line(&mut self, x: &mut [f32]) {
+        let mut negative = false;
+        if self.left >= 8 {
+            negative = self.r.raw(1) == 1;
+            self.left -= 8;
+        }
+        x[0] = if negative { -1.0 } else { 1.0 };
+    }
+
+    /// Reads one channel's band. `low` is the shape of a lower band, for where nothing was coded.
+    fn band(&mut self, x: &mut [f32], bits: i32, mut blocks: usize, mut low: Option<Vec<f32>>, size: i32, keep: Option<&mut [f32]>, gain: f32, mut fill: u32) -> u32 {
+        let n = x.len();
+        if n == 1 {
+            self.one_line(x);
+            if let Some(k) = keep {
+                k[0] = x[0];
+            }
+            return 1;
+        }
+        let long = blocks == 1;
+        let mut per_block = n / blocks;
+        let mut change = self.change;
+        let joins = change.max(0) as usize;
+        for k in 0..joins {
+            const JOINED: [u32; 16] = [0, 1, 1, 1, 2, 3, 3, 3, 2, 3, 3, 3, 2, 3, 3, 3];
+            if let Some(l) = &mut low {
+                mix(l, 1 << k);
+            }
+            fill = JOINED[(fill & 15) as usize] | JOINED[(fill >> 4 & 15) as usize] << 2;
+        }
+        blocks >>= joins;
+        per_block <<= joins;
+        let mut divides = 0;
+        while per_block & 1 == 0 && change < 0 {
+            if let Some(l) = &mut low {
+                mix(l, blocks);
+            }
+            fill |= fill << blocks;
+            blocks <<= 1;
+            per_block >>= 1;
+            divides += 1;
+            change += 1;
+        }
+        let groups = blocks << joins;
+        if blocks > 1 {
+            if let Some(l) = &mut low {
+                regroup(l, groups, long, false);
+            }
+        }
+        let mut mask = self.part(x, bits, blocks, low.as_deref(), size, gain, fill);
+        if blocks > 1 {
+            regroup(x, groups, long, true);
+        }
+        for _ in 0..divides {
+            blocks >>= 1;
+            mask |= mask >> blocks;
+            mix(x, blocks);
+        }
+        for k in 0..joins {
+            // Each block's bit becomes two.
+            let mut wide = 0;
+            for i in 0..4 {
+                wide |= (mask >> i & 1) * 3 << (2 * i);
+            }
+            mask = wide;
+            mix(x, 1 << k);
+        }
+        blocks <<= joins;
+        if let Some(k) = keep {
+            let g = (n as f32).sqrt();
+            for (to, v) in k.iter_mut().zip(x.iter()) {
+                *to = g * *v;
+            }
+        }
+        mask & ((1u32 << blocks) - 1)
+    }
+
+    /// Reads a band of two channels, as their middle and their difference.
+    fn pair(&mut self, x: &mut [f32], y: &mut [f32], mut bits: i32, blocks: usize, low: Option<Vec<f32>>, size: i32, keep: Option<&mut [f32]>, fill: u32) -> u32 {
+        let n = x.len();
+        if n == 1 {
+            self.one_line(x);
+            self.one_line(y);
+            if let Some(k) = keep {
+                k[0] = x[0];
+            }
+            return 1;
+        }
+        let mut own = fill;
+        let s = self.split(n, &mut bits, blocks, blocks, size, true, &mut own);
+        let mask;
+        if n == 2 {
+            let coded = s.angle != 0 && s.angle != 16384;
+            let side_bits = if coded { 8 } else { 0 };
+            self.left -= s.spent + side_bits;
+            let sign = if coded && self.r.raw(1) == 1 { -1.0 } else { 1.0 };
+            let (a, b) = if s.angle > 8192 { (&mut *y, &mut *x) } else { (&mut *x, &mut *y) };
+            mask = self.band(a, bits - side_bits, blocks, low, size, keep, 1.0, fill);
+            // The other is at a right angle.
+            b[0] = -sign * a[1];
+            b[1] = sign * a[0];
+            for i in 0..2 {
+                let (m, d) = (s.mid * x[i], s.side * y[i]);
+                x[i] = m - d;
+                y[i] = m + d;
+            }
+        } else {
+            let mut mid_bits = ((bits - s.delta) / 2).min(bits).max(0);
+            let mut side_bits = bits - mid_bits;
+            self.left -= s.spent;
+            let left = self.left;
+            if mid_bits >= side_bits {
+                let m = self.band(x, mid_bits, blocks, low, size, keep, 1.0, own);
+                side_bits += self.rest(mid_bits, left, s.angle != 0);
+                mask = m | self.band(y, side_bits, blocks, None, size, None, s.side, own >> blocks);
+            } else {
+                let m = self.band(y, side_bits, blocks, None, size, None, s.side, own >> blocks);
+                mid_bits += self.rest(side_bits, left, s.angle != 16384);
+                mask = m | self.band(x, mid_bits, blocks, low, size, keep, 1.0, own);
+            }
+            let (mut across, mut side) = (0f32, 0f32);
+            for i in 0..n {
+                across += x[i] * y[i];
+                side += y[i] * y[i];
+            }
+            across *= s.mid;
+            let (l, r) = (s.mid * s.mid + side - 2.0 * across, s.mid * s.mid + side + 2.0 * across);
+            if l < 6e-4 || r < 6e-4 {
+                y.copy_from_slice(x);
+            } else {
+                let (gl, gr) = (1.0 / l.sqrt(), 1.0 / r.sqrt());
+                for i in 0..n {
+                    let (m, d) = (s.mid * x[i], y[i]);
+                    x[i] = gl * (m - d);
+                    y[i] = gr * (m + d);
+                }
+            }
+        }
+        if s.flip {
+            for v in y.iter_mut() {
+                *v = -*v;
+            }
+        }
+        mask
+    }
+}
+
+/// How many bits each band gets, in eighths.
+struct Allocation {
+    pulses: [i32; COUNT],
+    fine: [i32; COUNT],
+    /// Whether what is left over goes elsewhere first.
+    later: [bool; COUNT],
+    coded: usize,
+    balance: i32,
+    joined_from: usize,
+    apart: bool,
+}
+
+fn allocate(r: &mut RangeDecoder, start: usize, end: usize, boosts: &[i32; COUNT], caps: &[i32; COUNT], trim: i32, bits: i32, c: i32, size: i32) -> Allocation {
+    const COUNTS: [i32; 24] = [0, 8, 13, 16, 19, 21, 23, 24, 26, 27, 28, 29, 30, 31, 32, 32, 33, 34, 34, 35, 36, 36, 37, 37];
+    let width = |j: usize| BANDS[j + 1] - BANDS[j];
+    let mut total = bits.max(0);
+    let end_bit = if total >= 8 { 8 } else { 0 };
+    total -= end_bit;
+    let (mut joined_bits, mut apart_bits) = (0, 0);
+    if c == 2 && COUNTS[end - start] <= total {
+        joined_bits = COUNTS[end - start];
+        total -= joined_bits;
+        apart_bits = if total >= 8 { 8 } else { 0 };
+        total -= apart_bits;
+    }
+    let least = c * 8;
+    let mut floors = [0; COUNT];
+    let mut tilts = [0; COUNT];
+    for j in start..end {
+        floors[j] = least.max((3 * width(j)) << size << 3 >> 4);
+        tilts[j] = (c * width(j) * (trim - 5 - size) * (end - j - 1) as i32 * (1 << (size + 3))) >> 6;
+        if width(j) << size == 1 {
+            tilts[j] -= least;
+        }
+    }
+    let rate = |row: usize, j: usize| {
+        let v = (c * width(j) * RATES[row][j]) << size >> 2;
+        if v > 0 { (v + tilts[j]).max(0) } else { v }
+    };
+    // Counts bands from the top. Those below the first one that is worth coding all count.
+    let sum = |amount: &dyn Fn(usize) -> i32| {
+        let mut sum = 0;
+        let mut found = false;
+        for j in (start..end).rev() {
+            let v = amount(j);
+            if v >= floors[j] || found {
+                found = true;
+                sum += v.min(caps[j]);
+            } else if v >= least {
+                sum += least;
+            }
+        }
+        sum
+    };
+    let (mut lo, mut hi) = (1usize, RATES.len() - 1);
+    while lo <= hi {
+        let mid = (lo + hi) / 2;
+        if sum(&|j: usize| rate(mid, j) + boosts[j]) > total {
+            hi = mid - 1;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    let (above, row) = (lo, lo - 1);
+    let mut first_skip = start;
+    let mut base = [0; COUNT];
+    let mut more = [0; COUNT];
+    for j in start..end {
+        base[j] = rate(row, j) + if row > 0 { boosts[j] } else { 0 };
+        let next = if above >= RATES.len() {
+            if caps[j] > 0 { (caps[j] + tilts[j]).max(0) } else { caps[j] }
+        } else {
+            rate(above, j)
+        };
+        if boosts[j] > 0 {
+            first_skip = j;
+        }
+        more[j] = (next + boosts[j] - base[j]).max(0);
+    }
+    let (mut lo, mut hi) = (0, 64);
+    for _ in 0..6 {
+        let mid = (lo + hi) >> 1;
+        if sum(&|j: usize| base[j] + (mid * more[j] >> 6)) > total {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    let mut a = Allocation { pulses: [0; COUNT], fine: [0; COUNT], later: [false; COUNT], coded: end, balance: 0, joined_from: 0, apart: false };
+    let mut used = 0;
+    let mut found = false;
+    for j in (start..end).rev() {
+        let mut v = base[j] + (lo * more[j] >> 6);
+        if v < floors[j] && !found {
+            v = if v >= least { least } else { 0 };
+        } else {
+            found = true;
+        }
+        a.pulses[j] = v.min(caps[j]);
+        used += a.pulses[j];
+    }
+
+    // Bands at the top can be left out.
+    loop {
+        let j = a.coded - 1;
+        if j <= first_skip {
+            total += end_bit;
+            break;
+        }
+        let span = BANDS[a.coded] - BANDS[start];
+        let left = total - used;
+        let each = left / span;
+        let over = (left - span * each - (BANDS[j] - BANDS[start])).max(0);
+        let mut have = a.pulses[j] + each * width(j) + over;
+        if have >= floors[j].max(least + 8) {
+            if r.flag(1) {
+                break;
+            }
+            used += 8;
+            have -= 8;
+        }
+        used -= a.pulses[j] + joined_bits;
+        if joined_bits > 0 {
+            joined_bits = COUNTS[j - start];
+        }
+        used += joined_bits;
+        a.pulses[j] = if have >= least { least } else { 0 };
+        used += a.pulses[j];
+        a.coded -= 1;
+    }
+    if joined_bits > 0 {
+        a.joined_from = start + r.uniform((a.coded + 1 - start) as u32) as usize;
+    }
+    if a.joined_from <= start {
+        total += apart_bits;
+        apart_bits = 0;
+    }
+    if apart_bits > 0 {
+        a.apart = r.flag(1);
+    }
+
+    let span = BANDS[a.coded] - BANDS[start];
+    let mut left = total - used;
+    let each = left / span;
+    left -= span * each;
+    for j in start..a.coded {
+        let one = left.min(width(j));
+        a.pulses[j] += each * width(j) + one;
+        left -= one;
+    }
+    let mut balance = 0;
+    for j in start..a.coded {
+        let n = width(j) << size;
+        let bit = a.pulses[j] + balance;
+        let mut excess;
+        if n > 1 {
+            excess = (bit - caps[j]).max(0);
+            let b = bit - excess;
+            let den = c * n + (c == 2 && n > 2 && !a.apart && j < a.joined_from) as i32;
+            let log = den * (LOG_WIDTH[j] + size * 8);
+            let mut offset = (log >> 1) - den * 21;
+            if n == 2 {
+                offset += den << 3 >> 2;
+            }
+            if b + offset < den * 2 << 3 {
+                offset += log >> 2;
+            } else if b + offset < den * 3 << 3 {
+                offset += log >> 3;
+            }
+            let mut fine = (b + offset + (den << 2)).max(0) / den >> 3;
+            if c * fine > b >> 3 {
+                fine = b >> (c - 1) >> 3;
+            }
+            a.fine[j] = fine.min(8);
+            a.later[j] = a.fine[j] * (den << 3) >= b + offset;
+            a.pulses[j] = b - (c * a.fine[j] << 3);
+        } else {
+            excess = (bit - least).max(0);
+            a.pulses[j] = bit - excess;
+            a.later[j] = true;
+        }
+        if excess > 0 {
+            let extra = (excess >> (c + 2)).min(8 - a.fine[j]);
+            a.fine[j] += extra;
+            a.later[j] = extra * c << 3 >= excess - balance;
+            excess -= extra * c << 3;
+        }
+        balance = excess;
+    }
+    a.balance = balance;
+    for j in a.coded..end {
+        a.fine[j] = a.pulses[j] >> (c - 1) >> 3;
+        a.pulses[j] = 0;
+        a.later[j] = a.fine[j] < 1;
+    }
+    a
+}
+
+/// The inverse transform of `n` lines, by a complex one of half the size.
+struct Transform {
+    n: usize,
+    turns: Vec<(f32, f32)>,
+    /// `e^(2πik / half)`.
+    circle: Vec<(f32, f32)>,
+    factors: Vec<usize>,
+}
+
+fn times(a: (f32, f32), b: (f32, f32)) -> (f32, f32) {
+    (a.0 * b.0 - a.1 * b.1, a.0 * b.1 + a.1 * b.0)
+}
+
+impl Transform {
+    fn new(n: usize) -> Transform {
+        let half = n / 2;
+        let at = |a: f64| (a.cos() as f32, a.sin() as f32);
+        let tau = 2.0 * std::f64::consts::PI;
+        let turns = (0..half).map(|k| at(-std::f64::consts::PI * (k as f64 + 0.125) / n as f64)).collect();
+        let circle = (0..half).map(|k| at(-tau * k as f64 / half as f64)).collect();
+        let mut factors = Vec::new();
+        let mut m = half;
+        for f in [4, 2, 3, 5] {
+            while m % f == 0 {
+                factors.push(f);
+                m /= f;
+            }
+        }
+        Transform { n, turns, circle, factors }
+    }
+
+    fn spin(&self, from: &[(f32, f32)], step: usize, out: &mut [(f32, f32)], factors: &[usize]) {
+        if factors.is_empty() {
+            out[0] = from[0];
+            return;
+        }
+        let f = factors[0];
+        let m = out.len() / f;
+        for i in 0..f {
+            self.spin(&from[i * step..], step * f, &mut out[i * m..(i + 1) * m], &factors[1..]);
+        }
+        let len = self.circle.len();
+        let mut v = [(0f32, 0f32); 5];
+        for k in 0..m {
+            for i in 0..f {
+                v[i] = times(out[i * m + k], self.circle[i * k * step % len]);
+            }
+            match f {
+                2 => {
+                    out[k] = (v[0].0 + v[1].0, v[0].1 + v[1].1);
+                    out[m + k] = (v[0].0 - v[1].0, v[0].1 - v[1].1);
+                }
+                4 => {
+                    let (a, b) = ((v[0].0 + v[2].0, v[0].1 + v[2].1), (v[0].0 - v[2].0, v[0].1 - v[2].1));
+                    let (c, d) = ((v[1].0 + v[3].0, v[1].1 + v[3].1), (v[1].0 - v[3].0, v[1].1 - v[3].1));
+                    out[k] = (a.0 + c.0, a.1 + c.1);
+                    out[m + k] = (b.0 + d.1, b.1 - d.0);
+                    out[2 * m + k] = (a.0 - c.0, a.1 - c.1);
+                    out[3 * m + k] = (b.0 - d.1, b.1 + d.0);
+                }
+                _ => {
+                    for j in 0..f {
+                        let mut sum = v[0];
+                        for i in 1..f {
+                            let t = times(v[i], self.circle[i * j * (len / f) % len]);
+                            sum = (sum.0 + t.0, sum.1 + t.1);
+                        }
+                        out[j * m + k] = sum;
+                    }
+                }
+            }
+        }
+    }
+
+    /// `out[i]` is the sum of `lines[k] cos(π (i + ½) (k + ½) / n)`. The lines are `step` apart.
+    fn run(&self, lines: &[f32], step: usize, out: &mut [f32]) {
+        let half = self.n / 2;
+        let mut z = vec![(0f32, 0f32); half];
+        for k in 0..half {
+            z[k] = times((lines[2 * k * step], lines[(self.n - 1 - 2 * k) * step]), self.turns[k]);
+        }
+        let mut w = vec![(0f32, 0f32); half];
+        self.spin(&z, 1, &mut w, &self.factors);
+        for k in 0..half {
+            let v = times(w[k], self.turns[k]);
+            out[2 * k] = v.0;
+            out[self.n - 1 - 2 * k] = -v.1;
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Echo {
+    period: usize,
+    gain: f32,
+    kind: usize,
+}
+
+/// What follows from one frame to the next.
+pub struct Celt {
+    channels: usize,
+    pulses: Pulses,
+    transforms: Vec<Transform>,
+    window: Vec<f32>,
+    heights: [[f32; COUNT]; 2],
+    /// The heights of the last frame and of the one before it.
+    before: [[[f32; COUNT]; 2]; 2],
+    seed: u32,
+    echoes: [Echo; 2],
+    /// Each channel's last samples, and then what overlaps with the next frame.
+    past: Vec<Vec<f32>>,
+    tails: Vec<Vec<f32>>,
+    smooth: Vec<f32>,
+}
+
+const CHANGES: [[i32; 8]; 4] = [[0, -1, 0, -1, 0, -1, 0, -1], [0, -1, 0, -2, 1, 0, 1, -1], [0, -2, 0, -3, 2, 0, 1, -1], [0, -2, 0, -3, 3, 0, 1, -1]];
+
+impl Celt {
+    pub fn new(channels: usize) -> Celt {
+        let window = (0..SHORT)
+            .map(|i| {
+                let s = (0.5 * std::f64::consts::PI * (i as f64 + 0.5) / SHORT as f64).sin();
+                (0.5 * std::f64::consts::PI * s * s).sin() as f32
+            })
+            .collect();
+        let mut c = Celt {
+            channels,
+            pulses: Pulses::new(),
+            transforms: (0..4).map(|i| Transform::new(SHORT << i)).collect(),
+            window,
+            heights: [[0.0; COUNT]; 2],
+            before: [[[-28.0; COUNT]; 2]; 2],
+            seed: 0,
+            echoes: [Echo::default(); 2],
+            past: Vec::new(),
+            tails: Vec::new(),
+            smooth: Vec::new(),
+        };
+        c.reset();
+        c
+    }
+
+    pub fn reset(&mut self) {
+        self.heights = [[0.0; COUNT]; 2];
+        self.before = [[[-28.0; COUNT]; 2]; 2];
+        self.seed = 0;
+        self.echoes = [Echo::default(); 2];
+        self.past = vec![vec![0.0; HISTORY]; self.channels];
+        self.tails = vec![vec![0.0; SHORT]; self.channels];
+        self.smooth = vec![0.0; self.channels];
+    }
+
+    pub fn window(&self) -> &[f32] {
+        &self.window
+    }
+
+    fn read_heights(&mut self, r: &mut RangeDecoder, start: usize, end: usize, alone: bool, c: usize, size: usize) {
+        const KEPT: [f32; 4] = [29440.0 / 32768.0, 26112.0 / 32768.0, 21248.0 / 32768.0, 16384.0 / 32768.0];
+        const LEAK: [f32; 4] = [30147.0 / 32768.0, 22282.0 / 32768.0, 12124.0 / 32768.0, 6554.0 / 32768.0];
+        let (kept, leak) = if alone { (0.0, 4915.0 / 32768.0) } else { (KEPT[size], LEAK[size]) };
+        let odds = &HEIGHT_ODDS[size][alone as usize];
+        let budget = r.len() as i32 * 8;
+        let mut under = [0f32; 2];
+        for i in start..end {
+            for ch in 0..c {
+                let left = budget - r.used();
+                let q = if left >= 15 {
+                    let k = 2 * i.min(20);
+                    read_step(r, (odds[k] as u32) << 7, (odds[k + 1] as u32) << 6)
+                } else if left >= 2 {
+                    [0, -1, 1][r.symbol(&[2, 1, 0], 2)]
+                } else if left >= 1 {
+                    -(r.flag(1) as i32)
+                } else {
+                    -1
+                };
+                let h = &mut self.heights[ch][i];
+                *h = kept * h.max(-9.0) + under[ch] + q as f32;
+                under[ch] += q as f32 - leak * q as f32;
+            }
+        }
+    }
+
+    /// Fills blocks that lost all their pulses with noise.
+    fn fill_gaps(&self, x: &mut [Vec<f32>], masks: &[[u32; 2]; COUNT], a: &Allocation, start: usize, end: usize, size: usize, mut seed: u32) {
+        let c = x.len();
+        for i in start..end {
+            let width = (BANDS[i + 1] - BANDS[i]) as usize;
+            let depth = (1 + a.pulses[i]) / width as i32 >> size;
+            let most = 0.5 * (-0.125 * depth as f32).exp2();
+            let scale = 1.0 / ((width << size) as f32).sqrt();
+            for ch in 0..c {
+                let (mut p, mut q) = (self.before[0][ch][i], self.before[1][ch][i]);
+                if c == 1 {
+                    p = p.max(self.before[0][1][i]);
+                    q = q.max(self.before[1][1][i]);
+                }
+                let fall = (self.heights[ch][i] - p.min(q)).max(0.0);
+                let mut v = 2.0 * (-fall).exp2();
+                if size == 3 {
+                    v *= 1.41421356;
+                }
+                let v = v.min(most) * scale;
+                let at = (BANDS[i] as usize) << size;
+                let band = &mut x[ch][at..at + (width << size)];
+                let mut changed = false;
+                for k in 0..1 << size {
+                    if masks[i][ch] >> k & 1 == 0 {
+                        for j in 0..width {
+                            seed = random(seed);
+                            band[(j << size) + k] = if seed & 0x8000 != 0 { v } else { -v };
+                        }
+                        changed = true;
+                    }
+                }
+                if changed {
+                    set_length(band, 1.0);
+                }
+            }
+        }
+    }
+
+    /// Decodes a frame of `120 << size` samples, with the bands from `start` to `end`, of `c` coded channels.
+    pub fn decode(&mut self, r: &mut RangeDecoder, size: usize, start: usize, end: usize, c: usize) -> Vec<Vec<f32>> {
+        let n = SHORT << size;
+        let mut total = r.len() as i32 * 8;
+        if c == 1 {
+            for i in 0..COUNT {
+                self.heights[0][i] = self.heights[0][i].max(self.heights[1][i]);
+            }
+        }
+        let silent = r.used() >= total || r.used() == 1 && r.flag(15);
+        if silent {
+            r.use_all();
+        }
+        let mut echo = Echo::default();
+        if start == 0 && r.used() + 16 <= total && r.flag(1) {
+            let octave = r.uniform(6);
+            echo.period = ((16 << octave) + r.raw(4 + octave)) as usize - 1;
+            echo.gain = 0.09375 * (r.raw(3) + 1) as f32;
+            if r.used() + 2 <= total {
+                echo.kind = r.symbol(&[2, 1, 0], 2);
+            }
+        }
+        let short = size > 0 && r.used() + 3 <= total && r.flag(3);
+        let blocks = if short { 1 << size } else { 1 };
+        let alone = r.used() + 3 <= total && r.flag(3);
+        self.read_heights(r, start, end, alone, c, size);
+
+        // How each band trades time for frequency.
+        let mut changes = [0i32; COUNT];
+        {
+            let mut log = if short { 2 } else { 4 };
+            let choice = size > 0 && r.used() + log + 1 <= total;
+            let budget = total - choice as i32;
+            let (mut now, mut any) = (0, 0);
+            for i in start..end {
+                if r.used() + log <= budget {
+                    now ^= r.flag(log as u32) as usize;
+                    any |= now;
+                }
+                changes[i] = now as i32;
+                log = if short { 4 } else { 5 };
+            }
+            let row = &CHANGES[size];
+            let base = if short { 4 } else { 0 };
+            let mut table = 0;
+            if choice && row[base + any] != row[base + 2 + any] {
+                table = 2 * r.flag(1) as usize;
+            }
+            for i in start..end {
+                changes[i] = row[base + table + changes[i] as usize];
+            }
+        }
+        let spread = if r.used() + 4 <= total { r.symbol(&SPREAD, 5) } else { 2 };
+
+        let ci = c as i32;
+        let mut caps = [0; COUNT];
+        for i in 0..COUNT {
+            let lines = (BANDS[i + 1] - BANDS[i]) << size;
+            caps[i] = (CAPS[2 * size + c - 1][i] as i32 + 64) * ci * lines >> 2;
+        }
+        let mut boosts = [0; COUNT];
+        let mut log = 6;
+        total *= 8;
+        for i in start..end {
+            let width = ci * (BANDS[i + 1] - BANDS[i]) << size;
+            let step = (width << 3).min(width.max(48));
+            let mut now = log;
+            while r.used_eighths() + (now << 3) < total && boosts[i] < caps[i] {
+                if !r.flag(now as u32) {
+                    break;
+                }
+                boosts[i] += step;
+                total -= step;
+                now = 1;
+            }
+            if boosts[i] > 0 {
+                log = (log - 1).max(2);
+            }
+        }
+        let trim = if r.used_eighths() + 48 <= total { r.symbol(&TRIM, 7) as i32 } else { 5 };
+        let whole = r.len() as i32 * 64;
+        let mut bits = whole - r.used_eighths() - 1;
+        let gap_bit = if short && size >= 2 && bits >= (size as i32 + 2) << 3 { 8 } else { 0 };
+        bits -= gap_bit;
+        let a = allocate(r, start, end, &boosts, &caps, trim, bits, ci, size as i32);
+        for i in start..end {
+            if a.fine[i] > 0 {
+                for ch in 0..c {
+                    let q = r.raw(a.fine[i] as u32) as f32;
+                    self.heights[ch][i] += (q + 0.5) / (1 << a.fine[i]) as f32 - 0.5;
+                }
+            }
+        }
+
+        let mut x = vec![vec![0f32; n]; c];
+        let mut masks = [[0u32; 2]; COUNT];
+        self.read_shapes(r, &mut x, &mut masks, &a, &changes, start, end, size, blocks, spread, whole - gap_bit);
+        let fills = gap_bit > 0 && r.raw(1) == 1;
+        let mut left = r.len() as i32 * 8 - r.used();
+        for later in [false, true] {
+            for i in start..end {
+                if left < ci {
+                    break;
+                }
+                if a.fine[i] < 8 && a.later[i] == later {
+                    for ch in 0..c {
+                        let q = r.raw(1) as f32;
+                        self.heights[ch][i] += (q - 0.5) / (2 << a.fine[i]) as f32;
+                        left -= 1;
+                    }
+                }
+            }
+        }
+        if fills {
+            self.fill_gaps(&mut x, &masks, &a, start, end, size, self.seed);
+        }
+        if silent {
+            for ch in 0..c {
+                self.heights[ch] = [-28.0; COUNT];
+            }
+        }
+
+        let mut lines = Vec::with_capacity(c);
+        for ch in 0..c {
+            let mut l = vec![0f32; n];
+            if !silent {
+                for i in start..end {
+                    let g = (self.heights[ch][i] + MEANS[i]).min(32.0).exp2();
+                    for k in (BANDS[i] as usize) << size..(BANDS[i + 1] as usize) << size {
+                        l[k] = g * x[ch][k];
+                    }
+                }
+            }
+            lines.push(l);
+        }
+        if c == 2 && self.channels == 1 {
+            let other = lines.remove(1);
+            for (v, o) in lines[0].iter_mut().zip(other.iter()) {
+                *v = 0.5 * *v + 0.5 * *o;
+            }
+        }
+        let mut out = Vec::with_capacity(self.channels);
+        for ch in 0..self.channels {
+            let l = &lines[ch.min(lines.len() - 1)];
+            out.push(self.play(l, ch, size, blocks, echo));
+        }
+
+        self.echoes[0] = if size == 0 { self.echoes[1] } else { echo };
+        self.echoes[1] = echo;
+        if c == 1 {
+            self.heights[1] = self.heights[0];
+        }
+        if short {
+            for ch in 0..2 {
+                for i in 0..COUNT {
+                    self.before[0][ch][i] = self.before[0][ch][i].min(self.heights[ch][i]);
+                }
+            }
+        } else {
+            self.before[1] = self.before[0];
+            self.before[0] = self.heights;
+        }
+        for ch in 0..2 {
+            for i in 0..COUNT {
+                if i < start || i >= end {
+                    self.heights[ch][i] = 0.0;
+                    self.before[0][ch][i] = -28.0;
+                    self.before[1][ch][i] = -28.0;
+                }
+            }
+        }
+        self.seed = r.range();
+        out
+    }
+
+    fn read_shapes(&mut self, r: &mut RangeDecoder, x: &mut [Vec<f32>], masks: &mut [[u32; 2]; COUNT], a: &Allocation, changes: &[i32; COUNT], start: usize, end: usize, size: usize, blocks: usize, spread: usize, total: i32) {
+        let c = x.len();
+        let at = |i: usize| (BANDS[i] as usize) << size;
+        let first = at(start);
+        // The shapes so far, which higher bands copy where nothing is coded.
+        let mut kept = [vec![0f32; at(COUNT)], vec![0f32; at(COUNT)]];
+        let mut apart = a.apart;
+        let mut balance = a.balance;
+        let mut low_band = 0;
+        let mut moves = true;
+        let mut b = Bands { r, pulses: &self.pulses, left: 0, seed: self.seed, band: 0, joined_from: a.joined_from, spread, change: 0 };
+        let (left, right) = x.split_at_mut(1);
+        for i in start..end {
+            let last = i == end - 1;
+            let n = at(i + 1) - at(i);
+            let used = b.r.used_eighths();
+            if i != start {
+                balance -= used;
+            }
+            b.band = i;
+            b.left = total - used - 1;
+            b.change = changes[i];
+            let bits = if i < a.coded {
+                let share = balance / (a.coded - i).min(3) as i32;
+                (a.pulses[i] + share).min(b.left + 1).min(16383).max(0)
+            } else {
+                0
+            };
+            if (at(i) - first >= n || i == start + 1) && (moves || low_band == 0) {
+                low_band = i;
+            }
+            if i == start + 1 && i + 1 < COUNT {
+                // In a frame that starts high, the second band is wider than the first.
+                let (n1, n2) = (at(i) - at(start), n);
+                if n2 > n1 {
+                    for k in &mut kept {
+                        k.copy_within(2 * n1 - n2..n1, n1);
+                    }
+                }
+            }
+            let mut from = None;
+            let mut masks_in = [(1u32 << blocks) - 1; 2];
+            if low_band != 0 && (spread != 3 || blocks > 1 || changes[i] < 0) {
+                let low = (at(low_band) - first).saturating_sub(n);
+                from = Some(low);
+                let mut j = low_band - 1;
+                while j > start && at(j) > low + first {
+                    j -= 1;
+                }
+                masks_in = [0; 2];
+                loop {
+                    masks_in[0] |= masks[j][0];
+                    masks_in[1] |= masks[j][c - 1];
+                    j += 1;
+                    if j >= i || j >= low_band && at(j) >= low + first + n {
+                        break;
+                    }
+                }
+            }
+            if apart && i == a.joined_from {
+                apart = false;
+                for k in 0..at(i) - first {
+                    kept[0][k] = 0.5 * (kept[0][k] + kept[1][k]);
+                }
+            }
+            let to = at(i) - first;
+            let size = size as i32;
+            let l = &mut left[0][at(i)..at(i + 1)];
+            if apart && c == 2 {
+                let half = [l, &mut right[0][at(i)..at(i + 1)]];
+                for (ch, l) in half.into_iter().enumerate() {
+                    let low = from.map(|f| kept[ch][f..f + n].to_vec());
+                    let keep = if last { None } else { Some(&mut kept[ch][to..to + n]) };
+                    masks[i][ch] = b.band(l, bits / 2, blocks, low, size, keep, 1.0, masks_in[ch]);
+                }
+            } else {
+                let low = from.map(|f| kept[0][f..f + n].to_vec());
+                let keep = if last { None } else { Some(&mut kept[0][to..to + n]) };
+                let fill = masks_in[0] | masks_in[1];
+                let mask = if c == 2 {
+                    b.pair(l, &mut right[0][at(i)..at(i + 1)], bits, blocks, low, size, keep, fill)
+                } else {
+                    b.band(l, bits, blocks, low, size, keep, 1.0, fill)
+                };
+                masks[i] = [mask; 2];
+            }
+            balance += a.pulses[i] + used;
+            moves = bits > (n << 3) as i32;
+        }
+        self.seed = b.seed;
+    }
+
+    /// Turns lines into sound, and adds the echo that makes voices clearer.
+    fn play(&mut self, lines: &[f32], ch: usize, size: usize, blocks: usize, echo: Echo) -> Vec<f32> {
+        let n = lines.len();
+        let part = n / blocks;
+        let t = &self.transforms[if blocks > 1 { 0 } else { size }];
+        let mut y = std::mem::take(&mut self.past[ch]);
+        y.resize(HISTORY + n, 0.0);
+        let tail = &mut self.tails[ch];
+        let mut u = vec![0f32; part];
+        for b in 0..blocks {
+            t.run(&lines[b..], blocks, &mut u);
+            let o = &mut y[HISTORY + b * part..HISTORY + (b + 1) * part];
+            // The lines give the middle of twice as many samples, whose ends mirror it.
+            for i in 0..SHORT / 2 {
+                let v = u[part - SHORT / 2 + i];
+                o[i] = tail[i] + self.window[i] * v;
+                o[SHORT - 1 - i] = tail[SHORT - 1 - i] - self.window[SHORT - 1 - i] * v;
+            }
+            for i in SHORT..part {
+                o[i] = -u[part + SHORT / 2 - 1 - i];
+            }
+            for i in 0..SHORT / 2 {
+                let v = u[SHORT / 2 - 1 - i];
+                tail[i] = -self.window[SHORT - 1 - i] * v;
+                tail[SHORT - 1 - i] = -self.window[i] * v;
+            }
+        }
+        add_echo(&mut y, HISTORY, SHORT, self.echoes[0], self.echoes[1], &self.window);
+        if n > SHORT {
+            add_echo(&mut y, HISTORY + SHORT, n - SHORT, self.echoes[1], echo, &self.window);
+        }
+        let mut m = self.smooth[ch];
+        let mut out = Vec::with_capacity(n);
+        for v in &y[HISTORY..] {
+            let s = *v + m;
+            m = 0.85000610 * s;
+            out.push(s / 32768.0);
+        }
+        self.smooth[ch] = m;
+        y.drain(..n);
+        self.past[ch] = y;
+        out
+    }
+}
+
+/// Reads a step in height, whose odds fall by `decay` for each one further from 0.
+fn read_step(r: &mut RangeDecoder, first: u32, decay: u32) -> i32 {
+    let f = r.peek(32768);
+    let mut fs = first;
+    let mut low = 0;
+    let mut v = 0i32;
+    if f >= fs {
+        v = 1;
+        low = fs;
+        fs = ((32768 - 32 - fs) * (16384 - decay) >> 15) + 1;
+        while fs > 1 && f >= low + 2 * fs {
+            fs *= 2;
+            low += fs;
+            fs = ((fs - 2) * decay >> 15) + 1;
+            v += 1;
+        }
+        if fs <= 1 {
+            let more = (f - low) >> 1;
+            v += more as i32;
+            low += 2 * more;
+        }
+        if f < low + fs {
+            v = -v;
+        } else {
+            low += fs;
+        }
+    }
+    r.take(low, (low + fs).min(32768), 32768);
+    v
+}
+
+/// Adds what was heard a period ago, passing from one echo to another over the overlap.
+fn add_echo(y: &mut [f32], at: usize, n: usize, old: Echo, new: Echo, window: &[f32]) {
+    const SHAPES: [[f32; 3]; 3] = [[0.3066406250, 0.2170410156, 0.1296386719], [0.4638671875, 0.2680664062, 0.0], [0.7998046875, 0.1000976562, 0.0]];
+    if old.gain == 0.0 && new.gain == 0.0 {
+        return;
+    }
+    let (t0, t1) = (old.period.max(15), new.period.max(15));
+    let g0 = SHAPES[old.kind].map(|g| g * old.gain);
+    let g1 = SHAPES[new.kind].map(|g| g * new.gain);
+    let same = old.gain == new.gain && t0 == t1 && old.kind == new.kind;
+    let heard = |y: &[f32], i: usize, t: usize, g: &[f32; 3]| {
+        let k = i - t;
+        g[0] * y[k] + g[1] * (y[k + 1] + y[k - 1]) + g[2] * (y[k + 2] + y[k - 2])
+    };
+    let mut i = at;
+    if !same {
+        for w in window.iter().take(n) {
+            let f = w * w;
+            y[i] += (1.0 - f) * heard(y, i, t0, &g0) + f * heard(y, i, t1, &g1);
+            i += 1;
+        }
+    }
+    if new.gain != 0.0 {
+        while i < at + n {
+            y[i] += heard(y, i, t1, &g1);
+            i += 1;
+        }
+    }
+}

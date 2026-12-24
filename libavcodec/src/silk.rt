@@ -1,0 +1,904 @@
+//! The half of Opus that models a voice, called SILK. All of it is in whole numbers, which give the same everywhere.
+//! It follows the reference decoder, libopus, whose license is in `COPYING.opus`.
+
+use crate::opustab::*;
+use crate::rangedec::RangeDecoder;
+
+const FLAT8: [u8; 8] = [224, 192, 160, 128, 96, 64, 32, 0];
+const FLAT6: [u8; 6] = [213, 171, 128, 85, 43, 0];
+const FLAT4: [u8; 4] = [192, 128, 64, 0];
+const MOST_ORDER: usize = 16;
+
+/// `a * b >> 16`, of which `b` has 16 bits.
+fn mul16(a: i32, b: i32) -> i32 {
+    (a as i64 * b as i16 as i64 >> 16) as i32
+}
+
+fn mul32(a: i32, b: i32) -> i32 {
+    (a as i64 * b as i64 >> 16) as i32
+}
+
+fn mul_top(a: i32, b: i32) -> i32 {
+    (a as i64 * b as i64 >> 32) as i32
+}
+
+fn rounded(a: i32, shift: u32) -> i32 {
+    (a >> (shift - 1)).wrapping_add(1) >> 1
+}
+
+fn rounded_wide(a: i64, shift: u32) -> i64 {
+    ((a >> (shift - 1)) + 1) >> 1
+}
+
+fn clip16(a: i32) -> i32 {
+    a.clamp(-32768, 32767)
+}
+
+fn shift_up(a: i32, n: u32) -> i32 {
+    ((a as i64) << n).clamp(i32::MIN as i64, i32::MAX as i64) as i32
+}
+
+/// `(1 << q) / b`, nearly.
+fn inverse(b: i32, q: i32) -> i32 {
+    let room = b.unsigned_abs().leading_zeros() as i32 - 1;
+    let b = b << room as u32;
+    let near = (i32::MAX >> 2) / (b >> 16);
+    let off = (1i32 << 29).wrapping_sub(mul16(b, near)) << 3;
+    let v = (near << 16).wrapping_add(mul32(off, near));
+    scale_to(v, 61 - room - q)
+}
+
+/// `(a << q) / b`, nearly.
+fn divide(a: i32, b: i32, q: i32) -> i32 {
+    if a == 0 {
+        return 0;
+    }
+    let (room_a, room_b) = (a.unsigned_abs().leading_zeros() as i32 - 1, b.unsigned_abs().leading_zeros() as i32 - 1);
+    let (a, b) = (a << room_a as u32, b << room_b as u32);
+    let near = (i32::MAX >> 2) / (b >> 16);
+    let v = mul16(a, near);
+    let rest = a.wrapping_sub(mul_top(b, v) << 3);
+    scale_to(v.wrapping_add(mul16(rest, near)), 29 + room_a - room_b - q)
+}
+
+fn scale_to(v: i32, shift: i32) -> i32 {
+    if shift < 0 {
+        shift_up(v, (-shift).min(31) as u32)
+    } else if shift < 32 {
+        v >> shift as u32
+    } else {
+        0
+    }
+}
+
+/// `2^(v / 128)`, nearly.
+fn power(v: i32) -> i32 {
+    if v < 0 {
+        return 0;
+    }
+    if v >= 3967 {
+        return i32::MAX;
+    }
+    let whole = 1i32 << (v >> 7) as u32;
+    let f = v & 127;
+    let part = f + mul16(f * (128 - f), -174);
+    if v < 2048 { whole + (whole * part >> 7) } else { whole + (whole >> 7) * part }
+}
+
+/// The tables for one order of the filter.
+struct Shapes {
+    order: usize,
+    first: fn(usize, usize) -> (i32, i32),
+    odds: &'static [[u8; 32]; 2],
+    choice: fn(usize, usize) -> u8,
+    rest: &'static [[u8; 9]; 8],
+    prediction: fn(usize, usize) -> i32,
+    gaps: &'static [i32],
+    step: i32,
+}
+
+static NARROW: Shapes = Shapes {
+    order: 10,
+    first: |v, i| (NARROW_SHAPES[v][i] as i32, NARROW_WEIGHTS[v][i] as i32),
+    odds: &NARROW_SHAPE_ODDS,
+    choice: |v, i| NARROW_CHOICES[v][i],
+    rest: &NARROW_REST_ODDS,
+    prediction: |k, i| NARROW_PREDICTIONS[k][i] as i32,
+    gaps: &NARROW_GAPS,
+    step: 11796,
+};
+static WIDE: Shapes = Shapes {
+    order: 16,
+    first: |v, i| (WIDE_SHAPES[v][i] as i32, WIDE_WEIGHTS[v][i] as i32),
+    odds: &WIDE_SHAPE_ODDS,
+    choice: |v, i| WIDE_CHOICES[v][i],
+    rest: &WIDE_REST_ODDS,
+    prediction: |k, i| WIDE_PREDICTIONS[k][i] as i32,
+    gaps: &WIDE_GAPS,
+    step: 9830,
+};
+
+/// How a frame's numbers are coded: with nothing to go by, with the frame before, or without its scale.
+#[derive(Clone, Copy, PartialEq)]
+enum Coding {
+    Alone,
+    AloneUnscaled,
+    After,
+}
+
+/// What a frame says before its pulses.
+#[derive(Default)]
+struct Settings {
+    /// 0 is silence, 1 is noise and 2 is a voice.
+    kind: usize,
+    high_offset: usize,
+    gains: [i32; 4],
+    shape: [i32; MOST_ORDER + 1],
+    blend: i32,
+    lag: i32,
+    contour: usize,
+    periodicity: usize,
+    echoes: [usize; 4],
+    scale: usize,
+    seed: i32,
+}
+
+struct Channel {
+    /// Samples in a millisecond.
+    rate: usize,
+    parts: usize,
+    active: [bool; 3],
+    spare: [bool; 3],
+    last_gain: i32,
+    gain_before: i32,
+    fresh: bool,
+    kind_before: usize,
+    lag_before: i32,
+    shape_before: [i32; MOST_ORDER],
+    /// The last 20 ms, and room for half a frame.
+    past: Vec<i32>,
+    filter: [i32; MOST_ORDER],
+    resampler: Resampler,
+}
+
+impl Channel {
+    fn new() -> Channel {
+        Channel {
+            rate: 0,
+            parts: 4,
+            active: [false; 3],
+            spare: [false; 3],
+            last_gain: 10,
+            gain_before: 65536,
+            fresh: true,
+            kind_before: 0,
+            lag_before: 100,
+            shape_before: [0; MOST_ORDER],
+            past: vec![0; 480],
+            filter: [0; MOST_ORDER],
+            resampler: Resampler::new(16),
+        }
+    }
+
+    fn set_rate(&mut self, rate: usize) {
+        if self.rate != rate {
+            self.rate = rate;
+            self.resampler = Resampler::new(rate);
+            self.forget();
+        }
+    }
+
+    fn forget(&mut self) {
+        self.past.fill(0);
+        self.filter = [0; MOST_ORDER];
+        self.lag_before = 100;
+        self.last_gain = 10;
+        self.kind_before = 0;
+        self.fresh = true;
+    }
+
+    fn shapes(&self) -> &'static Shapes {
+        if self.rate == 16 { &WIDE } else { &NARROW }
+    }
+
+    fn read_settings(&mut self, r: &mut RangeDecoder, active: bool, coding: Coding) -> Settings {
+        let mut s = Settings::default();
+        let k = if active { r.symbol(&[232, 158, 10, 0], 8) + 2 } else { r.symbol(&[230, 0], 8) };
+        s.kind = k >> 1;
+        s.high_offset = k & 1;
+        s.gains[0] = if coding == Coding::After {
+            r.symbol(&GAIN_CHANGES, 8) as i32
+        } else {
+            (r.symbol(&GAINS[s.kind], 8) * 8 + r.symbol(&FLAT8, 8)) as i32
+        };
+        for i in 1..self.parts {
+            s.gains[i] = r.symbol(&GAIN_CHANGES, 8) as i32;
+        }
+        let t = self.shapes();
+        let v = r.symbol(&t.odds[s.kind >> 1], 8);
+        s.shape[0] = v as i32;
+        for i in 0..t.order {
+            let c = (t.choice)(v, i / 2) >> (4 * (i & 1)) as u32;
+            let mut x = r.symbol(&t.rest[(c >> 1 & 7) as usize], 8) as i32;
+            const FAR: [u8; 7] = [100, 40, 16, 7, 3, 1, 0];
+            if x == 0 {
+                x -= r.symbol(&FAR, 8) as i32;
+            } else if x == 8 {
+                x += r.symbol(&FAR, 8) as i32;
+            }
+            s.shape[i + 1] = x - 4;
+        }
+        s.blend = if self.parts == 4 { r.symbol(&[243, 221, 192, 181, 0], 8) as i32 } else { 4 };
+        if s.kind == 2 {
+            let mut change = 0;
+            if coding == Coding::After && self.kind_before == 2 {
+                change = r.symbol(&LAG_CHANGES, 8) as i32;
+            }
+            s.lag = if change > 0 {
+                self.lag_before + change - 9
+            } else {
+                let high = r.symbol(&LAGS, 8) * (self.rate / 2);
+                let low = match self.rate {
+                    8 => r.symbol(&FLAT4, 8),
+                    12 => r.symbol(&FLAT6, 8),
+                    _ => r.symbol(&FLAT8, 8),
+                };
+                (high + low) as i32
+            };
+            self.lag_before = s.lag;
+            let odds: &[u8] = match (self.rate, self.parts) {
+                (8, 4) => &CONTOURS_8K,
+                (8, _) => &SHORT_CONTOURS_8K,
+                (_, 4) => &CONTOURS,
+                _ => &SHORT_CONTOURS,
+            };
+            s.contour = r.symbol(odds, 8);
+            s.periodicity = r.symbol(&PERIODICITY, 8);
+            for i in 0..self.parts {
+                s.echoes[i] = match s.periodicity {
+                    0 => r.symbol(&ECHO_ODDS_0, 8),
+                    1 => r.symbol(&ECHO_ODDS_1, 8),
+                    _ => r.symbol(&ECHO_ODDS_2, 8),
+                };
+            }
+            if coding == Coding::Alone {
+                s.scale = r.symbol(&[128, 64, 0], 8);
+            }
+        }
+        self.kind_before = s.kind;
+        s.seed = r.symbol(&FLAT4, 8) as i32;
+        s
+    }
+
+    fn decode(&mut self, r: &mut RangeDecoder, active: bool, coding: Coding) -> Vec<i32> {
+        let s = self.read_settings(r, active, coding);
+        let part = 5 * self.rate;
+        let n = self.parts * part;
+        let pulses = read_pulses(r, s.kind, s.high_offset, n);
+
+        let mut gains = [0i32; 4];
+        for k in 0..self.parts {
+            let g = s.gains[k];
+            if k == 0 && coding != Coding::After {
+                self.last_gain = g.max(self.last_gain - 16);
+            } else {
+                let g = g - 4;
+                let twice = 8 + self.last_gain;
+                self.last_gain += if g > twice { 2 * g - twice } else { g };
+            }
+            self.last_gain = self.last_gain.clamp(0, 63);
+            gains[k] = power((mul16(1907825, self.last_gain) + 2090).min(3967));
+        }
+
+        let t = self.shapes();
+        let order = t.order;
+        let shape = read_shape(t, &s.shape);
+        let late = to_filter(&shape[..order]);
+        let blends = s.blend < 4 && !self.fresh;
+        let early = if blends {
+            let mut mid = shape;
+            for i in 0..order {
+                mid[i] = self.shape_before[i] + (s.blend * (shape[i] - self.shape_before[i]) >> 2);
+            }
+            to_filter(&mid[..order])
+        } else {
+            late
+        };
+        self.shape_before = shape;
+        self.fresh = false;
+
+        let mut lags = [0usize; 4];
+        if s.kind == 2 {
+            let (least, most) = (2 * self.rate as i32, 18 * self.rate as i32);
+            for k in 0..self.parts {
+                let step = match (self.rate, self.parts) {
+                    (8, 4) => CONTOUR_8K[k][s.contour],
+                    (8, _) => SHORT_CONTOUR_8K[k][s.contour],
+                    (_, 4) => CONTOUR[k][s.contour],
+                    _ => SHORT_CONTOUR[k][s.contour],
+                };
+                lags[k] = (least + s.lag + step as i32).clamp(least, most) as usize;
+            }
+        }
+
+        // The pulses, moved off the middle of their steps and with signs mixed.
+        const OFFSETS: [[i32; 2]; 2] = [[100, 240], [32, 100]];
+        let offset = OFFSETS[s.kind >> 1][s.high_offset] << 4;
+        let mut seed = s.seed;
+        let mut drive = vec![0i32; n];
+        for i in 0..n {
+            seed = seed.wrapping_mul(196314165).wrapping_add(907633515);
+            let p = pulses[i];
+            let v = p.wrapping_shl(14) - p.signum() * 1280 + offset;
+            drive[i] = if seed < 0 { -v } else { v };
+            seed = seed.wrapping_add(p);
+        }
+
+        let memory = 20 * self.rate;
+        let mut out = vec![0i32; n];
+        let mut heard = vec![0i32; memory + n];
+        let mut wave = vec![0i32; MOST_ORDER + part];
+        wave[..MOST_ORDER].copy_from_slice(&self.filter);
+        for k in 0..self.parts {
+            let a = if k < 2 { &early } else { &late };
+            let gain = gains[k];
+            let mut inverse_gain = inverse(gain, 47);
+            let mut change = 65536;
+            if gain != self.gain_before {
+                change = divide(self.gain_before, gain, 16);
+                for v in &mut wave[..MOST_ORDER] {
+                    *v = mul32(change, *v);
+                }
+                self.gain_before = gain;
+            }
+            let from = k * part;
+            let now = memory + from;
+            let mut target = drive[from..from + part].to_vec();
+            if s.kind == 2 {
+                let lag = lags[k];
+                if k == 0 || k == 2 && blends {
+                    // The past goes through the new filter backwards.
+                    let start = memory - lag - order - 2;
+                    if k == 2 {
+                        self.past[memory..memory + 2 * part].copy_from_slice(&out[..2 * part]);
+                    } else {
+                        inverse_gain = mul16(inverse_gain, [15565, 12288, 8192][s.scale]) << 2;
+                    }
+                    for i in start + order..memory {
+                        let at = i + from;
+                        let mut sum = 0i32;
+                        for (j, c) in a[..order].iter().enumerate() {
+                            sum = sum.wrapping_add(self.past[at - 1 - j] * *c);
+                        }
+                        let v = (self.past[at] << 12).wrapping_sub(sum);
+                        heard[i + from] = mul16(inverse_gain, clip16(rounded(v, 12)));
+                    }
+                } else if change != 65536 {
+                    for v in &mut heard[now - lag - 2..now] {
+                        *v = mul32(change, *v);
+                    }
+                }
+                let echo = match s.periodicity {
+                    0 => ECHOES_0[s.echoes[k]],
+                    1 => ECHOES_1[s.echoes[k]],
+                    _ => ECHOES_2[s.echoes[k]],
+                };
+                for i in 0..part {
+                    let at = now + i - lag + 2;
+                    let mut sum = 2i32;
+                    for (j, b) in echo.iter().enumerate() {
+                        sum = sum.wrapping_add(mul16(heard[at - j], *b as i32 * 128));
+                    }
+                    target[i] = target[i].wrapping_add(sum << 1);
+                    heard[now + i] = target[i] << 1;
+                }
+            }
+            let loud = gain >> 6;
+            for i in 0..part {
+                let at = MOST_ORDER + i;
+                let mut sum = order as i32 / 2;
+                for (j, c) in a[..order].iter().enumerate() {
+                    sum = sum.wrapping_add(mul16(wave[at - 1 - j], *c));
+                }
+                wave[at] = target[i].saturating_add(shift_up(sum, 4));
+                out[from + i] = clip16(rounded(mul32(wave[at], loud), 8));
+            }
+            wave.copy_within(part.., 0);
+        }
+        self.filter.copy_from_slice(&wave[..MOST_ORDER]);
+        self.past.copy_within(n..memory.max(n), 0);
+        self.past[memory - n..memory].copy_from_slice(&out);
+        out
+    }
+}
+
+fn read_pulses(r: &mut RangeDecoder, kind: usize, high_offset: usize, n: usize) -> Vec<i32> {
+    let blocks = (n + 15) / 16;
+    let rate = r.symbol(&PULSE_RATES[kind >> 1], 8);
+    let mut counts = [0usize; 20];
+    let mut shifts = [0u32; 20];
+    for b in 0..blocks {
+        let mut odds: &[u8] = &PULSE_COUNTS[rate];
+        loop {
+            counts[b] = r.symbol(odds, 8);
+            if counts[b] < 17 {
+                break;
+            }
+            shifts[b] += 1;
+            odds = if shifts[b] == 10 { &PULSE_COUNTS[9][1..] } else { &PULSE_COUNTS[9] };
+        }
+    }
+    let mut p = vec![0i32; blocks * 16];
+    for b in 0..blocks {
+        if counts[b] > 0 {
+            share(r, &mut p[b * 16..b * 16 + 16], counts[b], 3);
+        }
+    }
+    for b in 0..blocks {
+        for v in &mut p[b * 16..b * 16 + 16] {
+            for _ in 0..shifts[b] {
+                *v = *v * 2 + r.symbol(&[120, 0], 8) as i32;
+            }
+        }
+    }
+    let odds = &SIGNS[2 * kind + high_offset];
+    for b in 0..blocks {
+        if counts[b] > 0 || shifts[b] > 0 {
+            let odds = [odds[counts[b].min(6)], 0];
+            for v in &mut p[b * 16..b * 16 + 16] {
+                if *v > 0 && r.symbol(&odds, 8) == 0 {
+                    *v = -*v;
+                }
+            }
+        }
+    }
+    p
+}
+
+/// Splits a count of pulses between two halves, and so on down to single places.
+fn share(r: &mut RangeDecoder, p: &mut [i32], count: usize, level: usize) {
+    if count == 0 {
+        return;
+    }
+    let at = SPLIT_AT[count] as usize;
+    let left = r.symbol(&SPLITS[level][at..at + count + 1], 8);
+    if level == 0 {
+        p[0] = left as i32;
+        p[1] = (count - left) as i32;
+        return;
+    }
+    let (a, b) = p.split_at_mut(p.len() / 2);
+    share(r, a, left, level - 1);
+    share(r, b, count - left, level - 1);
+}
+
+/// The frequencies between which the filter has its peaks.
+fn read_shape(t: &Shapes, x: &[i32; MOST_ORDER + 1]) -> [i32; MOST_ORDER] {
+    let v = x[0] as usize;
+    let mut out = [0i32; MOST_ORDER];
+    let mut above = 0;
+    for i in (0..t.order).rev() {
+        let c = (t.choice)(v, i / 2) >> (4 * (i & 1)) as u32 & 1;
+        // The last one has no prediction, since nothing is above it.
+        let guess = if i + 1 < t.order { above * (t.prediction)(c as usize, i) >> 8 } else { 0 };
+        let q = x[i + 1] * 1024 - x[i + 1].signum() * 102;
+        above = guess + (q as i64 * t.step as i64 >> 16) as i32;
+        let (base, weight) = (t.first)(v, i);
+        out[i] = ((above << 14) / weight + (base << 7)).clamp(0, 32767);
+    }
+    keep_apart(&mut out[..t.order], t.gaps);
+    out
+}
+
+fn keep_apart(f: &mut [i32], gaps: &[i32]) {
+    let n = f.len();
+    for _ in 0..20 {
+        let mut worst = f[0] - gaps[0];
+        let mut at = 0;
+        for i in 1..=n {
+            let d = if i < n { f[i] - f[i - 1] - gaps[i] } else { 32768 - f[n - 1] - gaps[n] };
+            if d < worst {
+                worst = d;
+                at = i;
+            }
+        }
+        if worst >= 0 {
+            return;
+        }
+        if at == 0 {
+            f[0] = gaps[0];
+        } else if at == n {
+            f[n - 1] = 32768 - gaps[n];
+        } else {
+            let half = gaps[at] >> 1;
+            let least = gaps[..at].iter().sum::<i32>() + half;
+            let most = 32768 - gaps[at + 1..=n].iter().sum::<i32>() - half;
+            let sum = f[at - 1] + f[at];
+            let middle = ((sum >> 1) + (sum & 1)).min(most).max(least);
+            f[at - 1] = middle - half;
+            f[at] = f[at - 1] + gaps[at];
+        }
+    }
+    f.sort();
+    f[0] = f[0].max(gaps[0]);
+    for i in 1..n {
+        f[i] = f[i].max((f[i - 1] + gaps[i]).min(32767));
+    }
+    f[n - 1] = f[n - 1].min(32768 - gaps[n]);
+    for i in (0..n - 1).rev() {
+        f[i] = f[i].min(f[i + 1] - gaps[i + 1]);
+    }
+}
+
+/// Pulls a filter's peaks in.
+fn soften(a: &mut [i32], mut by: i32) {
+    let step = by - 65536;
+    let n = a.len();
+    for v in a[..n - 1].iter_mut() {
+        *v = mul32(by, *v);
+        by += rounded(by.wrapping_mul(step), 16);
+    }
+    a[n - 1] = mul32(by, a[n - 1]);
+}
+
+/// The filter whose peaks are between the given frequencies.
+fn to_filter(f: &[i32]) -> [i32; MOST_ORDER] {
+    const ORDER16: [usize; 16] = [0, 15, 8, 7, 4, 11, 12, 3, 2, 13, 10, 5, 6, 9, 14, 1];
+    const ORDER10: [usize; 10] = [0, 9, 6, 3, 4, 5, 8, 1, 2, 7];
+    let n = f.len();
+    let half = n / 2;
+    let mut c = [0i32; MOST_ORDER];
+    for (i, v) in f.iter().enumerate() {
+        let (whole, part) = ((v >> 8) as usize, v & 255);
+        let here = COSINES[whole];
+        let to = if n == 16 { ORDER16[i] } else { ORDER10[i] };
+        c[to] = rounded((here << 8) + (COSINES[whole + 1] - here) * part, 4);
+    }
+    let polynomial = |first: usize| {
+        let mut p = [0i32; MOST_ORDER / 2 + 1];
+        p[0] = 65536;
+        p[1] = -c[first];
+        let by = |a: i32, b: i32| rounded_wide(a as i64 * b as i64, 16) as i32;
+        for k in 1..half {
+            let w = c[first + 2 * k];
+            p[k + 1] = (p[k - 1] << 1).wrapping_sub(by(w, p[k]));
+            for i in (2..=k).rev() {
+                p[i] = p[i].wrapping_add(p[i - 2]).wrapping_sub(by(w, p[i - 1]));
+            }
+            p[1] -= w;
+        }
+        p
+    };
+    let (p, q) = (polynomial(0), polynomial(1));
+    let mut a = [0i32; MOST_ORDER];
+    for k in 0..half {
+        let (s, d) = (p[k + 1].wrapping_add(p[k]), q[k + 1].wrapping_sub(q[k]));
+        a[k] = d.wrapping_add(s).wrapping_neg();
+        a[n - 1 - k] = d.wrapping_sub(s);
+    }
+    let a = &mut a[..n];
+    let mut fits = false;
+    for _ in 0..10 {
+        let mut most = 0;
+        let mut at = 0;
+        for (i, v) in a.iter().enumerate() {
+            if v.wrapping_abs() > most {
+                most = v.wrapping_abs();
+                at = i;
+            }
+        }
+        let most = rounded(most, 5);
+        if most <= 32767 {
+            fits = true;
+            break;
+        }
+        let most = most.min(163838);
+        soften(a, 65470 - ((most - 32767) << 14) / (most * (at as i32 + 1) >> 2));
+    }
+    let mut out = [0i32; MOST_ORDER];
+    for (o, v) in out.iter_mut().zip(a.iter_mut()) {
+        *o = rounded(*v, 5);
+        if !fits {
+            *o = clip16(*o);
+            *v = *o << 5;
+        }
+    }
+    for i in 0..16 {
+        if is_stable(&out[..n]) {
+            break;
+        }
+        soften(a, 65536 - (2 << i));
+        for (o, v) in out.iter_mut().zip(a.iter()) {
+            *o = rounded(*v, 5);
+        }
+    }
+    out
+}
+
+/// Whether the filter's own echo dies down.
+fn is_stable(a: &[i32]) -> bool {
+    const LIMIT: i32 = 16773022;
+    if a.iter().sum::<i32>() >= 4096 {
+        return false;
+    }
+    let mut x = [0i32; MOST_ORDER];
+    for (v, c) in x.iter_mut().zip(a.iter()) {
+        *v = *c << 12;
+    }
+    let mut gain = 1i32 << 30;
+    for k in (0..a.len()).rev() {
+        if x[k] > LIMIT || x[k] < -LIMIT {
+            return false;
+        }
+        let rc = -(x[k] << 7);
+        let rest = (1i32 << 30) - mul_top(rc, rc);
+        gain = mul_top(gain, rest) << 2;
+        if gain < 107374 {
+            return false;
+        }
+        if k == 0 {
+            break;
+        }
+        let q = 32 - rest.unsigned_abs().leading_zeros() as i32;
+        let by = inverse(rest, q + 30);
+        for i in 0..(k + 1) / 2 {
+            let (u, v) = (x[i], x[k - 1 - i]);
+            let part = |a: i32, b: i32| {
+                let d = a.saturating_sub(rounded_wide(b as i64 * rc as i64, 31) as i32);
+                rounded_wide(d as i64 * by as i64, q as u32)
+            };
+            let (u, v) = (part(u, v), part(v, u));
+            if u != u as i32 as i64 || v != v as i32 as i64 {
+                return false;
+            }
+            x[i] = u as i32;
+            x[k - 1 - i] = v as i32;
+        }
+    }
+    true
+}
+
+/// Brings a voice up to 48 kHz.
+struct Resampler {
+    rate: usize,
+    late: Vec<i32>,
+    double: [i32; 6],
+    past: [i32; 8],
+}
+
+impl Resampler {
+    fn new(rate: usize) -> Resampler {
+        let late = match rate {
+            12 => 4,
+            16 => 7,
+            _ => 0,
+        };
+        Resampler { rate, late: vec![0; late], double: [0; 6], past: [0; 8] }
+    }
+
+    fn run(&mut self, x: &[i32], out: &mut Vec<i32>) {
+        let mut all = self.late.clone();
+        all.extend_from_slice(x);
+        let n = x.len();
+        self.late = all.split_off(n);
+        // The first millisecond goes alone, and then ten at a time.
+        self.stretch(&all[..self.rate], out);
+        for part in all[self.rate..].chunks(10 * self.rate) {
+            self.stretch(part, out);
+        }
+    }
+
+    fn stretch(&mut self, x: &[i32], out: &mut Vec<i32>) {
+        const EVEN: [i32; 3] = [1746, 14986, -26453];
+        const ODD: [i32; 3] = [6854, 25769, -9994];
+        let mut b = Vec::with_capacity(8 + 2 * x.len());
+        b.extend_from_slice(&self.past);
+        for v in x {
+            for (s, c) in [(0, EVEN), (3, ODD)] {
+                let mut v = *v << 10;
+                for i in 0..3 {
+                    let y = v.wrapping_sub(self.double[s + i]);
+                    let w = if i < 2 { mul16(y, c[i]) } else { y.wrapping_add(mul16(y, c[i])) };
+                    let o = self.double[s + i].wrapping_add(w);
+                    self.double[s + i] = v.wrapping_add(w);
+                    v = o;
+                }
+                b.push(clip16(rounded(v, 10)));
+            }
+        }
+        let step = match self.rate {
+            8 => 21846,
+            12 => 32768,
+            _ => 43691,
+        };
+        let mut at = 0;
+        while at < x.len() << 17 {
+            let k = (at & 0xffff) * 12 >> 16;
+            let b = &b[at >> 16..];
+            let mut sum = 0i32;
+            for i in 0..4 {
+                sum = sum.wrapping_add(b[i] * BETWEEN[k][i]).wrapping_add(b[7 - i] * BETWEEN[11 - k][i]);
+            }
+            out.push(clip16(rounded(sum, 15)));
+            at += step;
+        }
+        self.past.copy_from_slice(&b[2 * x.len()..]);
+    }
+}
+
+pub struct Silk {
+    channels: usize,
+    coded: usize,
+    voices: [Channel; 2],
+    /// The last two samples of the middle and of the difference.
+    ends: [[i32; 2]; 2],
+    weights: [i32; 2],
+    middle_only: bool,
+}
+
+impl Silk {
+    pub fn new(channels: usize) -> Silk {
+        Silk { channels, coded: 0, voices: [Channel::new(), Channel::new()], ends: [[0; 2]; 2], weights: [0; 2], middle_only: false }
+    }
+
+    pub fn reset(&mut self) {
+        for v in &mut self.voices {
+            v.forget();
+            v.rate = 0;
+            v.gain_before = 65536;
+        }
+        self.ends = [[0; 2]; 2];
+        self.weights = [0; 2];
+        self.middle_only = false;
+    }
+
+    /// Decodes a frame of `ms` milliseconds at 48 kHz. Its samples have 16 bits.
+    pub fn decode(&mut self, r: &mut RangeDecoder, rate: usize, ms: usize, c: usize) -> Vec<Vec<i32>> {
+        let frames = if ms > 20 { ms / 20 } else { 1 };
+        if c > self.coded {
+            self.voices[1] = Channel::new();
+        }
+        let turns_mono = c == 1 && self.coded == 2 && rate == self.voices[0].rate;
+        for v in &mut self.voices[..c] {
+            v.parts = if ms == 10 { 2 } else { 4 };
+            v.set_rate(rate);
+        }
+        if self.channels == 2 && c == 2 && self.coded == 1 {
+            self.weights = [0; 2];
+            self.ends[1] = [0; 2];
+            let (a, b) = self.voices.split_at_mut(1);
+            b[0].resampler.late = a[0].resampler.late.clone();
+            b[0].resampler.double = a[0].resampler.double;
+            b[0].resampler.past = a[0].resampler.past;
+        }
+        self.coded = c;
+
+        for v in &mut self.voices[..c] {
+            for f in 0..frames {
+                v.active[f] = r.flag(1);
+            }
+            v.spare = [r.flag(1); 3];
+        }
+        for v in &mut self.voices[..c] {
+            if v.spare[0] && frames > 1 {
+                let bits = if frames == 2 { r.symbol(&[203, 150, 0], 8) } else { r.symbol(&[215, 195, 166, 125, 110, 82, 0], 8) } + 1;
+                for f in 0..frames {
+                    v.spare[f] = bits >> f & 1 == 1;
+                }
+            }
+        }
+        // Copies of the last packet's frames, which are for when it was lost.
+        for f in 0..frames {
+            for ch in 0..c {
+                if self.voices[ch].spare[f] {
+                    if c == 2 && ch == 0 {
+                        read_weights(r);
+                        if !self.voices[1].spare[f] {
+                            r.symbol(&[64, 0], 8);
+                        }
+                    }
+                    let v = &mut self.voices[ch];
+                    let coding = if f > 0 && v.spare[f - 1] { Coding::After } else { Coding::Alone };
+                    let s = v.read_settings(r, true, coding);
+                    let n = v.parts * 5 * v.rate;
+                    read_pulses(r, s.kind, s.high_offset, n);
+                }
+            }
+        }
+
+        let mut out = vec![Vec::with_capacity(48 * ms); self.channels];
+        for f in 0..frames {
+            let mut weights = [0; 2];
+            let mut middle_only = false;
+            if c == 2 {
+                weights = read_weights(r);
+                if !self.voices[1].active[f] {
+                    middle_only = r.symbol(&[64, 0], 8) == 1;
+                }
+                if !middle_only && self.middle_only {
+                    self.voices[1].forget();
+                }
+            }
+            let mut x = Vec::with_capacity(2);
+            for ch in 0..c {
+                let v = &mut self.voices[ch];
+                if ch == 1 && middle_only {
+                    x.push(vec![0; v.parts * 5 * v.rate]);
+                    continue;
+                }
+                let coding = if f == 0 {
+                    Coding::Alone
+                } else if ch == 1 && self.middle_only {
+                    Coding::AloneUnscaled
+                } else {
+                    Coding::After
+                };
+                let active = v.active[f];
+                x.push(v.decode(r, active, coding));
+            }
+            self.middle_only = middle_only;
+            self.unmix(&mut x, weights, rate);
+            for ch in 0..self.channels {
+                if ch < c {
+                    self.voices[ch].resampler.run(&x[ch], &mut out[ch]);
+                } else if turns_mono {
+                    self.voices[1].resampler.run(&x[0], &mut out[1]);
+                } else {
+                    out[1] = out[0].clone();
+                }
+            }
+        }
+        out
+    }
+
+    /// Turns the middle and the difference into left and right, one sample late.
+    fn unmix(&mut self, x: &mut [Vec<i32>], weights: [i32; 2], rate: usize) {
+        for (ch, v) in x.iter_mut().enumerate() {
+            let n = v.len();
+            let ends = [v[n - 2], v[n - 1]];
+            v.splice(0..0, self.ends[ch]);
+            self.ends[ch] = ends;
+        }
+        if x.len() == 2 && self.channels == 2 {
+            let n = x[0].len() - 2;
+            let mut w = self.weights;
+            let share = 65536 / (8 * rate as i32);
+            let steps = [0, 1].map(|i: usize| rounded((weights[i] - w[i]) as i16 as i32 * share, 16));
+            let (m, s) = x.split_at_mut(1);
+            let (m, s) = (&mut m[0], &mut s[0]);
+            for i in 0..n {
+                if i < 8 * rate {
+                    w = [w[0] + steps[0], w[1] + steps[1]];
+                } else {
+                    w = weights;
+                }
+                let around = (m[i] + m[i + 2] + 2 * m[i + 1]) << 9;
+                let sum = (s[i + 1] << 8).wrapping_add(mul16(around, w[0])).wrapping_add(mul16(m[i + 1] << 11, w[1]));
+                s[i + 1] = clip16(rounded(sum, 8));
+            }
+            for i in 1..n + 1 {
+                let (a, b) = (m[i], s[i]);
+                m[i] = clip16(a + b);
+                s[i] = clip16(a - b);
+            }
+            self.weights = weights;
+        }
+        for v in x.iter_mut() {
+            v.pop();
+            v.remove(0);
+        }
+    }
+}
+
+/// How much of the middle is in the difference: all of it, and its low half.
+fn read_weights(r: &mut RangeDecoder) -> [i32; 2] {
+    let both = r.symbol(&SIDE_ODDS, 8);
+    let mut w = [0; 2];
+    for (i, high) in [both / 5, both % 5].into_iter().enumerate() {
+        let k = r.symbol(&[171, 85, 0], 8) + 3 * high;
+        let step = mul16(SIDE_STEPS[k + 1] - SIDE_STEPS[k], 6554);
+        w[i] = SIDE_STEPS[k] + step * (2 * r.symbol(&[205, 154, 102, 51, 0], 8) as i32 + 1);
+    }
+    w[0] -= w[1];
+    w
+}

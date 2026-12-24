@@ -2,9 +2,10 @@
 
 use crate::format::Muxer;
 use crate::mpafile::with_adts;
+use crate::ogg::opus_samples;
 use avcodec::aacconf::{self, AacConfig};
 use avcodec::nal::{self, AvcConfig};
-use avutil::bytes::{put_be16, put_be32};
+use avutil::bytes::{be16, put_be16, put_be32};
 use avutil::checksum::ForwardCrc;
 use avutil::dict::Dict;
 use avutil::error::{fail, Result};
@@ -25,6 +26,20 @@ const SOUND_UNIT: usize = 2930;
 /// The tables are repeated after this many ticks of the clock.
 const TABLES_EVERY: i64 = 9000;
 
+/// For each number of channels that Opus has a code for: its streams, how many of them are pairs, and who plays what.
+pub const OPUS_STREAMS: [u8; 9] = [1, 1, 1, 2, 2, 3, 4, 4, 5];
+pub const OPUS_PAIRS: [u8; 9] = [1, 0, 1, 1, 2, 2, 2, 3, 3];
+pub const OPUS_MAPS: [[u8; 8]; 8] = [
+    [0, 0, 0, 0, 0, 0, 0, 0],
+    [0, 1, 0, 0, 0, 0, 0, 0],
+    [0, 2, 1, 0, 0, 0, 0, 0],
+    [0, 1, 2, 3, 0, 0, 0, 0],
+    [0, 4, 1, 2, 3, 0, 0, 0],
+    [0, 4, 1, 2, 3, 5, 0, 0],
+    [0, 4, 1, 2, 3, 5, 6, 0],
+    [0, 6, 1, 2, 3, 4, 5, 7],
+];
+
 struct Track {
     info: StreamInfo,
     kind: u8,
@@ -34,6 +49,9 @@ struct Track {
     waiting: Vec<u8>,
     wait_pts: i64,
     wait_dts: i64,
+    /// For Opus: how many samples are still to be left out, and how many wait.
+    skip: i64,
+    samples: i64,
 }
 
 pub struct TsMuxer {
@@ -116,6 +134,10 @@ impl TsMuxer {
             if t.info.codec == CodecId::Hevc {
                 d.extend_from_slice(b"\x05\x04HEVC");
             }
+            if t.info.codec == CodecId::Opus {
+                d.extend_from_slice(b"\x05\x04Opus\x7f\x02\x80");
+                d.push(opus_layout(&t.info));
+            }
             put_be16(&mut b, 0xf000 | d.len() as u32);
             b.extend_from_slice(&d);
         }
@@ -132,7 +154,7 @@ impl TsMuxer {
         let video = self.tracks[i].info.kind == MediaType::Video;
         let (pts, dts) = (pts + DELAY, dts + DELAY);
         let mut h = vec![0, 0, 1, if video { 0xe0 } else { 0xc0 }];
-        if self.tracks[i].info.codec == CodecId::Ac3 {
+        if matches!(self.tracks[i].info.codec, CodecId::Ac3 | CodecId::Opus) {
             h[3] = 0xbd;
         }
         let both = pts != dts;
@@ -199,9 +221,35 @@ impl TsMuxer {
             return Ok(());
         }
         let b = std::mem::take(&mut self.tracks[i].waiting);
+        self.tracks[i].samples = 0;
         let (pts, dts) = (self.tracks[i].wait_pts, self.tracks[i].wait_dts);
         self.unit(i, &b, pts, dts, false)
     }
+}
+
+/// A code for a stream's channels. 255 is for those that no code fits.
+fn opus_layout(s: &StreamInfo) -> u8 {
+    let x = &s.extradata;
+    if x.len() < 19 || x[18] == 0 {
+        return if s.channels <= 2 { s.channels as u8 } else { 0xff };
+    }
+    let n = x[9] as usize;
+    let known = x[18] == 1 && n <= 8 && x.len() >= 21 + n && x[19] == OPUS_STREAMS[n] && x[20] == OPUS_PAIRS[n] && x[21..21 + n] == OPUS_MAPS[n - 1][..n];
+    if known { n as u8 } else { 0xff }
+}
+
+/// Puts a header in front of an Opus packet, with its size and how many samples to leave out.
+fn with_control(b: &[u8], skip: u32, trim: u32) -> Vec<u8> {
+    let mut o = vec![0x7f, 0xe0 | if skip > 0 { 0x10 } else { 0 } | if trim > 0 { 8 } else { 0 }];
+    o.resize(2 + b.len() / 255, 0xff);
+    o.push((b.len() % 255) as u8);
+    for n in [skip, trim] {
+        if n > 0 {
+            put_be16(&mut o, n);
+        }
+    }
+    o.extend_from_slice(b);
+    o
 }
 
 fn put_stamp(o: &mut Vec<u8>, mark: u8, t: i64) {
@@ -243,6 +291,7 @@ impl Muxer for TsMuxer {
                 CodecId::Aac => 0x0f,
                 CodecId::Mp1 | CodecId::Mp2 | CodecId::Mp3 => if s.sample_rate < 32000 { 4 } else { 3 },
                 CodecId::Ac3 => 0x81,
+                CodecId::Opus => 6,
                 c => return fail(format!("{} can't be kept in a transport stream", c.name())),
             };
             s.time_base = Rational::new(1, 90000);
@@ -260,6 +309,8 @@ impl Muxer for TsMuxer {
                 waiting: Vec::new(),
                 wait_pts: NOPTS,
                 wait_dts: NOPTS,
+                skip: if s.codec == CodecId::Opus { s.priming as i64 } else { 0 },
+                samples: 0,
             });
         }
         Ok(())
@@ -287,15 +338,26 @@ impl Muxer for TsMuxer {
             }
             return self.unit(i, &b, pts, dts, p.key);
         }
-        let made = if t.info.codec == CodecId::Aac { with_adts(&t.aac, &p.bytes) } else { None };
+        let mut samples = 0;
+        let made = match t.info.codec {
+            CodecId::Aac => with_adts(&t.aac, &p.bytes),
+            CodecId::Opus if p.bytes.len() < 2 || be16(&p.bytes, 0) >> 5 != 0x3ff => {
+                samples = opus_samples(&p.bytes);
+                let skip = t.skip.min(samples);
+                t.skip -= skip;
+                Some(with_control(&p.bytes, skip as u32, (p.trim as i64).min(samples - skip) as u32))
+            }
+            _ => None,
+        };
         let b: &[u8] = match &made {
             Some(b) => b,
             None => &p.bytes,
         };
-        if !t.waiting.is_empty() && (t.waiting.len() + b.len() > SOUND_UNIT || dts - t.wait_dts > LEAD / 2) {
+        if !t.waiting.is_empty() && (t.samples + samples >= 5760 || t.waiting.len() + b.len() > SOUND_UNIT || dts - t.wait_dts > LEAD / 2) {
             self.flush(i)?;
         }
         let t = &mut self.tracks[i];
+        t.samples += samples;
         if t.waiting.is_empty() {
             t.wait_pts = pts;
             t.wait_dts = dts;

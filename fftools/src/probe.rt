@@ -579,7 +579,7 @@ fn run(r: &Request) -> Result<()> {
         let mut origins: Vec<Vec<Origin>> = vec![Vec::new(); c.streams.len()];
         let mut leads: Vec<usize> = Vec::new();
         for s in &c.streams {
-            leads.push(if c.format == "matroska" { 0 } else { s.priming });
+            leads.push(c.lead(s));
         }
         while let Some(p) = d.next_packet()? {
             let i = p.stream;
@@ -610,7 +610,8 @@ fn run(r: &Request) -> Result<()> {
                     read_frames[i] += 1;
                     if r.frames {
                         let from = if let Frame::Video(v) = &f { origin_of(&origins[i], v.pts) } else { Some(from) };
-                        frames.push(frame_section(&f, from, dts, duration, i, &c.streams[i]));
+                        let o = if r.packets { &mut packets } else { &mut frames };
+                        o.push(frame_section(&f, from, dts, duration, i, &c.streams[i]));
                     }
                 }
             }
@@ -622,17 +623,19 @@ fn run(r: &Request) -> Result<()> {
                 for f in out {
                     read_frames[i] += 1;
                     if r.frames {
-                        frames.push(frame_section(&f, origin_of(&origins[i], f.pts()), NOPTS, 0, i, &c.streams[i]));
+                        let o = if r.packets { &mut packets } else { &mut frames };
+                        o.push(frame_section(&f, origin_of(&origins[i], f.pts()), NOPTS, 0, i, &c.streams[i]));
                     }
                 }
             }
         }
     }
     let mut lists: Vec<(&'static str, Vec<Section>)> = Vec::new();
-    if r.packets {
+    if r.packets && r.frames {
+        lists.push(("packets_and_frames", packets));
+    } else if r.packets {
         lists.push(("packets", packets));
-    }
-    if r.frames {
+    } else if r.frames {
         lists.push(("frames", frames));
     }
     if r.streams {
@@ -745,6 +748,8 @@ fn write(lists: &[(&'static str, Vec<Section>)], writer: &str) -> Result<()> {
         "flat" => {
             for (list, v) in lists {
                 for (i, s) in v.iter().enumerate() {
+                    // Mixed lists count each kind for itself.
+                    let i = if *list == "packets_and_frames" { v[..i].iter().filter(|x| x.name == s.name).count() } else { i };
                     let head = if *list == "format" { "format".to_string() } else { format!("{}.{}.{}", list, s.name, i) };
                     flat(s, &head, &mut o);
                 }
@@ -754,6 +759,8 @@ fn write(lists: &[(&'static str, Vec<Section>)], writer: &str) -> Result<()> {
             o.push_str("# ffprobe output\n\n");
             for (list, v) in lists {
                 for (i, s) in v.iter().enumerate() {
+                    // Mixed lists count each kind for itself.
+                    let i = if *list == "packets_and_frames" { v[..i].iter().filter(|x| x.name == s.name).count() } else { i };
                     let head = if *list == "format" { "format".to_string() } else { format!("{}.{}.{}", list, s.name, i) };
                     ini(s, &head, &mut o);
                 }
@@ -846,7 +853,7 @@ fn json(lists: &[(&'static str, Vec<Section>)], compact: bool, o: &mut String) {
         if *name == "format" {
             if let Some(s) = v.first() {
                 o.push_str("    \"format\": ");
-                json_section(s, 1, compact, o);
+                json_section(s, 1, compact, false, o);
                 o.push_str(end);
             }
             continue;
@@ -854,7 +861,7 @@ fn json(lists: &[(&'static str, Vec<Section>)], compact: bool, o: &mut String) {
         o.push_str(&format!("    \"{}\": [\n", name));
         for (i, s) in v.iter().enumerate() {
             o.push_str("        ");
-            json_section(s, 2, compact, o);
+            json_section(s, 2, compact, *name == "packets_and_frames", o);
             o.push_str(if i + 1 < v.len() { ",\n" } else { "\n" });
         }
         o.push_str("    ]");
@@ -863,7 +870,7 @@ fn json(lists: &[(&'static str, Vec<Section>)], compact: bool, o: &mut String) {
     o.push_str("}\n");
 }
 
-fn json_section(s: &Section, depth: usize, compact: bool, o: &mut String) {
+fn json_section(s: &Section, depth: usize, compact: bool, named: bool, o: &mut String) {
     let (inner, outer) = if compact {
         (" ".to_string(), " ".to_string())
     } else {
@@ -871,6 +878,10 @@ fn json_section(s: &Section, depth: usize, compact: bool, o: &mut String) {
     };
     o.push('{');
     let mut first = true;
+    if named {
+        o.push_str(&format!("{}\"type\": {}", inner, quote(s.name)));
+        first = false;
+    }
     for (k, v) in &s.fields {
         let t = match v {
             Value::Text(t) => quote(t),
@@ -890,7 +901,7 @@ fn json_section(s: &Section, depth: usize, compact: bool, o: &mut String) {
         first = false;
         // Even in the compact form, a section within another has its own line.
         o.push_str(&format!("\n{}{}: ", "    ".repeat(depth + 1), quote(x.name)));
-        json_section(x, depth + 1, compact, o);
+        json_section(x, depth + 1, compact, false, o);
     }
     o.push_str(&outer);
     o.push('}');

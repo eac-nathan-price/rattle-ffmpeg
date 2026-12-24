@@ -1,0 +1,168 @@
+//! The range decoder of Opus. Some bits are read from the packet's end instead.
+
+pub struct RangeDecoder<'a> {
+    b: &'a [u8],
+    at: usize,
+    /// How many bytes were read from the end.
+    back: usize,
+    window: u32,
+    held: u32,
+    range: u32,
+    value: u32,
+    scale: u32,
+    last: u32,
+    total: i32,
+}
+
+fn bits_in(v: u32) -> i32 {
+    32 - v.leading_zeros() as i32
+}
+
+impl<'a> RangeDecoder<'a> {
+    pub fn new(b: &'a [u8]) -> RangeDecoder<'a> {
+        let mut d = RangeDecoder { b, at: 0, back: 0, window: 0, held: 0, range: 128, value: 0, scale: 1, last: 0, total: 9 };
+        d.last = d.front();
+        d.value = 127 - (d.last >> 1);
+        d.fill();
+        d
+    }
+
+    /// Leaves out the last bytes, which must not have been read.
+    pub fn shorten(&mut self, len: usize) {
+        self.b = &self.b[..len.min(self.b.len())];
+    }
+
+    pub fn len(&self) -> usize {
+        self.b.len()
+    }
+
+    fn front(&mut self) -> u32 {
+        if self.at < self.b.len() {
+            self.at += 1;
+            self.b[self.at - 1] as u32
+        } else {
+            0
+        }
+    }
+
+    fn fill(&mut self) {
+        while self.range <= 1 << 23 {
+            self.total += 8;
+            self.range <<= 8;
+            let next = self.front();
+            let sym = (self.last << 8 | next) >> 1 & 255;
+            self.last = next;
+            self.value = ((self.value << 8) + (255 - sym)) & 0x7fff_ffff;
+        }
+    }
+
+    /// The bits used so far, rounded up.
+    pub fn used(&self) -> i32 {
+        self.total - bits_in(self.range)
+    }
+
+    /// The same in eighths of a bit.
+    pub fn used_eighths(&self) -> i32 {
+        const STEPS: [u32; 8] = [35733, 38967, 42495, 46340, 50535, 55109, 60097, 65535];
+        let l = bits_in(self.range);
+        let r = self.range >> (l - 16) as u32;
+        let mut b = (r >> 12) - 8;
+        if r > STEPS[b as usize] {
+            b += 1;
+        }
+        self.total * 8 - (l * 8 + b as i32)
+    }
+
+    /// Counts everything that is left as used.
+    pub fn use_all(&mut self) {
+        self.total += self.b.len() as i32 * 8 - self.used();
+    }
+
+    /// The range at the end of a packet, from which the next one's noise starts.
+    pub fn range(&self) -> u32 {
+        self.range
+    }
+
+    /// Which of `total` equally likely values comes next. `take` then has to say what was made of it.
+    pub fn peek(&mut self, total: u32) -> u32 {
+        self.scale = self.range / total;
+        total - (self.value / self.scale + 1).min(total)
+    }
+
+    pub fn take(&mut self, low: u32, high: u32, total: u32) {
+        let s = self.scale * (total - high);
+        self.value = self.value.wrapping_sub(s);
+        self.range = if low > 0 { self.scale * (high - low) } else { self.range - s };
+        self.fill();
+    }
+
+    /// A flag that is set once in `1 << log` times.
+    pub fn flag(&mut self, log: u32) -> bool {
+        let s = self.range >> log;
+        let set = self.value < s;
+        if set {
+            self.range = s;
+        } else {
+            self.value -= s;
+            self.range -= s;
+        }
+        self.fill();
+        set
+    }
+
+    /// A value whose odds fall from `1 << log` to 0.
+    pub fn symbol(&mut self, odds: &[u8], log: u32) -> usize {
+        let scale = self.range >> log;
+        let mut before = self.range;
+        let mut i = 0;
+        loop {
+            let s = scale * odds[i] as u32;
+            if self.value >= s || i + 1 == odds.len() {
+                self.value = self.value.wrapping_sub(s);
+                self.range = before - s;
+                self.fill();
+                return i;
+            }
+            before = s;
+            i += 1;
+        }
+    }
+
+    /// One of `total` equally likely values.
+    pub fn uniform(&mut self, total: u32) -> u32 {
+        if total <= 1 {
+            return 0;
+        }
+        let most = total - 1;
+        let n = bits_in(most);
+        if n <= 8 {
+            let s = self.peek(total);
+            self.take(s, s + 1, total);
+            return s;
+        }
+        let low = (n - 8) as u32;
+        let high = (most >> low) + 1;
+        let s = self.peek(high);
+        self.take(s, s + 1, high);
+        (s << low | self.raw(low)).min(most)
+    }
+
+    /// Bits from the end of the packet.
+    pub fn raw(&mut self, n: u32) -> u32 {
+        while self.held < n {
+            let b = if self.back < self.b.len() {
+                self.back += 1;
+                self.b[self.b.len() - self.back] as u32
+            } else {
+                0
+            };
+            self.window |= b << self.held;
+            self.held += 8;
+        }
+        let v = self.window & ((1 << n) - 1);
+        self.window >>= n;
+        self.held -= n;
+        self.total += n as i32;
+        v
+    }
+}
