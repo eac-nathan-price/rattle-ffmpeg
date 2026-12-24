@@ -1,0 +1,166 @@
+//! The Opus encoder. It codes everything as lines of a spectrum, which suits music best.
+
+use crate::celt::SHORT;
+use crate::celtenc::{Budget, CeltEncoder};
+use crate::codec::{Encoder, EncoderConfig};
+use crate::opus::{vorbis_order, OPUS_MAPS, OPUS_PAIRS, OPUS_STREAMS};
+use avutil::error::{err, fail, Result};
+use avutil::frame::{Frame, Packet};
+use avutil::rational::NOPTS;
+use avutil::stream::StreamInfo;
+
+struct Stream {
+    celt: CeltEncoder,
+    /// The places of its channels in a frame.
+    from: Vec<usize>,
+    /// Its part of the bits, out of `parts` for all.
+    part: i64,
+}
+
+pub struct OpusEncoder {
+    info: StreamInfo,
+    streams: Vec<Stream>,
+    parts: i64,
+    varies: bool,
+    /// The samples of a frame are `SHORT << size`.
+    size: usize,
+    waiting: Vec<f32>,
+    pts: i64,
+    total: i64,
+    coded: i64,
+}
+
+impl OpusEncoder {
+    pub fn new(c: &EncoderConfig) -> Result<OpusEncoder> {
+        let mut info = c.input.clone();
+        let channels = info.channels;
+        if info.sample_rate != 48000 || channels == 0 || channels > 8 {
+            return fail(format!("Opus can't have {} channels at {} Hz", channels, info.sample_rate));
+        }
+        let size = match c.options.get("frame_duration") {
+            None => 3,
+            Some(v) => match [2.5, 5.0, 10.0, 20.0].iter().position(|d| v.parse::<f64>() == Ok(*d)) {
+                Some(i) => i,
+                None => return fail(format!("the Opus encoder has frames of 2.5, 5, 10 and 20 ms, and not of {}", v)),
+            },
+        };
+        let (count, pairs) = (OPUS_STREAMS[channels] as usize, OPUS_PAIRS[channels] as usize);
+        let map = &OPUS_MAPS[channels - 1][..channels];
+        let order = vorbis_order(channels);
+        let place = |coded: usize| (0..channels).find(|i| map[order[*i]] as usize == coded).unwrap_or(0);
+        let mut streams = Vec::with_capacity(count);
+        let mut parts = 0;
+        for i in 0..count {
+            let from = if i < pairs { vec![place(2 * i), place(2 * i + 1)] } else { vec![place(pairs + i)] };
+            // The last stream of these has only bass.
+            let part = if from.len() == 2 { 96 } else if channels >= 6 && i + 1 == count { 16 } else { 64 };
+            parts += part;
+            streams.push(Stream { celt: CeltEncoder::new(from.len()), from, part });
+        }
+        info.bit_rate = if c.bit_rate > 0 { c.bit_rate.clamp(6000 * count as i64, 510_000 * count as i64) } else { parts * 1000 };
+        info.frame_size = SHORT << size;
+        info.priming = SHORT;
+        let mut x = b"OpusHead\x01".to_vec();
+        x.extend_from_slice(&[channels as u8, SHORT as u8, 0, 0x80, 0xbb, 0, 0, 0, 0, (channels > 2) as u8]);
+        if channels > 2 {
+            x.extend_from_slice(&[count as u8, pairs as u8]);
+            x.extend_from_slice(map);
+        }
+        info.extradata = x;
+        let varies = !matches!(c.options.get("vbr"), Some("off" | "0" | "constrained" | "2"));
+        Ok(OpusEncoder { info, streams, parts, varies, size, waiting: Vec::new(), pts: NOPTS, total: 0, coded: 0 })
+    }
+
+    fn code(&mut self, out: &mut Vec<Packet>) {
+        let channels = self.info.channels;
+        let n = SHORT << self.size;
+        let mut b = Vec::new();
+        let count = self.streams.len();
+        for (i, s) in self.streams.iter_mut().enumerate() {
+            let c = s.from.len();
+            let rate = self.info.bit_rate * s.part / self.parts;
+            let each = rate / c as i64;
+            let (width, end) = if each < 10000 {
+                (1, 17)
+            } else if each < 14000 {
+                (2, 19)
+            } else {
+                (3, 21)
+            };
+            // Short frames say more often how loud each band is.
+            let extra = (40 * c as i64 + 20) * (400 >> self.size) - (40 * c as i64 + 20) * 50;
+            let budget = Budget {
+                bits: (rate * n as i64 / 48000 - 8).max(16) as i32,
+                varies: self.varies,
+                rate: (rate - extra).max(5000) as i32,
+                end,
+                most: 1275,
+            };
+            let sound: Vec<Vec<f32>> = s.from.iter().map(|k| self.waiting[..n * channels].iter().skip(*k).step_by(channels).copied().collect()).collect();
+            let coded = s.celt.encode(&sound, self.size, &budget);
+            b.push((16 + 4 * width + self.size as u8) << 3 | if c == 2 { 4 } else { 0 });
+            if i + 1 < count {
+                // All but the last say their size.
+                if coded.len() < 252 {
+                    b.push(coded.len() as u8);
+                } else {
+                    let low = 252 + (coded.len() & 3);
+                    b.extend_from_slice(&[low as u8, ((coded.len() - low) >> 2) as u8]);
+                }
+            }
+            b.extend_from_slice(&coded);
+        }
+        self.waiting.drain(..n * channels);
+        let mut p = Packet::new(b);
+        // The first samples only lead in.
+        p.pts = self.pts + self.coded - SHORT as i64;
+        p.dts = p.pts;
+        p.duration = n as i64;
+        p.key = true;
+        self.coded += n as i64;
+        out.push(p);
+    }
+}
+
+impl Encoder for OpusEncoder {
+    fn info(&self) -> StreamInfo {
+        self.info.clone()
+    }
+
+    fn encode(&mut self, frame: &Frame, out: &mut Vec<Packet>) -> Result<()> {
+        let a = match frame {
+            Frame::Audio(a) => a,
+            _ => return err("the Opus encoder got something that isn't sound"),
+        };
+        if a.channels != self.info.channels {
+            return err("the number of channels changed, which the Opus encoder can't do");
+        }
+        if self.pts == NOPTS {
+            self.pts = if a.pts == NOPTS { 0 } else { a.pts };
+        }
+        self.total += a.count() as i64;
+        self.waiting.extend_from_slice(&a.samples.to_f32());
+        while self.waiting.len() >= (SHORT << self.size) * a.channels {
+            self.code(out);
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self, out: &mut Vec<Packet>) -> Result<()> {
+        if self.total == 0 {
+            return Ok(());
+        }
+        // The end comes out late by as much as frames overlap.
+        let need = self.total + SHORT as i64;
+        while self.coded < need {
+            self.waiting.resize((SHORT << self.size) * self.info.channels, 0.0);
+            self.code(out);
+        }
+        if let Some(p) = out.last_mut() {
+            let over = self.coded - need;
+            p.duration -= over;
+            p.trim = over as usize;
+        }
+        Ok(())
+    }
+}

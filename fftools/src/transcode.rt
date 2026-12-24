@@ -12,7 +12,7 @@ use avfilter::geometry::{parse_scaler, Flip, Transpose};
 use avfilter::graph::Graph;
 use avformat::format::Demuxer;
 use avformat::image2;
-use avformat::registry::{default_subtitle, find_format, guess_format, open_input, open_output, wants_global_header, FormatEntry};
+use avformat::registry::{default_codecs, default_subtitle, find_format, guess_format, open_input, open_output, wants_global_header, FormatEntry};
 use avutil::dict::Dict;
 use avutil::error::{fail, Result};
 use avutil::frame::{Frame, Packet};
@@ -291,7 +291,7 @@ impl Job {
                 for (o, k) in self.inputs[f].streams[s].copies.clone() {
                     let mut info = info.clone();
                     // Only Matroska says how much to leave out in a way that Matroska can keep.
-                    if self.outputs[o].format.name == "matroska" && !matches!(self.inputs[f].demux.container().format, "matroska" | "ogg") {
+                    if self.outputs[o].format.name == "matroska" && info.codec != CodecId::Opus && !matches!(self.inputs[f].demux.container().format, "matroska" | "ogg") {
                         info.priming = 0;
                     }
                     self.outputs[o].set_copy(k, &info)?;
@@ -553,7 +553,8 @@ impl Job {
                 }
             }
         }
-        for (kind, codec) in [(MediaType::Video, format.video), (MediaType::Audio, format.audio)] {
+        let (video, audio) = default_codecs(format, &g.url);
+        for (kind, codec) in [(MediaType::Video, video), (MediaType::Audio, audio)] {
             if codec == CodecId::None || off(g, kind) || have[kind_index(kind)] {
                 continue;
             }
@@ -832,12 +833,12 @@ impl Job {
             if out.format.name == "image2" && image2::codec_for(&g.url) != CodecId::None {
                 image2::codec_for(&g.url)
             } else {
-                out.format.video
+                default_codecs(out.format, &out.url).0
             }
         } else if info.kind == MediaType::Subtitle {
             default_subtitle(out.format.name, &out.url)
         } else {
-            out.format.audio
+            default_codecs(out.format, &out.url).1
         };
         let codec = match g.stream("codec", info, nth, of_kind) {
             Some("copy") => CodecId::None,

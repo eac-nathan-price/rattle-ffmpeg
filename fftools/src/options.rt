@@ -41,7 +41,7 @@ const FILE_FLAGS: [&str; 17] = [
     "noautorotate", "copyinkf", "copypriorss", "autoscale", "noautoscale", "ignore_unknown", "seek_timestamp",
 ];
 
-const FILE_VALUES: [&str; 121] = [
+const FILE_VALUES: [&str; 127] = [
     "f", "ss", "sseof", "t", "to", "r", "s", "pix_fmt", "framerate", "video_size", "pixel_format", "ar", "ac",
     "sample_rate", "channels", "loop", "start_number", "stream_loop", "itsoffset", "itsscale", "codec", "pattern_type",
     "thread_queue_size", "probesize", "analyzeduration", "fflags", "display_rotation", "map", "b", "q", "crf", "preset",
@@ -50,7 +50,7 @@ const FILE_VALUES: [&str; 121] = [
     "update", "final_delay", "fps_mode", "maxrate", "minrate", "bufsize", "qmin", "qmax", "tag", "disposition", "bsf",
     "huffman", "compression_level", "pred", "x264-params", "x264opts", "keyint_min", "sc_threshold",
     "force_key_frames", "enc_time_base", "max_muxing_queue_size", "strict", "avoid_negative_ts", "muxdelay",
-    "muxpreload", "threads", "color_range", "colorspace", "color_primaries", "color_trc", "refs", "coder", "cutoff",
+    "muxpreload", "threads", "color_range", "colorspace", "color_primaries", "color_trc", "refs", "coder", "cutoff", "frame_duration", "application", "vbr", "mapping_family", "packet_loss", "fec",
     "aac_coder", "gifflags", "write_xing", "id3v2_version", "frame_size", "timestamp", "copytb", "dpi", "dither",
     "hls_time", "segment_time", "pass", "passlogfile", "readrate", "err_detect", "ec", "flags2", "deblock", "partitions",
     "me_method", "subq", "trellis", "aq-mode", "qcomp", "video_track_timescale", "cluster_time_limit", "reserve_index_space",

@@ -424,6 +424,9 @@ NEAR = {
     "h264-encode-rate": (YUV + " -c:v libx264 -b:v 600k", "@mkv", 33),
     "h264-encode-baseline": (YUV + " -c:v h264 -profile:v baseline -qp 14", "@ts", 45),
     "aac-encode": (PCM + " -c:a aac -b:a 160k", "@m4a", 30),
+    "opus-encode": (PCM + " -ar 48000 -c:a libopus -b:a 128k", "@ogg", 18),
+    "opus-encode-short": (PCM + " -ar 48000 -c:a libopus -frame_duration 5 -b:a 128k", "@webm", 14),
+    "opus-encode-six": ("-i six.m4a -ar 48000 -c:a libopus -mapping_family 1 -b:a 384k", "@ogg", 18),
     "mp3-encode": (PCM + " -c:a libmp3lame -b:a 192k", "@mp3", 30),
     "mp3-encode-vbr": (PCM + " -c:a mp3 -q:a 2", "@mp4", 25),
     "mp3-encode-half": (PCM + " -ar 24000 -b:a 80k", "@mp3", 20),
@@ -432,7 +435,7 @@ NEAR = {
 # What ffprobe says must be the same to the letter. `%` stands for the file.
 STREAMS = "-show_format -show_streams"
 PROBE = {
-    "default": (f"{STREAMS} %", "av.mp4 av.mkv stereo.mp3 stereo.wav s24.wav ima.wav alaw.wav stereo.flac rgb1.png vorbis.ogg opus.ogg flac.ogg vp8.webm sub.srt sub.vtt sub.ass sub.mkv"),
+    "default": (f"{STREAMS} %", "av.mp4 av.mkv stereo.mp3 stereo.wav s24.wav ima.wav alaw.wav stereo.flac rgb1.png vorbis.ogg opus.ogg opus.mp4 opus.webm flac.ogg vp8.webm sub.srt sub.vtt sub.ass sub.mkv"),
     "json": (f"{STREAMS} -of json %", "av.mp4 stereo.wav"),
     "json-compact": (f"{STREAMS} -of json=c=1 %", "av.mkv stereo.wav"),
     "csv": (f"{STREAMS} -of csv %", "av.mp4 stereo.mp3"),
@@ -469,6 +472,8 @@ COPY = {
     "ogg-webm": ("-i vorbis.ogg", "webm"),
     "opus-mkv": ("-i opus.ogg", "mkv"),
     "opus-ts": ("-i sixopus.ogg", "ts"),
+    "opus-mp4": ("-i sixopus.ogg", "mp4"),
+    "opus-mp4-mkv": ("-i opus.mp4", "mkv"),
     "opus-ts-mkv": ("-i opus.ts", "mkv"),
     "sub-mp4": ("-i sub.mp4 -map 0", "mp4"),
     "sub-mkv": ("-i sub.mkv -map 0", "mkv"),
@@ -664,7 +669,7 @@ def main():
     for name, (args, fmt, least) in NEAR.items():
         if not chosen(name):
             continue
-        wide = fmt == "s16le" or fmt in ("@m4a", "@mp3") or PCM in args
+        wide = fmt == "s16le" or PCM in args or "-c:a" in args
         out = "-f s16le" if wide else f"-pix_fmt {fmt} -f rawvideo"
         length = None
         if fmt[0] == "@":

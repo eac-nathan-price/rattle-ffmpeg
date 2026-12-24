@@ -18,6 +18,7 @@ use crate::png::{PngDecoder, PngEncoder};
 use crate::raw::{RawDecoder, RawEncoder};
 use crate::subtitle::is_text;
 use crate::opus::OpusDecoder;
+use crate::opusenc::OpusEncoder;
 use crate::vorbis::VorbisDecoder;
 use crate::vp8::Vp8Decoder;
 use avutil::error::{fail, Result};
@@ -52,7 +53,7 @@ pub fn has_decoder(id: CodecId) -> bool {
 }
 
 pub fn has_encoder(id: CodecId) -> bool {
-    is_text(id) || has_decoder(id) && id != CodecId::Mp1 && id != CodecId::Vorbis && id != CodecId::Opus && id != CodecId::Vp8
+    is_text(id) || has_decoder(id) && id != CodecId::Mp1 && id != CodecId::Vorbis && id != CodecId::Vp8
 }
 
 pub fn open_decoder(info: &StreamInfo) -> Result<Box<dyn Decoder>> {
@@ -83,6 +84,7 @@ pub fn open_encoder(config: &EncoderConfig) -> Result<Box<dyn Encoder>> {
         CodecId::Aac => Box::new(AacEncoder::new(config)?),
         CodecId::Mp2 => Box::new(Mp2Encoder::new(config)?),
         CodecId::Mp3 => Box::new(Mp3Encoder::new(config)?),
+        CodecId::Opus => Box::new(OpusEncoder::new(config)?),
         CodecId::H264 => Box::new(H264Encoder::new(config)?),
         CodecId::Mjpeg => Box::new(JpegEncoder::new(config)?),
         CodecId::Png => Box::new(PngEncoder::new(config)?),
@@ -172,7 +174,7 @@ pub fn closest_format(from: PixFmt, list: &[PixFmt]) -> PixFmt {
 
 pub fn sample_formats(id: CodecId) -> Vec<SampleFmt> {
     match id {
-        CodecId::Aac | CodecId::Mp3 => vec![SampleFmt::F32],
+        CodecId::Aac | CodecId::Mp3 | CodecId::Opus => vec![SampleFmt::F32],
         CodecId::Mp2 => vec![SampleFmt::S16],
         CodecId::Flac => vec![SampleFmt::S16, SampleFmt::S32],
         CodecId::AdpcmImaWav | CodecId::AdpcmMs => vec![SampleFmt::S16],
@@ -218,6 +220,7 @@ pub fn closest_sample_format(from: SampleFmt, list: &[SampleFmt]) -> SampleFmt {
 /// The rates that an encoder takes, or nothing if it takes any.
 pub fn sample_rates(id: CodecId) -> Vec<u32> {
     match id {
+        CodecId::Opus => vec![48000],
         CodecId::Mp3 => vec![48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000],
         CodecId::Mp2 => vec![48000, 44100, 32000, 24000, 22050, 16000],
         CodecId::Aac => vec![96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350],
@@ -227,7 +230,7 @@ pub fn sample_rates(id: CodecId) -> Vec<u32> {
 
 pub fn max_channels(id: CodecId) -> usize {
     match id {
-        CodecId::Aac => 8,
+        CodecId::Aac | CodecId::Opus => 8,
         CodecId::Mp2 | CodecId::Mp3 => 2,
         CodecId::AdpcmImaWav | CodecId::AdpcmMs => 2,
         CodecId::Flac => 8,

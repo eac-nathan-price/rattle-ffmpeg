@@ -827,7 +827,13 @@ fn extensions(e: &[u8], at: usize, s: &mut StreamInfo) {
             b"avcC" | b"hvcC" | b"av1C" => s.extradata = b.to_vec(),
             b"esds" if b.len() > 4 => read_descriptors(&b[4..], s),
             b"dfLa" if b.len() >= 8 + 34 => s.extradata = b[8..42].to_vec(),
-            b"dOps" => s.extradata = b.to_vec(),
+            b"dOps" if b.len() >= 11 => {
+                // Elsewhere the header has the low bytes first, and says what it is.
+                let mut x = b"OpusHead\x01".to_vec();
+                x.extend_from_slice(&[b[1], b[3], b[2], b[7], b[6], b[5], b[4], b[9], b[8]]);
+                x.extend_from_slice(&b[10..]);
+                s.extradata = x;
+            }
             b"wave" => extensions(b, 0, s),
             b"enda" if b.len() >= 2 && b[1] == 1 => s.codec = swapped(s.codec),
             b"pcmC" if b.len() >= 6 => {

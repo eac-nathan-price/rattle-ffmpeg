@@ -13,6 +13,32 @@ use avutil::stream::StreamInfo;
 /// The samples in 2.5 ms.
 const STEP: usize = 120;
 
+/// For each number of channels that Opus knows: its streams, how many of them are pairs, and who plays what.
+pub const OPUS_STREAMS: [u8; 9] = [1, 1, 1, 2, 2, 3, 4, 4, 5];
+pub const OPUS_PAIRS: [u8; 9] = [1, 0, 1, 1, 2, 2, 2, 3, 3];
+pub const OPUS_MAPS: [[u8; 8]; 8] = [
+    [0, 0, 0, 0, 0, 0, 0, 0],
+    [0, 1, 0, 0, 0, 0, 0, 0],
+    [0, 2, 1, 0, 0, 0, 0, 0],
+    [0, 1, 2, 3, 0, 0, 0, 0],
+    [0, 4, 1, 2, 3, 0, 0, 0],
+    [0, 4, 1, 2, 3, 5, 0, 0],
+    [0, 4, 1, 2, 3, 5, 6, 0],
+    [0, 6, 1, 2, 3, 4, 5, 7],
+];
+
+/// The order of channels in Vorbis, by their places in ours.
+pub fn vorbis_order(channels: usize) -> &'static [usize] {
+    match channels {
+        3 => &[0, 2, 1],
+        5 => &[0, 2, 1, 3, 4],
+        6 => &[0, 2, 1, 5, 3, 4],
+        7 => &[0, 2, 1, 6, 5, 3, 4],
+        8 => &[0, 2, 1, 7, 5, 6, 3, 4],
+        _ => &[0, 1, 2, 3, 4, 5, 6, 7],
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
     Voice,
@@ -252,18 +278,7 @@ impl OpusDecoder {
             return err("an Opus stream has a bad map of its channels");
         }
         if x.len() >= 19 && x[18] == 1 {
-            // Opus orders channels as Vorbis does.
-            let order: &[usize] = match channels {
-                3 => &[0, 2, 1],
-                5 => &[0, 2, 1, 3, 4],
-                6 => &[0, 2, 1, 5, 3, 4],
-                7 => &[0, 2, 1, 6, 5, 3, 4],
-                8 => &[0, 2, 1, 7, 5, 6, 3, 4],
-                _ => &[],
-            };
-            if !order.is_empty() {
-                map = order.iter().map(|i| map[*i]).collect();
-            }
+            map = vorbis_order(channels)[..channels].iter().map(|i| map[*i]).collect();
         }
         let streams = (0..count).map(|i| Stream::new(if i < paired { 2 } else { 1 })).collect();
         Ok(OpusDecoder { streams, map, gain })

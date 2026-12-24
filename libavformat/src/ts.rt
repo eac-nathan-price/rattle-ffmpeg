@@ -2,7 +2,7 @@
 
 use crate::format::{Container, Demuxer};
 use crate::ogg::opus_samples;
-use crate::tsenc::{OPUS_MAPS, OPUS_PAIRS, OPUS_STREAMS};
+use avcodec::opus::{OPUS_MAPS, OPUS_PAIRS, OPUS_STREAMS};
 use avcodec::{aacconf, mpaudio, nal};
 use avutil::bytes::be16;
 use avutil::error::{err, Result};

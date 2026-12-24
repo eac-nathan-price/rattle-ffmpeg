@@ -2,23 +2,23 @@
 //! It follows the reference decoder, libopus, whose license is in `COPYING.opus`.
 
 use crate::opustab::*;
-use crate::rangedec::RangeDecoder;
+use crate::rangedec::{Choices, RangeDecoder};
 
-const COUNT: usize = 21;
+pub const COUNT: usize = 21;
 /// The lines in the shortest frame, and also how far frames overlap.
-const SHORT: usize = 120;
+pub const SHORT: usize = 120;
 const HISTORY: usize = 1026;
 
 /// `U(n, k)` of the standard: half the ways to put `k` pulses on `n` places with the first one used.
-struct Pulses {
+pub struct Pulses {
     u: Vec<u32>,
 }
 
 const MOST_PULSES: usize = 130;
-const MOST_PLACES: usize = 177;
+pub const MOST_PLACES: usize = 177;
 
 impl Pulses {
-    fn new() -> Pulses {
+    pub fn new() -> Pulses {
         let mut u = vec![0u32; MOST_PLACES * MOST_PULSES];
         for n in 1..MOST_PLACES {
             for k in 1..MOST_PULSES {
@@ -33,6 +33,20 @@ impl Pulses {
 
     fn at(&self, n: usize, k: usize) -> u32 {
         self.u[n * MOST_PULSES + k]
+    }
+
+    /// A number for where `y` has its pulses, and how many such numbers there are.
+    pub fn number(&self, y: &[i32]) -> (u32, u32) {
+        let n = y.len();
+        let (mut i, mut k) = (0u32, 0usize);
+        for j in (0..n).rev() {
+            i += self.at(n - j, k);
+            k += y[j].unsigned_abs() as usize;
+            if y[j] < 0 {
+                i += self.at(n - j, k + 1);
+            }
+        }
+        (i, self.at(n, k) + self.at(n, k + 1))
     }
 
     /// Reads where `k` pulses are, and gives the sum of their squares.
@@ -61,18 +75,18 @@ impl Pulses {
 }
 
 /// How many pulses the `i`th choice has.
-fn pulse_count(i: usize) -> usize {
+pub fn pulse_count(i: usize) -> usize {
     if i < 8 { i } else { (8 + (i & 7)) << ((i >> 3) - 1) }
 }
 
 /// The cost of each choice of pulses for a band, in eighths of a bit, less one.
-fn costs(band: usize, size: i32) -> &'static [u8] {
+pub fn costs(band: usize, size: i32) -> &'static [u8] {
     let at = COST_AT[(size + 1) as usize][band].max(0) as usize;
     let n = COSTS[at] as usize;
     &COSTS[at..at + n + 1]
 }
 
-fn best_choice(costs: &[u8], bits: i32) -> usize {
+pub fn best_choice(costs: &[u8], bits: i32) -> usize {
     let bits = bits - 1;
     let (mut lo, mut hi) = (0, costs[0] as usize);
     for _ in 0..6 {
@@ -87,7 +101,7 @@ fn best_choice(costs: &[u8], bits: i32) -> usize {
     if bits - low <= costs[hi] as i32 - bits { lo } else { hi }
 }
 
-fn cost(costs: &[u8], choice: usize) -> i32 {
+pub fn cost(costs: &[u8], choice: usize) -> i32 {
     if choice == 0 { 0 } else { costs[choice] as i32 + 1 }
 }
 
@@ -96,17 +110,17 @@ fn random(seed: u32) -> u32 {
 }
 
 /// A product of two numbers of 16 bits, scaled by `1 << 15` and rounded.
-fn scaled(a: i32, b: i32) -> i32 {
+pub fn scaled(a: i32, b: i32) -> i32 {
     (16384 + a as i16 as i32 * b as i16 as i32) >> 15
 }
 
 /// The cosine that encoders and decoders agree on, for angles from 0 to 16384.
-fn cosine(x: i32) -> i32 {
+pub fn cosine(x: i32) -> i32 {
     let s = (4096 + x * x) >> 13;
     1 + (32767 - s) + scaled(s, -7651 + scaled(s, 8277 + scaled(-626, s)))
 }
 
-fn log_tangent(sin: i32, cos: i32) -> i32 {
+pub fn log_tangent(sin: i32, cos: i32) -> i32 {
     let bits = |v: i32| 32 - (v as u32).leading_zeros() as i32;
     let (ls, lc) = (bits(sin), bits(cos));
     let part = |v: i32, l: i32| {
@@ -128,7 +142,7 @@ fn root(v: u32) -> u32 {
 }
 
 /// Scales a shape to a length of `gain`.
-fn set_length(x: &mut [f32], gain: f32) {
+pub fn set_length(x: &mut [f32], gain: f32) {
     let mut sum = 1e-15f32;
     for v in x.iter() {
         sum += *v * *v;
@@ -158,8 +172,8 @@ fn turn(x: &mut [f32], step: usize, c: f32, s: f32) {
     }
 }
 
-/// Spreads pulses over their neighbors.
-fn spread_out(x: &mut [f32], blocks: usize, pulses: usize, spread: usize) {
+/// Spreads pulses over their neighbors, or gathers what was spread with `back`.
+pub fn spread_out(x: &mut [f32], blocks: usize, pulses: usize, spread: usize, back: bool) {
     let n = x.len();
     if 2 * pulses >= n || spread == 0 {
         return;
@@ -177,15 +191,20 @@ fn spread_out(x: &mut [f32], blocks: usize, pulses: usize, spread: usize) {
         }
     }
     for part in x.chunks_exact_mut(n / blocks) {
-        if step > 0 {
-            turn(part, step, s, c);
+        if back {
+            turn(part, 1, c, -s);
         }
-        turn(part, 1, c, s);
+        if step > 0 {
+            turn(part, step, s, if back { -c } else { c });
+        }
+        if !back {
+            turn(part, 1, c, s);
+        }
     }
 }
 
 /// Mixes pairs `step` apart, to trade time for frequency.
-fn mix(x: &mut [f32], step: usize) {
+pub fn mix(x: &mut [f32], step: usize) {
     const HALF: f32 = 0.70710678;
     for pair in x.chunks_exact_mut(2 * step) {
         for i in 0..step {
@@ -199,7 +218,7 @@ fn mix(x: &mut [f32], step: usize) {
 const ORDER: [usize; 30] = [1, 0, 3, 0, 2, 1, 7, 0, 4, 3, 6, 1, 5, 2, 15, 0, 8, 7, 12, 3, 11, 4, 14, 1, 9, 6, 13, 2, 10, 5];
 
 /// Puts each block's lines together, or back with `apart`.
-fn regroup(x: &mut [f32], blocks: usize, ordered: bool, apart: bool) {
+pub fn regroup(x: &mut [f32], blocks: usize, ordered: bool, apart: bool) {
     let n = x.len() / blocks;
     let from = x.to_vec();
     for i in 0..blocks {
@@ -212,6 +231,40 @@ fn regroup(x: &mut [f32], blocks: usize, ordered: bool, apart: bool) {
             }
         }
     }
+}
+
+/// How finely a split's angle is coded.
+pub fn angle_steps(n: usize, bits: i32, offset: i32, cap: i32, stereo: bool) -> i32 {
+    const POWERS: [i32; 8] = [16384, 17866, 19483, 21247, 23170, 25267, 27554, 30048];
+    let n2 = 2 * n as i32 - 1 - (stereo && n == 2) as i32;
+    let q = ((bits + n2 * offset) / n2).min(bits - cap - 32).min(64);
+    if q < 4 { 1 } else { ((POWERS[(q & 7) as usize] >> (14 - (q >> 3)) as u32) + 1) >> 1 << 1 }
+}
+
+/// Bits that one side of a split didn't need, and the other can have.
+pub fn spare_bits(given: i32, used: i32, matters: bool) -> i32 {
+    let rest = given - used;
+    if rest > 24 && matters { rest - 24 } else { 0 }
+}
+
+/// The most bits that each band can use.
+pub fn most_bits(size: usize, c: usize) -> [i32; COUNT] {
+    let mut caps = [0; COUNT];
+    for i in 0..COUNT {
+        let lines = (BANDS[i + 1] - BANDS[i]) << size;
+        caps[i] = (CAPS[2 * size + c - 1][i] as i32 + 64) * c as i32 * lines >> 2;
+    }
+    caps
+}
+
+/// The slope of a window over the overlap.
+pub fn slope() -> Vec<f32> {
+    (0..SHORT)
+        .map(|i| {
+            let s = (0.5 * std::f64::consts::PI * (i as f64 + 0.5) / SHORT as f64).sin();
+            (0.5 * std::f64::consts::PI * s * s).sin() as f32
+        })
+        .collect()
 }
 
 struct Split {
@@ -240,12 +293,7 @@ impl Bands<'_, '_, '_> {
     fn split(&mut self, n: usize, bits: &mut i32, blocks: usize, blocks_before: usize, size: i32, stereo: bool, fill: &mut u32) -> Split {
         let cap = LOG_WIDTH[self.band] + size * 8;
         let offset = (cap >> 1) - if stereo && n == 2 { 16 } else { 4 };
-        let mut steps = {
-            const POWERS: [i32; 8] = [16384, 17866, 19483, 21247, 23170, 25267, 27554, 30048];
-            let n2 = 2 * n as i32 - 1 - (stereo && n == 2) as i32;
-            let q = ((*bits + n2 * offset) / n2).min(*bits - cap - 32).min(64);
-            if q < 4 { 1 } else { ((POWERS[(q & 7) as usize] >> (14 - (q >> 3)) as u32) + 1) >> 1 << 1 }
-        };
+        let mut steps = angle_steps(n, *bits, offset, cap, stereo);
         if stereo && self.band >= self.joined_from {
             steps = 1;
         }
@@ -302,12 +350,6 @@ impl Bands<'_, '_, '_> {
         Split { flip, mid: mid as f32 / 32768.0, side: side as f32 / 32768.0, delta, angle, spent }
     }
 
-    /// Bits that one side didn't need go to the other.
-    fn rest(&self, given: i32, before: i32, matters: bool) -> i32 {
-        let rest = given - (before - self.left);
-        if rest > 24 && matters { rest - 24 } else { 0 }
-    }
-
     /// Reads a shape, split in two as often as needed. Gives which blocks have anything.
     fn part(&mut self, x: &mut [f32], mut bits: i32, mut blocks: usize, low: Option<&[f32]>, mut size: i32, gain: f32, mut fill: u32) -> u32 {
         let n = x.len();
@@ -342,11 +384,11 @@ impl Bands<'_, '_, '_> {
             let shift = (before >> 1) as u32;
             return if mid_bits >= side_bits {
                 let m = self.part(a, mid_bits, blocks, low1, size, gain * s.mid, fill);
-                side_bits += self.rest(mid_bits, left, s.angle != 0);
+                side_bits += spare_bits(mid_bits, left - self.left, s.angle != 0);
                 m | self.part(b, side_bits, blocks, low2, size, gain * s.side, fill >> blocks) << shift
             } else {
                 let m = self.part(b, side_bits, blocks, low2, size, gain * s.side, fill >> blocks) << shift;
-                mid_bits += self.rest(side_bits, left, s.angle != 16384);
+                mid_bits += spare_bits(side_bits, left - self.left, s.angle != 16384);
                 m | self.part(a, mid_bits, blocks, low1, size, gain * s.mid, fill)
             };
         }
@@ -368,7 +410,7 @@ impl Bands<'_, '_, '_> {
             for (v, p) in x.iter_mut().zip(y.iter()) {
                 *v = g * *p as f32;
             }
-            spread_out(x, blocks, k, self.spread);
+            spread_out(x, blocks, k, self.spread, false);
             if blocks <= 1 {
                 return 1;
             }
@@ -518,11 +560,11 @@ impl Bands<'_, '_, '_> {
             let left = self.left;
             if mid_bits >= side_bits {
                 let m = self.band(x, mid_bits, blocks, low, size, keep, 1.0, own);
-                side_bits += self.rest(mid_bits, left, s.angle != 0);
+                side_bits += spare_bits(mid_bits, left - self.left, s.angle != 0);
                 mask = m | self.band(y, side_bits, blocks, None, size, None, s.side, own >> blocks);
             } else {
                 let m = self.band(y, side_bits, blocks, None, size, None, s.side, own >> blocks);
-                mid_bits += self.rest(side_bits, left, s.angle != 16384);
+                mid_bits += spare_bits(side_bits, left - self.left, s.angle != 16384);
                 mask = m | self.band(x, mid_bits, blocks, low, size, keep, 1.0, own);
             }
             let (mut across, mut side) = (0f32, 0f32);
@@ -553,18 +595,19 @@ impl Bands<'_, '_, '_> {
 }
 
 /// How many bits each band gets, in eighths.
-struct Allocation {
-    pulses: [i32; COUNT],
-    fine: [i32; COUNT],
+pub struct Allocation {
+    pub pulses: [i32; COUNT],
+    pub fine: [i32; COUNT],
     /// Whether what is left over goes elsewhere first.
-    later: [bool; COUNT],
-    coded: usize,
-    balance: i32,
-    joined_from: usize,
-    apart: bool,
+    pub later: [bool; COUNT],
+    pub coded: usize,
+    pub balance: i32,
+    pub joined_from: usize,
+    pub apart: bool,
 }
 
-fn allocate(r: &mut RangeDecoder, start: usize, end: usize, boosts: &[i32; COUNT], caps: &[i32; COUNT], trim: i32, bits: i32, c: i32, size: i32) -> Allocation {
+/// An encoder says from which band on it wants channels to be joined, and whether it wants those below to be coded apart.
+pub fn allocate<C: Choices>(r: &mut C, start: usize, end: usize, boosts: &[i32; COUNT], caps: &[i32; COUNT], trim: i32, bits: i32, c: i32, size: i32, wanted: (usize, bool)) -> Allocation {
     const COUNTS: [i32; 24] = [0, 8, 13, 16, 19, 21, 23, 24, 26, 27, 28, 29, 30, 31, 32, 32, 33, 34, 34, 35, 36, 36, 37, 37];
     let width = |j: usize| BANDS[j + 1] - BANDS[j];
     let mut total = bits.max(0);
@@ -667,7 +710,9 @@ fn allocate(r: &mut RangeDecoder, start: usize, end: usize, boosts: &[i32; COUNT
         let over = (left - span * each - (BANDS[j] - BANDS[start])).max(0);
         let mut have = a.pulses[j] + each * width(j) + over;
         if have >= floors[j].max(least + 8) {
-            if r.flag(1) {
+            // An encoder keeps bands that get enough bits to be worth it.
+            let worth = a.coded <= start + 2 || have > (7 * width(j) << size << 3) >> 4;
+            if r.choose(1, worth) {
                 break;
             }
             used += 8;
@@ -683,14 +728,14 @@ fn allocate(r: &mut RangeDecoder, start: usize, end: usize, boosts: &[i32; COUNT
         a.coded -= 1;
     }
     if joined_bits > 0 {
-        a.joined_from = start + r.uniform((a.coded + 1 - start) as u32) as usize;
+        a.joined_from = start + r.number((a.coded + 1 - start) as u32, (wanted.0.min(a.coded).max(start) - start) as u32) as usize;
     }
     if a.joined_from <= start {
         total += apart_bits;
         apart_bits = 0;
     }
     if apart_bits > 0 {
-        a.apart = r.flag(1);
+        a.apart = r.choose(1, wanted.1);
     }
 
     let span = BANDS[a.coded] - BANDS[start];
@@ -751,7 +796,7 @@ fn allocate(r: &mut RangeDecoder, start: usize, end: usize, boosts: &[i32; COUNT
 }
 
 /// The inverse transform of `n` lines, by a complex one of half the size.
-struct Transform {
+pub struct Transform {
     n: usize,
     turns: Vec<(f32, f32)>,
     /// `e^(2πik / half)`.
@@ -764,7 +809,7 @@ fn times(a: (f32, f32), b: (f32, f32)) -> (f32, f32) {
 }
 
 impl Transform {
-    fn new(n: usize) -> Transform {
+    pub fn new(n: usize) -> Transform {
         let half = n / 2;
         let at = |a: f64| (a.cos() as f32, a.sin() as f32);
         let tau = 2.0 * std::f64::consts::PI;
@@ -825,7 +870,7 @@ impl Transform {
     }
 
     /// `out[i]` is the sum of `lines[k] cos(π (i + ½) (k + ½) / n)`. The lines are `step` apart.
-    fn run(&self, lines: &[f32], step: usize, out: &mut [f32]) {
+    pub fn run(&self, lines: &[f32], step: usize, out: &mut [f32]) {
         let half = self.n / 2;
         let mut z = vec![(0f32, 0f32); half];
         for k in 0..half {
@@ -865,21 +910,15 @@ pub struct Celt {
     smooth: Vec<f32>,
 }
 
-const CHANGES: [[i32; 8]; 4] = [[0, -1, 0, -1, 0, -1, 0, -1], [0, -1, 0, -2, 1, 0, 1, -1], [0, -2, 0, -3, 2, 0, 1, -1], [0, -2, 0, -3, 3, 0, 1, -1]];
+pub const CHANGES: [[i32; 8]; 4] = [[0, -1, 0, -1, 0, -1, 0, -1], [0, -1, 0, -2, 1, 0, 1, -1], [0, -2, 0, -3, 2, 0, 1, -1], [0, -2, 0, -3, 3, 0, 1, -1]];
 
 impl Celt {
     pub fn new(channels: usize) -> Celt {
-        let window = (0..SHORT)
-            .map(|i| {
-                let s = (0.5 * std::f64::consts::PI * (i as f64 + 0.5) / SHORT as f64).sin();
-                (0.5 * std::f64::consts::PI * s * s).sin() as f32
-            })
-            .collect();
         let mut c = Celt {
             channels,
             pulses: Pulses::new(),
             transforms: (0..4).map(|i| Transform::new(SHORT << i)).collect(),
-            window,
+            window: slope(),
             heights: [[0.0; COUNT]; 2],
             before: [[[-28.0; COUNT]; 2]; 2],
             seed: 0,
@@ -907,9 +946,7 @@ impl Celt {
     }
 
     fn read_heights(&mut self, r: &mut RangeDecoder, start: usize, end: usize, alone: bool, c: usize, size: usize) {
-        const KEPT: [f32; 4] = [29440.0 / 32768.0, 26112.0 / 32768.0, 21248.0 / 32768.0, 16384.0 / 32768.0];
-        const LEAK: [f32; 4] = [30147.0 / 32768.0, 22282.0 / 32768.0, 12124.0 / 32768.0, 6554.0 / 32768.0];
-        let (kept, leak) = if alone { (0.0, 4915.0 / 32768.0) } else { (KEPT[size], LEAK[size]) };
+        let (kept, leak) = height_memory(alone, size);
         let odds = &HEIGHT_ODDS[size][alone as usize];
         let budget = r.len() as i32 * 8;
         let mut under = [0f32; 2];
@@ -1027,11 +1064,7 @@ impl Celt {
         let spread = if r.used() + 4 <= total { r.symbol(&SPREAD, 5) } else { 2 };
 
         let ci = c as i32;
-        let mut caps = [0; COUNT];
-        for i in 0..COUNT {
-            let lines = (BANDS[i + 1] - BANDS[i]) << size;
-            caps[i] = (CAPS[2 * size + c - 1][i] as i32 + 64) * ci * lines >> 2;
-        }
+        let caps = most_bits(size, c);
         let mut boosts = [0; COUNT];
         let mut log = 6;
         total *= 8;
@@ -1056,7 +1089,7 @@ impl Celt {
         let mut bits = whole - r.used_eighths() - 1;
         let gap_bit = if short && size >= 2 && bits >= (size as i32 + 2) << 3 { 8 } else { 0 };
         bits -= gap_bit;
-        let a = allocate(r, start, end, &boosts, &caps, trim, bits, ci, size as i32);
+        let a = allocate(r, start, end, &boosts, &caps, trim, bits, ci, size as i32, (0, false));
         for i in start..end {
             if a.fine[i] > 0 {
                 for ch in 0..c {
@@ -1282,6 +1315,13 @@ impl Celt {
         self.past[ch] = y;
         out
     }
+}
+
+/// How much of a height comes from the last frame, and how much less than a step the band above is thought to rise.
+pub fn height_memory(alone: bool, size: usize) -> (f32, f32) {
+    const KEPT: [f32; 4] = [29440.0 / 32768.0, 26112.0 / 32768.0, 21248.0 / 32768.0, 16384.0 / 32768.0];
+    const LEAK: [f32; 4] = [30147.0 / 32768.0, 22282.0 / 32768.0, 12124.0 / 32768.0, 6554.0 / 32768.0];
+    if alone { (0.0, 4915.0 / 32768.0) } else { (KEPT[size], LEAK[size]) }
 }
 
 /// Reads a step in height, whose odds fall by `decay` for each one further from 0.

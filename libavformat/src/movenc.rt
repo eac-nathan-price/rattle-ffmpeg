@@ -230,6 +230,13 @@ impl Track {
                 b.extend_from_slice(&s.extradata[..34]);
                 (b"fLaC", full(b"dfLa", 0, 0, &b))
             }
+            CodecId::Opus if s.extradata.len() >= 19 => {
+                // The same header as in Ogg, but with the high bytes first.
+                let x = &s.extradata;
+                let mut b = vec![0, x[9], x[11], x[10], x[15], x[14], x[13], x[12], x[17], x[16]];
+                b.extend_from_slice(&x[18..]);
+                (b"Opus", wrap(b"dOps", &b))
+            }
             CodecId::PcmAlaw => (b"alaw", Vec::new()),
             CodecId::PcmMulaw => (b"ulaw", Vec::new()),
             CodecId::PcmS16le if quicktime => (b"sowt", Vec::new()),

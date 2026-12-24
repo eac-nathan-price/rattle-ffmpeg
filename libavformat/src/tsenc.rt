@@ -5,6 +5,7 @@ use crate::mpafile::with_adts;
 use crate::ogg::opus_samples;
 use avcodec::aacconf::{self, AacConfig};
 use avcodec::nal::{self, AvcConfig};
+use avcodec::opus::{OPUS_MAPS, OPUS_PAIRS, OPUS_STREAMS};
 use avutil::bytes::{be16, put_be16, put_be32};
 use avutil::checksum::ForwardCrc;
 use avutil::dict::Dict;
@@ -25,20 +26,6 @@ const LEAD: i64 = 63_000;
 const SOUND_UNIT: usize = 2930;
 /// The tables are repeated after this many ticks of the clock.
 const TABLES_EVERY: i64 = 9000;
-
-/// For each number of channels that Opus has a code for: its streams, how many of them are pairs, and who plays what.
-pub const OPUS_STREAMS: [u8; 9] = [1, 1, 1, 2, 2, 3, 4, 4, 5];
-pub const OPUS_PAIRS: [u8; 9] = [1, 0, 1, 1, 2, 2, 2, 3, 3];
-pub const OPUS_MAPS: [[u8; 8]; 8] = [
-    [0, 0, 0, 0, 0, 0, 0, 0],
-    [0, 1, 0, 0, 0, 0, 0, 0],
-    [0, 2, 1, 0, 0, 0, 0, 0],
-    [0, 1, 2, 3, 0, 0, 0, 0],
-    [0, 4, 1, 2, 3, 0, 0, 0],
-    [0, 4, 1, 2, 3, 5, 0, 0],
-    [0, 4, 1, 2, 3, 5, 6, 0],
-    [0, 6, 1, 2, 3, 4, 5, 7],
-];
 
 struct Track {
     info: StreamInfo,

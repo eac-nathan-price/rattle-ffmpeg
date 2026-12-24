@@ -1,5 +1,11 @@
 //! The range decoder of Opus. Some bits are read from the packet's end instead.
 
+/// Choices that a decoder reads and an encoder writes. Each gives the choice, which a decoder isn't told.
+pub trait Choices {
+    fn choose(&mut self, log: u32, wanted: bool) -> bool;
+    fn number(&mut self, total: u32, wanted: u32) -> u32;
+}
+
 pub struct RangeDecoder<'a> {
     b: &'a [u8],
     at: usize,
@@ -14,8 +20,30 @@ pub struct RangeDecoder<'a> {
     total: i32,
 }
 
-fn bits_in(v: u32) -> i32 {
+pub fn bits_in(v: u32) -> i32 {
     32 - v.leading_zeros() as i32
+}
+
+/// The bits used so far in eighths, by all that were counted and by the range that is left.
+pub fn eighths(total: i32, range: u32) -> i32 {
+    const STEPS: [u32; 8] = [35733, 38967, 42495, 46340, 50535, 55109, 60097, 65535];
+    let l = bits_in(range);
+    let r = range >> (l - 16) as u32;
+    let mut b = (r >> 12) - 8;
+    if r > STEPS[b as usize] {
+        b += 1;
+    }
+    total * 8 - (l * 8 + b as i32)
+}
+
+impl Choices for RangeDecoder<'_> {
+    fn choose(&mut self, log: u32, _wanted: bool) -> bool {
+        self.flag(log)
+    }
+
+    fn number(&mut self, total: u32, _wanted: u32) -> u32 {
+        self.uniform(total)
+    }
 }
 
 impl<'a> RangeDecoder<'a> {
@@ -63,14 +91,7 @@ impl<'a> RangeDecoder<'a> {
 
     /// The same in eighths of a bit.
     pub fn used_eighths(&self) -> i32 {
-        const STEPS: [u32; 8] = [35733, 38967, 42495, 46340, 50535, 55109, 60097, 65535];
-        let l = bits_in(self.range);
-        let r = self.range >> (l - 16) as u32;
-        let mut b = (r >> 12) - 8;
-        if r > STEPS[b as usize] {
-            b += 1;
-        }
-        self.total * 8 - (l * 8 + b as i32)
+        eighths(self.total, self.range)
     }
 
     /// Counts everything that is left as used.
