@@ -23,7 +23,7 @@ bazel() {
   shift
   # BAZEL_STARTUP and BAZEL_FLAGS are lists of more options.
   # shellcheck disable=SC2086
-  "${BAZEL:-bazel}" ${BAZEL_STARTUP:-} "$command" ${BAZEL_FLAGS:-} \
+  command "${BAZEL:-bazel}" ${BAZEL_STARTUP:-} "$command" ${BAZEL_FLAGS:-} \
     --override_module=rattle="$(realpath "$RATTLE_HOME/rattle")" "$@"
 }
 
@@ -35,7 +35,7 @@ build() {
 
 case "${1:-}" in
   build) build ;;
-  prove) bazel build //libavproved ;;
+  prove) bazel build //libavproved:avproved ;;
   test)
     build
     python3 tests/compare.py --ours build "${@:2}"

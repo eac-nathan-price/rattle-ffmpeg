@@ -1,6 +1,7 @@
 from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
+from Rattle.avproved.crate.needs use escape-returns-clause-clean-goal, escape-returns-clause-undone-goal
 from Rattle.avproved.specs use escaped, unescaped, zeros-after
 from Rattle.core.specs.Lemmas.Auto use auto
 from Prim.Native.Nat use suc, zero
@@ -41,3 +42,10 @@ clean run (a ∷ rest) (suc (suc i)) x few first second third =
   grind (clean (zeros-after 0 a) rest i x, clean (zeros-after run a) rest (suc i) x)
 
 pub ruleset default_tactic = (auto, append-nil, append_assoc)
+
+pub escape-returns-clause-undone {𝓁} : escape-returns-clause-undone-goal {𝓁}
+escape-returns-clause-undone known = grind (undone 0 known.args.raw.now, append-nil known.loop-x.out)
+
+pub escape-returns-clause-clean {𝓁} : escape-returns-clause-clean-goal {𝓁}
+escape-returns-clause-clean known i x first second third =
+  grind (clean 0 known.args.raw.now i x, append-nil known.loop-x.out)
