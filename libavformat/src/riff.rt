@@ -7,7 +7,7 @@ use avutil::pixfmt::PixFmt;
 use avutil::rational::Rational;
 use avutil::stream::{CodecId, StreamInfo};
 
-const TAGS: [(u32, CodecId, u32); 16] = [
+const TAGS: [(u32, CodecId, u32); 17] = [
     (1, CodecId::PcmU8, 8),
     (1, CodecId::PcmS16le, 16),
     (1, CodecId::PcmS24le, 24),
@@ -18,6 +18,7 @@ const TAGS: [(u32, CodecId, u32); 16] = [
     (7, CodecId::PcmMulaw, 0),
     (2, CodecId::AdpcmMs, 0),
     (0x11, CodecId::AdpcmImaWav, 0),
+    (0x50, CodecId::Mp2, 0),
     (0x55, CodecId::Mp3, 0),
     (0xff, CodecId::Aac, 0),
     (0x1602, CodecId::Aac, 0),
@@ -121,6 +122,10 @@ pub fn write_wave_format(s: &StreamInfo) -> Result<Vec<u8>> {
     };
     let align = if pcm {
         s.channels * bits as usize / 8
+    } else if s.codec == CodecId::Mp3 {
+        if s.sample_rate <= 28000 { 576 } else { 1152 }
+    } else if s.codec == CodecId::Mp2 && s.bit_rate > 0 {
+        (144 * s.bit_rate as usize - 1) / s.sample_rate.max(1) as usize + 1
     } else if s.block_align > 0 {
         s.block_align
     } else {
@@ -139,9 +144,10 @@ pub fn write_wave_format(s: &StreamInfo) -> Result<Vec<u8>> {
         put_le16(&mut o, 12);
         put_le16(&mut o, 1);
         put_le32(&mut o, 2);
-        put_le16(&mut o, if s.frame_size > 0 { s.frame_size as u32 } else { 1152 });
+        put_le16(&mut o, align as u32);
         put_le16(&mut o, 1);
-        put_le16(&mut o, 0);
+        // What other encoders give as their delay.
+        put_le16(&mut o, 1393);
     } else if extensible {
         put_le16(&mut o, 22);
         put_le16(&mut o, bits);

@@ -21,7 +21,7 @@ pub const SEGMENT: u32 = 0x1853_8067;
 pub const CLUSTER: u32 = 0x1f43_b675;
 
 /// The name of a codec, and the name that Matroska has for it. The first that fits is written.
-pub const NAMES: [(CodecId, &str); 26] = [
+pub const NAMES: [(CodecId, &str); 28] = [
     (CodecId::H264, "V_MPEG4/ISO/AVC"),
     (CodecId::Hevc, "V_MPEGH/ISO/HEVC"),
     (CodecId::Vp8, "V_VP8"),
@@ -33,6 +33,8 @@ pub const NAMES: [(CodecId, &str); 26] = [
     (CodecId::Mpeg1Video, "V_MPEG1"),
     (CodecId::Aac, "A_AAC"),
     (CodecId::Mp3, "A_MPEG/L3"),
+    (CodecId::Mp2, "A_MPEG/L2"),
+    (CodecId::Mp1, "A_MPEG/L1"),
     (CodecId::Opus, "A_OPUS"),
     (CodecId::Vorbis, "A_VORBIS"),
     (CodecId::Flac, "A_FLAC"),
@@ -133,6 +135,8 @@ struct Track {
     /// What was taken off the start of every packet.
     prefix: Vec<u8>,
     deflated: bool,
+    /// Where blocks are whose end isn't to be heard, and by how many nanoseconds.
+    cuts: Vec<(u64, i64)>,
 }
 
 pub struct MkvDemuxer {
@@ -218,7 +222,7 @@ impl MkvDemuxer {
                 0xa3 => {
                     // The packet itself isn't needed yet.
                     let b = source.read_up_to(if size > 4096 { 4096 } else { size as usize })?;
-                    w.block(&b, body, end, 0, true);
+                    w.block(&b, body, end, 0, 0);
                 }
                 0xa0 => {
                     // A group is a block with details, and the block is most of it.
@@ -226,11 +230,13 @@ impl MkvDemuxer {
                     let mut duration = 0;
                     let mut key = true;
                     let mut block = None;
+                    let mut cut = 0;
                     for e in elements(&b, 0, b.len()) {
                         match e.id {
                             0xa1 => block = Some((e.from, e.to)),
                             0x9b => duration = number(&b[e.from..e.to]) as i64,
                             0xfb => key = false,
+                            0x75a2 => cut = number(&b[e.from..e.to]) as i64,
                             _ => {}
                         }
                     }
@@ -239,7 +245,7 @@ impl MkvDemuxer {
                         if v.len() > 4 {
                             v[3] = v[3] & 0x7f | if key { 0x80 } else { 0 };
                         }
-                        w.block(&v, body + f as u64, body + t as u64, duration, true);
+                        w.block(&v, body + f as u64, body + t as u64, duration, cut);
                     }
                 }
                 _ => {}
@@ -317,6 +323,7 @@ fn read_track(b: &[u8], from: usize, to: usize) -> Option<Track> {
         delay: 0,
         prefix: Vec::new(),
         deflated: false,
+        cuts: Vec::new(),
     };
     t.info.is_default = true;
     let mut name = String::new();
@@ -553,6 +560,8 @@ impl Track {
             CodecId::Aac => {
                 aacconf::describe(&extra, &mut self.info);
             }
+            CodecId::Mp1 => self.info.frame_size = 384,
+            CodecId::Mp2 => self.info.frame_size = 1152,
             CodecId::Mp3 => self.info.frame_size = if self.info.sample_rate < 32000 { 576 } else { 1152 },
             CodecId::Mjpeg => {
                 if let Some(e) = self.entries.first() {
@@ -636,7 +645,7 @@ impl Track {
 
 impl Walk {
     /// Lists the packets of a block. `b` is its start, and `from` and `to` are its place in the file.
-    fn block(&mut self, b: &[u8], from: u64, to: u64, duration: i64, _simple: bool) {
+    fn block(&mut self, b: &[u8], from: u64, to: u64, duration: i64, cut: i64) {
         let (number, n) = match variable(b, 0, false) {
             Some(x) => x,
             None => return,
@@ -718,6 +727,9 @@ impl Walk {
                 0
             };
         }
+        if cut > 0 {
+            t.cuts.push((to - sizes[sizes.len() - 1], cut));
+        }
         for (i, s) in sizes.iter().enumerate() {
             t.entries.push(Entry {
                 offset: place,
@@ -749,6 +761,11 @@ impl Demuxer for MkvDemuxer {
             p.bytes = b;
         } else if t.deflated {
             p.bytes = deflate::zlib_decompress(&p.bytes, 1 << 26)?;
+        }
+        for (at, ns) in &t.cuts {
+            if *at == p.pos as u64 {
+                p.trim = rescale(*ns, NANOS, Rational::new(1, t.info.sample_rate.max(1) as i64)) as usize;
+            }
         }
         Ok(Some(p))
     }

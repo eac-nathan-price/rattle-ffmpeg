@@ -66,6 +66,8 @@ pub enum CodecId {
     AdpcmMs,
     Flac,
     Aac,
+    Mp1,
+    Mp2,
     Mp3,
     Vorbis,
     Opus,
@@ -92,7 +94,7 @@ const fn entry(id: CodecId, name: &'static str, kind: MediaType, long_name: &'st
     CodecEntry { id, name, long_name, kind }
 }
 
-pub static CODECS: [CodecEntry; 42] = [
+pub static CODECS: [CodecEntry; 44] = [
     entry(CodecId::RawVideo, "rawvideo", MediaType::Video, "raw video"),
     entry(CodecId::WrappedFrame, "wrapped_avframe", MediaType::Video, "frames passed as they are"),
     entry(CodecId::H264, "h264", MediaType::Video, "H.264 / AVC / MPEG-4 AVC / MPEG-4 part 10"),
@@ -122,6 +124,8 @@ pub static CODECS: [CodecEntry; 42] = [
     entry(CodecId::AdpcmMs, "adpcm_ms", MediaType::Audio, "ADPCM Microsoft"),
     entry(CodecId::Flac, "flac", MediaType::Audio, "FLAC (Free Lossless Audio Codec)"),
     entry(CodecId::Aac, "aac", MediaType::Audio, "AAC (Advanced Audio Coding)"),
+    entry(CodecId::Mp1, "mp1", MediaType::Audio, "MP1 (MPEG audio layer 1)"),
+    entry(CodecId::Mp2, "mp2", MediaType::Audio, "MP2 (MPEG audio layer 2)"),
     entry(CodecId::Mp3, "mp3", MediaType::Audio, "MP3 (MPEG audio layer 3)"),
     entry(CodecId::Vorbis, "vorbis", MediaType::Audio, "Vorbis"),
     entry(CodecId::Opus, "opus", MediaType::Audio, "Opus (Opus Interactive Audio Codec)"),
@@ -171,7 +175,9 @@ impl CodecId {
     pub fn parse(name: &str) -> Option<CodecId> {
         let wanted = match name {
             "libx264" | "avc" | "x264" => "h264",
-            "libmp3lame" => "mp3",
+            "libmp3lame" | "mp3float" => "mp3",
+            "libtwolame" | "mp2float" | "mp2fixed" => "mp2",
+            "libfdk_aac" => "aac",
             other => other,
         };
         for e in CODECS.iter() {

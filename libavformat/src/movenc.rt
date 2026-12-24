@@ -220,7 +220,7 @@ impl Track {
                 }
                 (b"mp4a", elementary(0x40, true, s, id))
             }
-            CodecId::Mp3 => (b"mp4a", elementary(if s.sample_rate < 32000 { 0x69 } else { 0x6b }, true, s, id)),
+            CodecId::Mp1 | CodecId::Mp2 | CodecId::Mp3 => (b"mp4a", elementary(if s.sample_rate < 32000 { 0x69 } else { 0x6b }, true, s, id)),
             CodecId::Flac if s.extradata.len() >= 34 => {
                 let mut b = vec![0x80, 0, 0, 34];
                 b.extend_from_slice(&s.extradata[..34]);
@@ -423,7 +423,9 @@ impl Track {
                 start = from;
                 edits.push((rescale(from, s.time_base, SCALE), -1));
             }
-            edits.push((rescale_with(to - start, s.time_base, SCALE, Rounding::Up), start - self.samples[0].dts));
+            let before = if from < 0 { rescale_with(from, s.time_base, SCALE, Rounding::Down) } else { 0 };
+            let length = rescale_with(to - from, s.time_base, SCALE, Rounding::Up) + before;
+            edits.push((length, start - self.samples[0].dts));
             let mut o = Vec::new();
             put_be32(&mut o, edits.len() as u32);
             for (d, m) in &edits {

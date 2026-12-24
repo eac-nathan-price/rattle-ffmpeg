@@ -1,0 +1,17 @@
+//! What people can hear, as far as the encoders of sound need to know it.
+
+/// The threshold of hearing in decibels.
+pub fn threshold(f: f64) -> f64 {
+    let k = (f / 1000.0).max(0.02);
+    3.64 * k.powf(-0.8) - 6.5 * (-0.6 * (k - 3.3) * (k - 3.3)).exp() + 0.001 * k * k * k * k
+}
+
+/// A frequency on a scale where equal steps sound equally far apart.
+pub fn bark(f: f64) -> f64 {
+    13.0 * (0.00076 * f).atan() + 3.5 * ((f / 7500.0) * (f / 7500.0)).atan()
+}
+
+/// The same threshold as a power, for samples of 16 bits. Someone may listen loudly, so full scale is at about 109 decibels.
+pub fn quiet_power(f: f64) -> f64 {
+    10f64.powf(threshold(f).min(50.0) / 10.0) * 6e3
+}

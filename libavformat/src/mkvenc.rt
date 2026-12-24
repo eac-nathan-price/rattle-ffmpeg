@@ -72,6 +72,16 @@ fn put_number(o: &mut Vec<u8>, id: u32, v: u64) {
     put(o, id, &b[skip..]);
 }
 
+/// A number with a sign in as few bytes as hold it.
+fn signed(v: i64) -> Vec<u8> {
+    let b = v.to_be_bytes();
+    let mut skip = 0;
+    while skip < 7 && (b[skip] == 0 && b[skip + 1] < 128 || b[skip] == 255 && b[skip + 1] >= 128) {
+        skip += 1;
+    }
+    b[skip..].to_vec()
+}
+
 fn put_real(o: &mut Vec<u8>, id: u32, v: f64) {
     put(o, id, &v.to_bits().to_be_bytes());
 }
@@ -373,6 +383,16 @@ impl Muxer for MkvMuxer {
         let t = &mut self.tracks[i];
         t.end = if end > t.end { end } else { t.end };
         self.end = if end > self.end { end } else { self.end };
+        if p.trim > 0 && self.tracks[i].info.sample_rate > 0 {
+            head.push(0);
+            head.extend_from_slice(body);
+            let mut g = Vec::new();
+            put(&mut g, 0xa1, &head);
+            let ns = p.trim as i128 * 1_000_000_000 / self.tracks[i].info.sample_rate as i128;
+            put(&mut g, 0x75a2, &signed(ns as i64));
+            put(&mut self.cluster, 0xa0, &g);
+            return Ok(());
+        }
         if self.tracks[i].info.kind == MediaType::Subtitle {
             // A subtitle needs its length, and only a group can say it.
             head.push(0);

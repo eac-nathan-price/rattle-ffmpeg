@@ -10,7 +10,7 @@ Each case is one of these:
   near    both write raw data, which must agree to a PSNR in decibels
   h264    the reference's x264 writes a stream, and both must decode it to the same pictures
 """
-import argparse, math, os, struct, subprocess, sys
+import argparse, math, os, re, struct, subprocess, sys
 from array import array
 
 V = "-f lavfi -i testsrc=duration=1:size=320x240:rate=25"
@@ -70,6 +70,12 @@ SETUP = [
     f"{SS} -c:a aac -b:a 96k stereo.aac",
     f"{SS} -c:a libmp3lame -b:a 128k stereo.mp3",
     f"{S} -c:a libmp3lame -q:a 4 vbr.mp3",
+    f"{SS} -c:a libmp3lame -ar 22050 -b:a 48k half.mp3",
+    f"{S} -c:a libmp3lame -ar 8000 -b:a 16k low.mp3",
+    f"{SS} -c:a mp2 -b:a 192k stereo.mp2",
+    f"{S} -c:a mp2 -ar 24000 -b:a 48k half.mp2",
+    f"{S} -af 'pan=5.1|c0=c0|c1=0.5*c0|c2=0.3*c0|c3=0.2*c0|c4=0.4*c0|c5=0.1*c0' -c:a aac -b:a 256k six.m4a",
+    f"{S} -c:a aac -ar 16000 -b:a 24k low.m4a",
     f"{V} -c:v libx264 -bf 0 -pix_fmt yuv420p plain.h264",
 ]
 
@@ -353,11 +359,30 @@ NEAR = {
     "resample-48": (PCM + " -ar 48000", "s16le", 60),
     "resample-22": (PCM + " -ar 22050", "s16le", 60),
     "resample-8": (PCM + " -ar 8000", "s16le", 50),
+    # Decoders of lossy sound may round differently, but not by more than 1.
+    "aac": ("-i stereo.aac", "s16le", 90),
+    "aac-mp4": ("-i av.mp4 -vn", "s16le", 90),
+    "aac-mkv": ("-i av.mkv -vn", "s16le", 90),
+    "aac-ts": ("-i av.ts -vn", "s16le", 90),
+    "aac-frag": ("-i frag.mp4 -vn", "s16le", 90),
+    "aac-six": ("-i six.m4a", "s16le", 90),
+    "aac-low": ("-i low.m4a", "s16le", 90),
+    "mp3": ("-i stereo.mp3", "s16le", 90),
+    "mp3-vbr": ("-i vbr.mp3", "s16le", 90),
+    "mp3-mp4": ("-i mp3.mp4", "s16le", 90),
+    "mp3-half": ("-i half.mp3", "s16le", 90),
+    "mp3-low": ("-i low.mp3", "s16le", 90),
+    "mp2": ("-i stereo.mp2", "s16le", 90),
+    "mp2-half": ("-i half.mp2", "s16le", 90),
     # Ours encodes, and what the reference makes of it must be near the source.
     "jpeg-encode": (YUV + " -c:v mjpeg -q:v 2", "@avi", 38),
     "h264-encode": (YUV + " -c:v h264 -crf 20", "@mp4", 40),
     "h264-encode-rate": (YUV + " -c:v libx264 -b:v 600k", "@mkv", 33),
     "h264-encode-baseline": (YUV + " -c:v h264 -profile:v baseline -qp 14", "@ts", 45),
+    "aac-encode": (PCM + " -c:a aac -b:a 160k", "@m4a", 30),
+    "mp3-encode": (PCM + " -c:a libmp3lame -b:a 192k", "@mp3", 30),
+    "mp3-encode-vbr": (PCM + " -c:a mp3 -q:a 2", "@mp4", 25),
+    "mp3-encode-half": (PCM + " -ar 24000 -b:a 80k", "@mp3", 20),
 }
 
 # Streams with one feature each, made by x264.
@@ -523,12 +548,20 @@ def main():
     for name, (args, fmt, least) in NEAR.items():
         if not chosen(name):
             continue
-        wide = fmt == "s16le"
+        wide = fmt == "s16le" or fmt in ("@m4a", "@mp3") or PCM in args
         out = "-f s16le" if wide else f"-pix_fmt {fmt} -f rawvideo"
+        length = None
         if fmt[0] == "@":
             y = run(f"{ours} {args} near.{fmt[1:]}", work)
-            run(f"{ref} -i near.{fmt[1:]} -pix_fmt yuv420p -f rawvideo our.raw", work)
-            run(f"{ref} {YUV} -f rawvideo ref.raw", work)
+            plain = "-f s16le" if wide else "-pix_fmt yuv420p -f rawvideo"
+            source = re.sub(r" -(c|b|q|crf|qp|profile)(:[av])? \S+", "", args) if wide else YUV
+            run(f"{ref} -i near.{fmt[1:]} {plain} our.raw", work)
+            run(f"{ref} {source} {plain} ref.raw", work)
+            if wide:
+                # Formats keep some of the padding, so the length must be that of the reference's own file.
+                run(f"{ref} {args} own.{fmt[1:]}", work)
+                run(f"{ref} -i own.{fmt[1:]} {plain} own.raw", work)
+                length = os.path.getsize(f"{work}/own.raw")
         else:
             run(f"{ref} {args} {out} ref.raw", work)
             y = run(f"{ours} {args} {out} our.raw", work)
@@ -537,8 +570,11 @@ def main():
             continue
         bx, by = open(f"{work}/ref.raw", "rb").read(), open(f"{work}/our.raw", "rb").read()
         d = psnr(bx, by, wide)
-        far = abs(len(bx) - len(by)) > (256 if wide else 0)
-        check(name, d >= least and not far, f"{d:.1f} dB, {len(bx)} and {len(by)} bytes")
+        if length is None:
+            far = abs(len(bx) - len(by)) > (256 if wide else 0)
+        else:
+            far = length != len(by)
+        check(name, d >= least and not far, f"{d:.1f} dB, {length or len(bx)} and {len(by)} bytes")
     for name, args in H264.items():
         if not chosen("h264-" + name):
             continue

@@ -1,0 +1,788 @@
+//! The decoder for MPEG audio: MP3, and the older layers I and II.
+
+use crate::codec::Decoder;
+use crate::mp3tab::{BANDS_OF, BOOKS, LONG_BANDS, QUADS, SHORT_BANDS, TABLES};
+use crate::mpafilter::{leaks, Echo, Lines, Synthesis};
+use crate::mpaudio::{read_header, second_layer, MpaHeader};
+use crate::vlc::{Vlc, BAD};
+use avutil::bits::BitReader;
+use avutil::error::{err, Result};
+use avutil::frame::{AudioFrame, Frame, Packet};
+use avutil::samplefmt::{SampleFmt, Samples};
+use avutil::stream::{CodecId, StreamInfo};
+
+/// How many digits the scale factors of the lower and the upper bands have.
+pub const SCALE_DIGITS: [(u32, u32); 16] = [
+    (0, 0), (0, 1), (0, 2), (0, 3), (3, 0), (1, 1), (1, 2), (1, 3), (2, 1), (2, 2), (2, 3), (3, 1), (3, 2), (3, 3), (4, 2),
+    (4, 3),
+];
+/// How many bands share a number of digits at the lower sample rates, for each way to code them and kind of block.
+const SCALE_RUNS: [[[usize; 4]; 3]; 6] = [
+    [[6, 5, 5, 5], [9, 9, 9, 9], [6, 9, 9, 9]],
+    [[6, 5, 7, 3], [9, 9, 12, 6], [6, 9, 12, 6]],
+    [[11, 10, 0, 0], [18, 18, 0, 0], [15, 18, 0, 0]],
+    [[7, 7, 7, 0], [12, 12, 12, 0], [6, 15, 12, 0]],
+    [[6, 6, 6, 3], [12, 9, 9, 6], [6, 12, 9, 6]],
+    [[8, 8, 5, 0], [15, 12, 9, 0], [6, 18, 9, 0]],
+];
+/// What the upper bands' scale factors gain when a frame says so.
+pub const LIFT: [i32; 22] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 3, 2, 0];
+
+/// One channel's part of a granule, which is half a frame, or all of it at low sample rates.
+#[derive(Clone)]
+struct Granule {
+    bits: usize,
+    /// How many lines have large levels.
+    large: usize,
+    gain: i32,
+    digits: u32,
+    /// 0 for an ordinary block, 2 for short ones, and 1 and 3 for those before and after them.
+    kind: usize,
+    /// The two lowest bands aren't short.
+    is_mixed: bool,
+    books: [usize; 3],
+    /// Where the second and third book start.
+    ends: [usize; 2],
+    window_gain: [i32; 3],
+    lift: bool,
+    shift: i32,
+    quads: bool,
+    scales: [i32; 40],
+    /// The value that a scale factor can't have when it stands for a place between the sides.
+    scale_ends: [i32; 40],
+}
+
+const EMPTY: Granule = Granule {
+    bits: 0,
+    large: 0,
+    gain: 0,
+    digits: 0,
+    kind: 0,
+    is_mixed: false,
+    books: [0; 3],
+    ends: [0; 2],
+    window_gain: [0; 3],
+    lift: false,
+    shift: 1,
+    quads: false,
+    scales: [0; 40],
+    scale_ends: [0; 40],
+};
+
+struct Channel {
+    echo: Echo,
+    /// The second halves of the last blocks.
+    overlap: Vec<f32>,
+    lines: Vec<f32>,
+}
+
+pub struct MpaDecoder {
+    synthesis: Synthesis,
+    shapes: Lines,
+    leaks: [(f32, f32); 8],
+    books: Vec<Vlc>,
+    quads: Vlc,
+    powers: Vec<f32>,
+    channels: Vec<Channel>,
+    /// What earlier frames had room for of the ones after them.
+    saved: Vec<u8>,
+    fmt: SampleFmt,
+}
+
+impl MpaDecoder {
+    pub fn new(info: &StreamInfo) -> Result<MpaDecoder> {
+        let mut books = Vec::new();
+        for b in &BOOKS {
+            let mut codes = Vec::with_capacity(b.sizes.len());
+            for i in 0..b.sizes.len() {
+                codes.push((b.sizes[i] as u32, b.codes[i] as u32));
+            }
+            books.push(Vlc::new(&codes));
+        }
+        let mut codes = Vec::with_capacity(16);
+        for (len, code) in &QUADS {
+            codes.push((*len as u32, *code as u32));
+        }
+        let mut powers = Vec::with_capacity(8207);
+        for i in 0..8207 {
+            powers.push((i as f64).powf(4.0 / 3.0) as f32);
+        }
+        Ok(MpaDecoder {
+            synthesis: Synthesis::new(),
+            shapes: Lines::new(),
+            leaks: leaks(),
+            books,
+            quads: Vlc::new(&codes),
+            powers,
+            channels: Vec::new(),
+            saved: Vec::new(),
+            fmt: if info.codec == CodecId::Mp3 { SampleFmt::F32 } else { SampleFmt::S16 },
+        })
+    }
+
+    fn read_frame(&mut self, h: &MpaHeader, b: &[u8], out: &mut Vec<f32>) -> Result<()> {
+        let count = h.channels();
+        if self.channels.len() != count {
+            self.channels.clear();
+            for _ in 0..count {
+                self.channels.push(Channel { echo: Echo::new(), overlap: vec![0.0; 576], lines: vec![0.0; 576] });
+            }
+            self.saved.clear();
+        }
+        let body = &b[if h.has_crc { 6 } else { 4 }..];
+        let at = out.len();
+        out.resize(at + h.samples * count, 0.0);
+        match h.layer {
+            3 => self.read_third(h, body, &mut out[at..]),
+            2 => self.read_second(h, body, &mut out[at..]),
+            _ => self.read_first(h, body, &mut out[at..]),
+        }
+    }
+
+    fn read_first(&mut self, h: &MpaHeader, b: &[u8], out: &mut [f32]) -> Result<()> {
+        let mut r = BitReader::new(b);
+        let count = self.channels.len();
+        let bound = if h.mode == 1 { 4 * (h.mode_extension as usize + 1) } else { 32 };
+        let mut digits = [[0u32; 32]; 2];
+        for band in 0..32 {
+            for c in 0..if band < bound { count } else { 1 } {
+                let v = r.get(4);
+                if v == 15 {
+                    return err("damaged MPEG audio: bad digits for a band");
+                }
+                digits[c][band] = if v == 0 { 0 } else { v + 1 };
+                if band >= bound {
+                    digits[1][band] = digits[0][band];
+                }
+            }
+        }
+        let mut scales = [[0.0f32; 32]; 2];
+        for band in 0..32 {
+            for c in 0..count {
+                if digits[c][band] > 0 {
+                    scales[c][band] = scale(r.get(6));
+                }
+            }
+        }
+        let mut x = [[0.0f32; 32]; 2];
+        for slot in 0..12 {
+            for band in 0..32 {
+                for c in 0..if band < bound { count } else { 1 } {
+                    let n = digits[c][band];
+                    if n == 0 {
+                        continue;
+                    }
+                    let steps = (1u32 << n) - 1;
+                    let v = level(r.get(n), steps);
+                    x[c][band] = v * scales[c][band];
+                    if band >= bound {
+                        x[1][band] = v * scales[1][band];
+                    }
+                }
+            }
+            for c in 0..count {
+                self.synthesis.run(&mut self.channels[c].echo, &x[c], &mut out[32 * count * slot + c..], count);
+            }
+        }
+        if r.overread() {
+            return err("damaged MPEG audio: a frame is too short");
+        }
+        Ok(())
+    }
+
+    fn read_second(&mut self, h: &MpaHeader, b: &[u8], out: &mut [f32]) -> Result<()> {
+        let mut r = BitReader::new(b);
+        let count = self.channels.len();
+        let table = second_layer(h.version, h.sample_rate, h.bit_rate, count);
+        let limit = table.len();
+        let bound = if h.mode == 1 { (4 * (h.mode_extension as usize + 1)).min(limit) } else { limit };
+        let mut steps = [[0u32; 32]; 2];
+        for band in 0..limit {
+            let n = table[band].len().trailing_zeros();
+            for c in 0..if band < bound { count } else { 1 } {
+                steps[c][band] = table[band][r.get(n) as usize] as u32;
+            }
+            if band >= bound {
+                steps[1][band] = steps[0][band];
+            }
+        }
+        let mut sharing = [[0u32; 32]; 2];
+        for band in 0..limit {
+            for c in 0..count {
+                if steps[c][band] > 0 {
+                    sharing[c][band] = r.get(2);
+                }
+            }
+        }
+        let mut scales = [[[0.0f32; 3]; 32]; 2];
+        for band in 0..limit {
+            for c in 0..count {
+                if steps[c][band] == 0 {
+                    continue;
+                }
+                let a = scale(r.get(6));
+                scales[c][band] = match sharing[c][band] {
+                    0 => {
+                        let b = scale(r.get(6));
+                        [a, b, scale(r.get(6))]
+                    }
+                    1 => [a, a, scale(r.get(6))],
+                    2 => [a, a, a],
+                    _ => {
+                        let b = scale(r.get(6));
+                        [a, b, b]
+                    }
+                };
+            }
+        }
+        for group in 0..12 {
+            let part = group / 4;
+            let mut x = [[[0.0f32; 32]; 3]; 2];
+            for band in 0..limit {
+                for c in 0..if band < bound { count } else { 1 } {
+                    let n = steps[c][band];
+                    if n == 0 {
+                        continue;
+                    }
+                    let mut v = [0.0f32; 3];
+                    if n == 3 || n == 5 || n == 9 {
+                        // Three levels share one number.
+                        let mut code = r.get(match n {
+                            3 => 5,
+                            5 => 7,
+                            _ => 10,
+                        });
+                        for t in &mut v {
+                            *t = level(code % n, n);
+                            code /= n;
+                        }
+                    } else {
+                        let digits = 32 - n.leading_zeros();
+                        for t in &mut v {
+                            *t = level(r.get(digits), n);
+                        }
+                    }
+                    for k in 0..3 {
+                        x[c][k][band] = v[k] * scales[c][band][part];
+                        if band >= bound {
+                            x[1][k][band] = v[k] * scales[1][band][part];
+                        }
+                    }
+                }
+            }
+            for k in 0..3 {
+                for c in 0..count {
+                    let at = 32 * count * (3 * group + k) + c;
+                    self.synthesis.run(&mut self.channels[c].echo, &x[c][k], &mut out[at..], count);
+                }
+            }
+        }
+        if r.overread() {
+            return err("damaged MPEG audio: a frame is too short");
+        }
+        Ok(())
+    }
+
+    fn read_third(&mut self, h: &MpaHeader, b: &[u8], out: &mut [f32]) -> Result<()> {
+        let count = self.channels.len();
+        let side = h.side_len();
+        if b.len() < side {
+            return err("damaged MPEG audio: a frame is too short");
+        }
+        let mut r = BitReader::new(&b[..side]);
+        let parts = if h.version == 0 { 2 } else { 1 };
+        let back = r.get(if h.version == 0 { 9 } else { 8 }) as usize;
+        r.skip(match (h.version == 0, count) {
+            (true, 1) => 5,
+            (true, _) => 3,
+            (_, n) => n,
+        });
+        // Which scale factors the second granule takes from the first.
+        let mut kept = [0u32; 2];
+        if h.version == 0 {
+            for k in kept.iter_mut().take(count) {
+                *k = r.get(4);
+            }
+        }
+        let mut granules = vec![EMPTY; parts * count];
+        for g in &mut granules {
+            read_side(&mut r, h, g)?;
+        }
+        let missing = back.saturating_sub(self.saved.len()) > 0;
+        let mut data = std::mem::take(&mut self.saved);
+        let kept_len = data.len();
+        data.extend_from_slice(&b[side..]);
+        let mut r = BitReader::new(&data);
+        // Without the start of the data, granules can only be used after the ones that lack it.
+        let mut skip = 0;
+        if missing {
+            let mut bits = 8 * kept_len;
+            while skip < parts && bits / 8 < back {
+                for c in 0..count {
+                    bits += granules[skip * count + c].bits;
+                }
+                skip += 1;
+            }
+            r.skip(bits.saturating_sub(8 * back));
+        } else {
+            r.skip(8 * (kept_len - back));
+        }
+        let mut failed = None;
+        for part in 0..parts {
+            if part < skip {
+                for c in 0..count {
+                    self.channels[c].lines.fill(0.0);
+                }
+            } else {
+                for c in 0..count {
+                    let (before, rest) = granules.split_at_mut(part * count);
+                    let g = &mut rest[c];
+                    let end = r.pos + g.bits;
+                    if end > 8 * data.len() {
+                        failed = Some("damaged MPEG audio: a frame lacks some of its data");
+                        self.channels[c].lines.fill(0.0);
+                        r.pos = end;
+                        continue;
+                    }
+                    if h.version == 0 {
+                        read_scales(&mut r, g, if part == 1 { Some((&before[c], kept[c])) } else { None });
+                    } else {
+                        read_low_scales(&mut r, g, c == 1 && h.mode == 1 && h.mode_extension & 1 != 0);
+                    }
+                    if !self.read_lines(&mut r, h, g, c, end) {
+                        failed = Some("damaged MPEG audio: no such code");
+                    }
+                    r.pos = end;
+                }
+                if count == 2 && h.mode == 1 {
+                    self.unjoin(h, &granules[part * 2 + 1]);
+                }
+            }
+            for c in 0..count {
+                let g = &granules[part * count + c];
+                self.finish(h, g, c, &mut out[576 * count * part..]);
+            }
+        }
+        let from = data.len().saturating_sub(511);
+        self.saved = data[from..].to_vec();
+        match failed {
+            Some(e) => err(e),
+            None => Ok(()),
+        }
+    }
+
+    /// Reads the levels, and scales them. Gives whether they were all right.
+    fn read_lines(&mut self, r: &mut BitReader, h: &MpaHeader, g: &Granule, c: usize, end: usize) -> bool {
+        let lines = &mut self.channels[c].lines;
+        let mut factors = [0.0f32; 40];
+        let mut ends = [0usize; 40];
+        let bands = spread(h.rate_index, g);
+        let mut at = 0;
+        for i in 0..bands.len() {
+            let (size, window) = bands[i];
+            let lift = if g.lift && window == 3 { LIFT[i] } else { 0 };
+            let gain = g.gain - if window < 3 { 8 * g.window_gain[window] } else { 0 };
+            factors[i] = 2f64.powf(0.25 * (gain - ((g.scales[i] + lift) << g.shift)) as f64) as f32;
+            at += size;
+            ends[i] = at;
+        }
+        let mut ok = true;
+        let mut band = 0;
+        let mut i = 0;
+        while i < g.large {
+            while i >= ends[band] {
+                band += 1;
+            }
+            let which = if i < g.ends[0] {
+                0
+            } else if i < g.ends[1] {
+                1
+            } else {
+                2
+            };
+            let (book, extra) = TABLES[g.books[which]];
+            if book == 255 {
+                lines[i] = 0.0;
+                lines[i + 1] = 0.0;
+                i += 2;
+                continue;
+            }
+            if r.pos >= end {
+                break;
+            }
+            let v = self.books[book as usize].read(r) as usize;
+            if v == BAD as usize {
+                ok = false;
+                break;
+            }
+            let base = BOOKS[book as usize].base;
+            for (k, mut level) in [(0, v / base), (1, v % base)] {
+                if level == 15 && extra > 0 {
+                    level += r.get(extra as u32) as usize;
+                }
+                let x = if level > 0 { self.powers[level] * factors[band] } else { 0.0 };
+                lines[i + k] = if level > 0 && r.flag() { -x } else { x };
+            }
+            i += 2;
+        }
+        while ok && i <= 572 && r.pos < end {
+            let v = if g.quads { 15 - r.get(4) } else { self.quads.read(r) };
+            if v == BAD {
+                break;
+            }
+            let mut x = [0.0f32; 4];
+            for k in 0..4 {
+                if v >> (3 - k) & 1 != 0 {
+                    x[k] = if r.flag() { -1.0 } else { 1.0 };
+                }
+            }
+            if r.pos > end {
+                // The last ones were none.
+                break;
+            }
+            for k in 0..4 {
+                while i >= ends[band] {
+                    band += 1;
+                }
+                lines[i] = x[k] * factors[band];
+                i += 1;
+            }
+        }
+        lines[i..].fill(0.0);
+        ok
+    }
+
+    /// Finds the left and the right side from what they have in common.
+    fn unjoin(&mut self, h: &MpaHeader, g: &Granule) {
+        let (a, b) = self.channels.split_at_mut(1);
+        let (left, right) = (&mut a[0].lines, &mut b[0].lines);
+        let both = h.mode_extension & 2 != 0;
+        let mut from = 576;
+        if h.mode_extension & 1 != 0 {
+            // Bands above the right side's last level only have a place.
+            let bands = spread(h.rate_index, g);
+            let mut found = [false; 4];
+            for i in (0..bands.len()).rev() {
+                let (size, window) = bands[i];
+                from -= size;
+                if window == 3 && (found[0] || found[1] || found[2]) {
+                    found[3] = true;
+                }
+                if !found[window] && right[from..from + size].iter().any(|v: &f32| *v != 0.0) {
+                    found[window] = true;
+                }
+                // The highest band has no scale factor of its own.
+                let of = if i + if window == 3 { 1 } else { 3 } >= bands.len() { i - if window == 3 { 1 } else { 3 } } else { i };
+                let place = g.scales[of];
+                let is_known = if h.version == 0 { place < 7 } else { place < g.scale_ends[of] || g.scale_ends[of] == 0 };
+                if !found[window] && is_known {
+                    let (l, r) = if h.version == 0 {
+                        let t = (place as f64 * std::f64::consts::PI / 12.0).tan();
+                        if place == 6 {
+                            (1.0, 0.0)
+                        } else {
+                            ((t / (1.0 + t)) as f32, (1.0 / (1.0 + t)) as f32)
+                        }
+                    } else {
+                        let base = if g.digits & 1 != 0 { 0.5f64.sqrt() } else { 0.5f64.sqrt().sqrt() };
+                        let v = base.powi((place + 1) / 2) as f32;
+                        if place & 1 != 0 {
+                            (v, 1.0)
+                        } else {
+                            (1.0, v)
+                        }
+                    };
+                    for k in from..from + size {
+                        right[k] = left[k] * r;
+                        left[k] *= l;
+                    }
+                } else if both {
+                    average(&mut left[from..from + size], &mut right[from..from + size]);
+                }
+            }
+        } else if both {
+            average(left, right);
+        }
+    }
+
+    /// Turns a granule's lines into sound.
+    fn finish(&mut self, h: &MpaHeader, g: &Granule, c: usize, out: &mut [f32]) {
+        let count = self.channels.len();
+        let ch = &mut self.channels[c];
+        let x = &mut ch.lines;
+        if g.kind == 2 {
+            // Short blocks come band by band, and go line by line.
+            let bands = spread(h.rate_index, g);
+            let mut at = 0;
+            let mut i = 0;
+            while i < bands.len() {
+                let (size, window) = bands[i];
+                if window == 3 {
+                    at += size;
+                    i += 1;
+                    continue;
+                }
+                let t = x[at..at + 3 * size].to_vec();
+                for k in 0..size {
+                    for w in 0..3 {
+                        x[at + 3 * k + w] = t[w * size + k];
+                    }
+                }
+                at += 3 * size;
+                i += 3;
+            }
+        }
+        let mixes = match (g.kind, g.is_mixed) {
+            (2, false) => 0,
+            (2, true) => 1,
+            _ => 31,
+        };
+        for band in 1..mixes + 1 {
+            for i in 0..8 {
+                let (low, high) = (18 * band - 1 - i, 18 * band + i);
+                let (cs, ca) = self.leaks[i];
+                let (a, b) = (x[low], x[high]);
+                x[low] = a * cs - b * ca;
+                x[high] = b * cs + a * ca;
+            }
+        }
+        let mut used = 576;
+        while used > 0 && x[used - 1] == 0.0 {
+            used -= 1;
+        }
+        let used = used.div_ceil(18);
+        let mut slots = [[0.0f32; 32]; 18];
+        let mut t = [0.0f32; 36];
+        for band in 0..32 {
+            let overlap = &mut ch.overlap[18 * band..18 * band + 18];
+            if band < used {
+                let part = &x[18 * band..18 * band + 18];
+                let kind = if g.is_mixed && band < 2 { 0 } else { g.kind };
+                if kind == 2 {
+                    self.shapes.short_back(part, &mut t);
+                } else {
+                    self.shapes.long_back(part, kind, &mut t);
+                }
+                for i in 0..18 {
+                    slots[i][band] = t[i] + overlap[i];
+                    overlap[i] = t[18 + i];
+                }
+            } else {
+                for i in 0..18 {
+                    slots[i][band] = overlap[i];
+                    overlap[i] = 0.0;
+                }
+            }
+            if band % 2 == 1 {
+                for i in 0..9 {
+                    slots[2 * i + 1][band] = -slots[2 * i + 1][band];
+                }
+            }
+        }
+        for i in 0..18 {
+            self.synthesis.run(&mut ch.echo, &slots[i], &mut out[32 * count * i + c..], count);
+        }
+    }
+}
+
+/// The scale that a number stands for in the first two layers.
+fn scale(n: u32) -> f32 {
+    2f64.powf(1.0 - n as f64 / 3.0) as f32
+}
+
+/// The value of one of `n` levels, from almost -1 to almost 1.
+fn level(code: u32, n: u32) -> f32 {
+    ((2 * code as i64 + 1 - n as i64) as f64 / n as f64) as f32
+}
+
+fn average(left: &mut [f32], right: &mut [f32]) {
+    let k = std::f32::consts::FRAC_1_SQRT_2;
+    for i in 0..left.len() {
+        let (m, s) = (left[i], right[i]);
+        left[i] = (m + s) * k;
+        right[i] = (m - s) * k;
+    }
+}
+
+/// The size of each band in the order they're coded, and which short block it's of, or 3 for none.
+fn spread(rate_index: usize, g: &Granule) -> Vec<(usize, usize)> {
+    let (long, short) = BANDS_OF[rate_index];
+    let mut o = Vec::with_capacity(40);
+    let long_count = match (g.kind, g.is_mixed) {
+        (2, false) => 0,
+        // So many of the long bands that the short ones start at the fourth.
+        (2, true) if rate_index < 3 => 8,
+        (2, true) => 6,
+        _ => 22,
+    };
+    for i in 0..long_count {
+        o.push(((LONG_BANDS[long][i + 1] - LONG_BANDS[long][i]) as usize, 3));
+    }
+    if g.kind == 2 {
+        let mut left = 576;
+        for b in &o {
+            left -= b.0;
+        }
+        for i in if g.is_mixed { 3 } else { 0 }..13 {
+            let mut size = (SHORT_BANDS[short][i + 1] - SHORT_BANDS[short][i]) as usize;
+            if i == 12 {
+                // Only at 8000 Hz do the two kinds not fit together.
+                size = left / 3;
+            }
+            for w in 0..3 {
+                o.push((size, w));
+                left -= size;
+            }
+        }
+    }
+    o
+}
+
+fn read_side(r: &mut BitReader, h: &MpaHeader, g: &mut Granule) -> Result<()> {
+    let (long, _) = BANDS_OF[h.rate_index];
+    let bands = &LONG_BANDS[long];
+    g.bits = r.get(12) as usize;
+    g.large = 2 * r.get(9) as usize;
+    if g.large > 576 {
+        return err("damaged MPEG audio: too many levels");
+    }
+    g.gain = r.get(8) as i32 - 210;
+    g.digits = r.get(if h.version == 0 { 4 } else { 9 });
+    if r.flag() {
+        g.kind = r.get(2) as usize;
+        if g.kind == 0 {
+            return err("damaged MPEG audio: a block of no kind");
+        }
+        g.is_mixed = r.flag();
+        g.books = [r.get(5) as usize, r.get(5) as usize, 0];
+        for v in &mut g.window_gain {
+            *v = r.get(3) as i32;
+        }
+        g.ends = [if g.kind == 2 && h.rate_index != 8 { 36 } else if g.kind == 2 { 72 } else { bands[8] as usize }, 576];
+    } else {
+        g.books = [r.get(5) as usize, r.get(5) as usize, r.get(5) as usize];
+        let a = r.get(4) as usize + 1;
+        let b = a + r.get(3) as usize + 1;
+        g.ends = [bands[a.min(22)] as usize, bands[b.min(22)] as usize];
+    }
+    if h.version == 0 {
+        g.lift = r.flag();
+    }
+    g.shift = if r.flag() { 2 } else { 1 };
+    g.quads = r.flag();
+    Ok(())
+}
+
+/// Reads the scale factors. Those of a second granule may be the first one's.
+fn read_scales(r: &mut BitReader, g: &mut Granule, first: Option<(&Granule, u32)>) {
+    let (low, high) = SCALE_DIGITS[g.digits as usize];
+    if g.kind == 2 {
+        let count = if g.is_mixed { 17 } else { 18 };
+        for i in 0..count + 18 {
+            g.scales[i] = r.get(if i < count { low } else { high }) as i32;
+        }
+        return;
+    }
+    let mut at = 0;
+    for (k, n) in [6, 5, 5, 5].into_iter().enumerate() {
+        for _ in 0..n {
+            g.scales[at] = match first {
+                Some((f, kept)) if kept >> (3 - k) & 1 != 0 => f.scales[at],
+                _ => r.get(if k < 2 { low } else { high }) as i32,
+            };
+            at += 1;
+        }
+    }
+}
+
+/// The same for the lower sample rates, which have fewer scale factors to spare.
+fn read_low_scales(r: &mut BitReader, g: &mut Granule, is_place: bool) {
+    let mut v = g.digits;
+    let (row, bases) = if is_place {
+        v >>= 1;
+        if v < 180 {
+            (3, [36, 6, 6, 1])
+        } else if v < 244 {
+            v -= 180;
+            (4, [16, 4, 4, 1])
+        } else {
+            v -= 244;
+            (5, [12, 3, 1, 1])
+        }
+    } else if v < 400 {
+        (0, [80, 5, 4, 4])
+    } else if v < 500 {
+        v -= 400;
+        (1, [20, 5, 4, 1])
+    } else {
+        v -= 500;
+        g.lift = true;
+        (2, [9, 3, 1, 1])
+    };
+    let mut digits = [0u32; 4];
+    for k in (1..4).rev() {
+        digits[k] = v % bases[k];
+        v /= bases[k];
+    }
+    digits[0] = v;
+    let runs = &SCALE_RUNS[row][match (g.kind, g.is_mixed) {
+        (2, false) => 1,
+        (2, true) => 2,
+        _ => 0,
+    }];
+    let mut at = 0;
+    for k in 0..4 {
+        for _ in 0..runs[k] {
+            g.scales[at] = r.get(digits[k]) as i32;
+            g.scale_ends[at] = (1 << digits[k]) - 1;
+            at += 1;
+        }
+    }
+}
+
+impl Decoder for MpaDecoder {
+    fn decode(&mut self, packet: &Packet, out: &mut Vec<Frame>) -> Result<()> {
+        let mut b: &[u8] = &packet.bytes;
+        let mut samples = Vec::new();
+        let mut result = Ok(());
+        let mut kind = None;
+        while b.len() >= 4 {
+            let h = match read_header(b) {
+                Some(h) if h.frame_len <= b.len() => h,
+                _ => {
+                    if samples.is_empty() {
+                        result = err("damaged MPEG audio: no frame header");
+                    }
+                    break;
+                }
+            };
+            if let Some((rate, count)) = kind {
+                if rate != h.sample_rate || count != h.channels() {
+                    break;
+                }
+            }
+            kind = Some((h.sample_rate, h.channels()));
+            let e = self.read_frame(&h, &b[..h.frame_len], &mut samples);
+            if e.is_err() {
+                result = e;
+            }
+            b = &b[h.frame_len..];
+        }
+        if let Some((rate, count)) = kind {
+            let mut x = Samples::F32(samples);
+            if self.fmt == SampleFmt::S16 {
+                x = x.convert(SampleFmt::S16);
+            }
+            let mut f = AudioFrame::new(count, rate, x);
+            f.pts = packet.pts;
+            out.push(Frame::Audio(f));
+        }
+        result
+    }
+
+    fn flush(&mut self, _out: &mut Vec<Frame>) -> Result<()> {
+        self.channels.clear();
+        self.saved.clear();
+        Ok(())
+    }
+}

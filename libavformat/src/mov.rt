@@ -719,7 +719,7 @@ impl Track {
                     self.info.sample_rate = h.sample_rate;
                     self.info.channels = h.channels();
                     self.info.frame_size = h.samples;
-                    self.info.codec = if h.layer == 3 { CodecId::Mp3 } else { CodecId::None };
+                    self.info.codec = h.codec();
                 }
             }
             CodecId::Mjpeg | CodecId::Png => {
@@ -745,7 +745,7 @@ fn codec_of(kind: &[u8; 4]) -> CodecId {
         b"png " => CodecId::Png,
         b"raw " => CodecId::RawVideo,
         b"mp4a" => CodecId::Aac,
-        b".mp3" | b"mp3 " => CodecId::Mp3,
+        b".mp3" | b"mp3 " | b".mp2" => CodecId::Mp3,
         b"fLaC" => CodecId::Flac,
         b"Opus" => CodecId::Opus,
         b"ac-3" => CodecId::Ac3,

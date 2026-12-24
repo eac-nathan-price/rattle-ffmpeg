@@ -10,6 +10,7 @@ use crate::mkv::MkvDemuxer;
 use crate::mkvenc::MkvMuxer;
 use crate::mov::MovDemuxer;
 use crate::movenc::MovMuxer;
+use avcodec::mpaudio;
 use crate::mpafile::{AdtsMuxer, FrameDemuxer, Mp3Muxer};
 use crate::pcmfile::{PcmDemuxer, PcmMuxer};
 use crate::rawfile::{ListDemuxer, RawMuxer, RawVideoDemuxer};
@@ -49,10 +50,10 @@ const fn entry(
 
 const NONE: CodecId = CodecId::None;
 
-pub static FORMATS: [FormatEntry; 36] = [
+pub static FORMATS: [FormatEntry; 37] = [
     entry("aiff", "Audio IFF", "aif,aiff,afc,aifc", 3, NONE, CodecId::PcmS16be),
     entry("au", "Sun AU", "au", 3, NONE, CodecId::PcmS16be),
-    entry("avi", "AVI (Audio Video Interleaved)", "avi", 3, CodecId::H264, CodecId::PcmS16le),
+    entry("avi", "AVI (Audio Video Interleaved)", "avi", 3, CodecId::H264, CodecId::Mp3),
     entry("crc", "CRC testing", "", 2, CodecId::RawVideo, CodecId::PcmS16le),
     entry("flac", "raw FLAC", "flac", 3, NONE, CodecId::Flac),
     entry("framecrc", "framecrc testing", "", 2, CodecId::RawVideo, CodecId::PcmS16le),
@@ -83,9 +84,10 @@ pub static FORMATS: [FormatEntry; 36] = [
     entry("mulaw", "PCM mu-law", "ul", 3, NONE, CodecId::PcmMulaw),
     entry("adts", "ADTS AAC (Advanced Audio Coding)", "aac,adts", 3, NONE, CodecId::Aac),
     entry("mp3", "MP3 (MPEG audio layer 3)", "mp3", 3, NONE, CodecId::Mp3),
+    entry("mp2", "MP2 (MPEG audio layer 2)", "mp2,m2a,mpa", 3, NONE, CodecId::Mp2),
     entry("matroska", "Matroska / WebM", "mkv,mka,webm", 3, CodecId::H264, CodecId::Aac),
     entry("mp4", "MP4 / QuickTime", "mp4,m4a,m4v,mov", 3, CodecId::H264, CodecId::Aac),
-    entry("mpegts", "MPEG-TS (MPEG-2 Transport Stream)", "ts,m2t,m2ts,mts", 3, CodecId::H264, CodecId::Aac),
+    entry("mpegts", "MPEG-TS (MPEG-2 Transport Stream)", "ts,m2t,m2ts,mts", 3, CodecId::H264, CodecId::Mp2),
 ];
 
 pub fn find_format(name: &str) -> Option<&'static FormatEntry> {
@@ -187,8 +189,11 @@ fn probe(b: &[u8], url: &str) -> Option<&'static str> {
     if b.len() > 7 && b[0] == 0xff && b[1] & 0xf6 == 0xf0 {
         return Some("adts");
     }
-    if b.len() > 4 && b[0] == 0xff && b[1] & 0xe6 == 0xe2 {
-        return Some("mp3");
+    if let Some(h) = mpaudio::read_header(b) {
+        // Another frame must follow, if that much is here.
+        if b.len() < h.frame_len + 4 || mpaudio::read_header(&b[h.frame_len..]).is_some_and(|n| n.layer == h.layer) {
+            return Some("mp3");
+        }
     }
     if b.len() > 5 && b[0] == 0 && b[1] == 0 && (b[2] == 1 || b[2] == 0 && b[3] == 1) {
         let kind = if b[2] == 1 { b[3] } else { b[4] } & 31;
@@ -335,7 +340,7 @@ pub fn open_output(url: &str, name: &str, options: &Dict) -> Result<Box<dyn Muxe
         "flac" => Box::new(FlacMuxer::new(sink)),
         "gif" => Box::new(GifMuxer::new(sink, options)?),
         "yuv4mpegpipe" => Box::new(Y4mMuxer::new(sink)),
-        "h264" | "mjpeg" | "rawvideo" | "image2pipe" => Box::new(RawMuxer::new(sink)),
+        "mp2" | "h264" | "mjpeg" | "rawvideo" | "image2pipe" => Box::new(RawMuxer::new(sink)),
         other => return Err(Error::new(&format!("the format {} can't be written", other))),
     })
 }

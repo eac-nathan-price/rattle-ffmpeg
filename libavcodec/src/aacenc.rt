@@ -4,6 +4,7 @@ use crate::aacconf::{layout_of, rate_index, write_config, RATES};
 use crate::aacdec::{Windows, LONG, SHORT, START, STOP};
 use crate::aactab::{bands, BOOKS, SCALE_CODES, SCALE_SIZES};
 use crate::codec::{Encoder, EncoderConfig};
+use crate::ear::{bark, quiet_power};
 use crate::mdct::Mdct;
 use avutil::bits::BitWriter;
 use avutil::error::{err, fail, Result};
@@ -87,16 +88,6 @@ pub struct AacEncoder {
     total: i64,
 }
 
-/// The threshold of hearing in decibels.
-fn hearing(f: f64) -> f64 {
-    let k = (f / 1000.0).max(0.02);
-    3.64 * k.powf(-0.8) - 6.5 * (-0.6 * (k - 3.3) * (k - 3.3)).exp() + 0.001 * k * k * k * k
-}
-
-fn bark(f: f64) -> f64 {
-    13.0 * (0.00076 * f).atan() + 3.5 * ((f / 7500.0) * (f / 7500.0)).atan()
-}
-
 impl AacEncoder {
     pub fn new(c: &EncoderConfig) -> Result<AacEncoder> {
         let i = &c.input;
@@ -161,8 +152,7 @@ impl AacEncoder {
         let mut quiet = Vec::with_capacity(FRAME);
         for k in 0..FRAME {
             let f = (k as f64 + 0.5) * i.sample_rate as f64 / 2048.0;
-            // Someone may listen loudly, so that full scale is at about 109 decibels.
-            quiet.push((10f64.powf(hearing(f).min(50.0) / 10.0) * 6e3) as f32);
+            quiet.push(quiet_power(f) as f32);
         }
         let mut info = i.clone();
         info.codec = CodecId::Aac;
@@ -484,7 +474,7 @@ impl AacEncoder {
             let (mut low, mut high) = (0.0f32, 1.0f32);
             loop {
                 best = self.write(shapes, high);
-                if bits(&best) <= target || high > 64.0 {
+                if bits(&best) <= target || high > 1024.0 {
                     break;
                 }
                 low = high;
@@ -605,8 +595,8 @@ fn quantize(c: &mut Channel, more: f32) {
             // Loud bands have to give more than others.
             let r = allowed.sqrt().sqrt() + more * 16.0;
             allowed = r * r * r * r;
-            if b.allowed < b.energy * 0.5 && more < 32.0 {
-                // A band that vanished would be noticed more than its noise.
+            if b.allowed < b.energy * 0.5 && allowed < b.energy * 4.0 {
+                // A band that vanished would be noticed more than its noise, unless others are much louder.
                 allowed = allowed.min(b.energy * 0.6);
             }
         } else if more < 0.0 {

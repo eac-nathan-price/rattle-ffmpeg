@@ -241,7 +241,7 @@ impl Muxer for TsMuxer {
                 CodecId::Mpeg2Video => 2,
                 CodecId::Mpeg4 => 0x10,
                 CodecId::Aac => 0x0f,
-                CodecId::Mp3 => if s.sample_rate < 32000 { 4 } else { 3 },
+                CodecId::Mp1 | CodecId::Mp2 | CodecId::Mp3 => if s.sample_rate < 32000 { 4 } else { 3 },
                 CodecId::Ac3 => 0x81,
                 c => return fail(format!("{} can't be kept in a transport stream", c.name())),
             };

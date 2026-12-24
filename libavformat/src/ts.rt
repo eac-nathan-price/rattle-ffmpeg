@@ -187,7 +187,7 @@ impl Track {
         }
         let unit = std::mem::take(&mut self.unit);
         match self.info.codec {
-            CodecId::Aac | CodecId::Mp3 => {
+            CodecId::Aac | CodecId::Mp1 | CodecId::Mp2 | CodecId::Mp3 => {
                 let fresh = self.rest.is_empty();
                 self.rest.extend_from_slice(&unit);
                 if fresh || self.base == NOPTS {
@@ -296,6 +296,7 @@ impl Track {
             }
             CodecId::Mp3 if s.sample_rate == 0 => {
                 if let Some(h) = mpaudio::read_header(&p.bytes) {
+                    s.codec = h.codec();
                     s.sample_rate = h.sample_rate;
                     s.channels = h.channels();
                     s.frame_size = h.samples;
