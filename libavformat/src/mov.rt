@@ -1,6 +1,6 @@
 //! Reads MP4 and QuickTime files.
 
-use crate::format::{Container, Demuxer};
+use crate::format::{Chapter, Container, Demuxer};
 use crate::index::{Entry, Index};
 use avcodec::{aacconf, mpaudio, nal};
 use avutil::bytes::{be16, be24, be32, be64};
@@ -85,6 +85,8 @@ struct Track {
     sizes: Vec<u32>,
     /// Without a list, every sample is a key.
     keys: Option<Vec<u32>>,
+    /// The tracks with the names of its chapters.
+    named_by: Vec<u32>,
     /// Lengths in the file's time scale, and starts in the track's. A start of -1 is a pause.
     edits: Vec<(i64, i64)>,
     entries: Vec<Entry>,
@@ -167,6 +169,9 @@ impl MovDemuxer {
                         }
                     }
                     if let Some((f, t)) = find(&b, 0, all, b"udta") {
+                        if let Some((f, t)) = find(&b, f, t, b"chpl") {
+                            read_chapters(&b[f..t], &mut c.chapters);
+                        }
                         read_tags(&b, f, t, &mut c.metadata);
                     }
                 }
@@ -183,6 +188,7 @@ impl MovDemuxer {
         }
         let mut lists = Vec::new();
         let mut longest = 0;
+        let named: Vec<u32> = tracks.iter().flat_map(|t| t.named_by.iter().copied()).collect();
         for t in &mut tracks {
             t.build(source.len());
             t.shift(scale);
@@ -194,6 +200,14 @@ impl MovDemuxer {
                 longest = if us > longest { us } else { longest };
             }
             t.info.id = t.id;
+            if named.contains(&t.id) {
+                // Its lines aren't subtitles, but the names of the chapters.
+                if c.chapters.is_empty() || c.chapters[0].time_base.den == 10_000_000 {
+                    c.chapters = name_chapters(&mut source, &t.entries, t.info.time_base)?;
+                }
+                t.info.kind = MediaType::Other;
+                t.info.codec = CodecId::None;
+            }
             c.streams.push(t.info.clone());
             lists.push(std::mem::take(&mut t.entries));
         }
@@ -208,11 +222,45 @@ impl MovDemuxer {
         if c.duration > 0 {
             c.bit_rate = (source.len() as i128 * 8_000_000 / c.duration as i128) as i64;
         }
+        c.close_chapters();
         Ok(MovDemuxer { source, container: c, index: Index::new(lists) })
     }
 }
 
-/// Reads the time scale and the duration of `mvhd` or `mdhd`. `at` is where they are in version 0.
+/// Chapters in the way of Nero: a time in tenths of a microsecond and a name for each.
+fn read_chapters(b: &[u8], o: &mut Vec<Chapter>) {
+    let mut at = if !b.is_empty() && b[0] > 0 { 9 } else { 5 };
+    while at + 9 <= b.len() {
+        let end = at + 9 + b[at + 8] as usize;
+        if end > b.len() {
+            break;
+        }
+        let mut c = Chapter::new(o.len() as i64, Rational::new(1, 10_000_000));
+        c.start = be64(b, at) as i64;
+        c.metadata.set("title", &text_of(&b[at + 9..end]));
+        o.push(c);
+        at = end;
+    }
+}
+
+/// Chapters in the way of QuickTime: a track of texts, each with its length first.
+fn name_chapters(source: &mut Source, entries: &[Entry], time_base: Rational) -> Result<Vec<Chapter>> {
+    let mut o = Vec::new();
+    for e in entries {
+        source.seek(e.offset);
+        let b = source.read_up_to(e.size.min(1 << 16) as usize)?;
+        let mut c = Chapter::new(o.len() as i64, time_base);
+        c.start = e.pts;
+        c.end = e.pts + e.duration;
+        if b.len() > 2 {
+            let end = (2 + be16(&b, 0) as usize).min(b.len());
+            c.metadata.set("title", &String::from_utf8_lossy(&b[2..end]));
+        }
+        o.push(c);
+    }
+    Ok(o)
+}
+
 /// The code of the program's maker, with numbers for what can't be shown.
 fn vendor(b: &[u8]) -> String {
     let mut o = String::new();
@@ -226,6 +274,7 @@ fn vendor(b: &[u8]) -> String {
     o
 }
 
+/// Reads the time scale and the duration of `mvhd` or `mdhd`. `at` is where they are in version 0.
 fn header_times(b: &[u8], at: usize) -> (i64, i64) {
     if b.len() >= at + 20 && b[0] == 1 {
         let d = be64(b, at + 12);
@@ -353,6 +402,7 @@ fn read_track(b: &[u8], from: usize, to: usize) -> Result<Option<Track>> {
         count: 0,
         sizes: Vec::new(),
         keys: None,
+        named_by: Vec::new(),
         edits: Vec::new(),
         entries: Vec::new(),
         next_time: 0,
@@ -361,6 +411,13 @@ fn read_track(b: &[u8], from: usize, to: usize) -> Result<Option<Track>> {
     };
     for p in parts(b, stbl.0, stbl.1) {
         t.table(&p.kind, &b[p.from..p.to]);
+    }
+    if let Some((f, to)) = dig(b, from, to, &[b"tref", b"chap"]) {
+        for at in (f..to).step_by(4) {
+            if at + 4 <= to {
+                t.named_by.push(be32(b, at));
+            }
+        }
     }
     if let Some((f, to)) = dig(b, from, to, &[b"edts", b"elst"]) {
         let wide = b[f] == 1;

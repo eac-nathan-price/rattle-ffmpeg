@@ -5,7 +5,7 @@ use avcodec::registry::open_encoder;
 use avcodec::subtitle::TextConverter;
 use avfilter::filter::{Args, Filter, Output};
 use avfilter::timing::Trim;
-use avformat::format::Muxer;
+use avformat::format::{Chapter, Muxer};
 use avformat::registry::FormatEntry;
 use avutil::dict::Dict;
 use avutil::error::{fail, Error, Result};
@@ -282,8 +282,12 @@ impl OutputFile {
         self.begin()
     }
 
+    pub fn set_chapters(&mut self, list: &[Chapter]) {
+        self.muxer.set_chapters(list);
+    }
+
     /// Writes the header once every stream is known.
-    fn begin(&mut self) -> Result<()> {
+    pub fn begin(&mut self) -> Result<()> {
         if self.started {
             return Ok(());
         }
@@ -532,7 +536,7 @@ impl OutputFile {
         if self.shift.is_none() {
             let mut least = 0;
             match self.format.name {
-                "avi" | "flac" | "gif" | "mpegts" if p.dts != NOPTS => {
+                "avi" | "flac" | "gif" | "mpegts" | "srt" | "webvtt" if p.dts != NOPTS => {
                     least = rescale_with(p.dts, tb, MICROS, Rounding::Down);
                 }
                 "matroska" | "webm" => {
@@ -610,7 +614,8 @@ impl OutputFile {
                 None => return Ok(()),
             }
         }
-        let shift = rescale(start, MICROS, o.tb);
+        // Subtitles that change their format keep their times.
+        let shift = if o.converter.is_some() { 0 } else { rescale(start, MICROS, o.tb) };
         p.pts = if p.pts == NOPTS { NOPTS } else { p.pts - shift };
         p.dts = if p.dts == NOPTS { estimate } else { p.dts } - shift;
         o.frames += 1;

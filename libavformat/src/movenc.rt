@@ -1,6 +1,6 @@
 //! Writes MP4 and QuickTime files.
 
-use crate::format::Muxer;
+use crate::format::{Chapter, Muxer};
 use crate::mov::tag_for;
 use avcodec::{aacconf, nal};
 use avutil::bytes::{put_be16, put_be24, put_be32, put_be64, set_be32};
@@ -9,7 +9,7 @@ use avutil::dict::Dict;
 use avutil::error::{fail, Result};
 use avutil::frame::Packet;
 use avutil::io::Sink;
-use avutil::rational::{rescale_with, Rational, Rounding, NOPTS};
+use avutil::rational::{rescale_with, Rational, Rounding, NOPTS, rescale};
 use avutil::stream::{CodecId, MediaType, StreamInfo};
 
 /// The movie's own time scale. Tracks have scales that suit them.
@@ -37,6 +37,8 @@ struct Track {
     /// Packets that wait for their fragment to be written.
     waiting: Vec<u8>,
     sent: usize,
+    /// Whether it holds the names of the chapters.
+    names: bool,
 }
 
 pub struct MovMuxer {
@@ -46,6 +48,7 @@ pub struct MovMuxer {
     fragments: bool,
     tracks: Vec<Track>,
     metadata: Dict,
+    chapters: Vec<Chapter>,
     mdat: u64,
     last: usize,
     sequence: u32,
@@ -200,6 +203,13 @@ impl Track {
                 o.extend_from_slice(&wrap(b"pasp", &p));
             }
             return Ok(wrap(tag, &o));
+        }
+        if self.names {
+            // QuickTime finds the track only with these.
+            o.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 1]);
+            o.resize(51, 0);
+            o.extend_from_slice(&wrap(b"ftab", &[0, 1, 0, 1, 0]));
+            return Ok(wrap(b"text", &o));
         }
         if s.kind == MediaType::Subtitle {
             if s.codec != CodecId::MovText {
@@ -404,7 +414,8 @@ impl Track {
         Ok(wrap(b"stbl", &join(&list)))
     }
 
-    fn write(&self, quicktime: bool, id: u32, moved: u64, empty: bool) -> Result<Vec<u8>> {
+    /// `named_by` is the track with the names of the chapters, or 0.
+    fn write(&self, quicktime: bool, id: u32, moved: u64, empty: bool, named_by: u32) -> Result<Vec<u8>> {
         let s = &self.info;
         let video = s.kind == MediaType::Video;
         let audio = s.kind == MediaType::Audio;
@@ -446,6 +457,9 @@ impl Track {
             }
             list.push(wrap(b"edts", &full(b"elst", 0, 0, &o)));
         }
+        if named_by > 0 && !self.names {
+            list.push(wrap(b"tref", &wrap(b"chap", &named_by.to_be_bytes())));
+        }
 
         let mut o = Vec::new();
         put_be32(&mut o, 0);
@@ -466,6 +480,8 @@ impl Track {
             (b"vide", "VideoHandler")
         } else if audio {
             (b"soun", "SoundHandler")
+        } else if self.names {
+            (b"text", "SubtitleHandler")
         } else {
             (b"sbtl", "SubtitleHandler")
         };
@@ -487,6 +503,13 @@ impl Track {
             full(b"vmhd", 0, 1, &[0; 8])
         } else if audio {
             full(b"smhd", 0, 0, &[0; 4])
+        } else if self.names {
+            let mut o = vec![0, 1];
+            o.resize(16, 0);
+            o.extend_from_slice(&[0, 1]);
+            o.resize(32, 0);
+            o.extend_from_slice(&[0x40, 0, 0, 0]);
+            wrap(b"gmhd", &join(&[full(b"gmin", 0, 0, &[0, 0x40, 0x80, 0, 0x80, 0, 0x80, 0, 0, 0, 0, 0]), wrap(b"text", &o)]))
         } else {
             full(b"nmhd", 0, 0, &[])
         };
@@ -519,7 +542,25 @@ fn table(kind: &[u8; 4], version: u32, runs: &[(u32, u32)]) -> Vec<u8> {
     full(kind, version, 0, &b)
 }
 
-fn tags(m: &Dict) -> Vec<u8> {
+/// The chapters in the way of Nero, which most players read.
+fn chapter_list(chapters: &[Chapter]) -> Vec<u8> {
+    let count = chapters.len().min(255);
+    let mut o = vec![0, 0, 0, 0, count as u8];
+    for c in &chapters[..count] {
+        put_be64(&mut o, rescale(c.start, c.time_base, Rational::new(1, 10_000_000)).max(0) as u64);
+        // A name has up to 255 bytes, and never a part of a letter.
+        let title = c.metadata.get("title").unwrap_or("");
+        let mut n = title.len().min(255);
+        while !title.is_char_boundary(n) {
+            n -= 1;
+        }
+        o.push(n as u8);
+        o.extend_from_slice(title[..n].as_bytes());
+    }
+    full(b"chpl", 1, 0, &o)
+}
+
+fn tags(m: &Dict, chapters: &[Chapter]) -> Vec<u8> {
     let mut list = Vec::new();
     for (k, v) in &m.items {
         let data = |kind: u32, body: &[u8]| {
@@ -547,14 +588,19 @@ fn tags(m: &Dict) -> Vec<u8> {
             list.push(wrap(if track { b"trkn" } else { b"disk" }, &data(0, &b)));
         }
     }
+    let mut both = Vec::new();
+    if !chapters.is_empty() {
+        both.push(chapter_list(chapters));
+    }
     if list.is_empty() {
-        return Vec::new();
+        return if both.is_empty() { Vec::new() } else { wrap(b"udta", &join(&both)) };
     }
     let mut h = vec![0u8; 4];
     h.extend_from_slice(b"mdirappl");
     h.extend_from_slice(&[0; 9]);
     let body = join(&[full(b"hdlr", 0, 0, &h), wrap(b"ilst", &join(&list))]);
-    wrap(b"udta", &full(b"meta", 0, 0, &body))
+    both.push(full(b"meta", 0, 0, &body));
+    wrap(b"udta", &join(&both))
 }
 
 impl MovMuxer {
@@ -573,6 +619,7 @@ impl MovMuxer {
             fragments,
             tracks: Vec::new(),
             metadata: Dict::new(),
+            chapters: Vec::new(),
             mdat: 0,
             last: usize::MAX,
             sequence: 1,
@@ -597,12 +644,13 @@ impl MovMuxer {
         o.extend_from_slice(&[0; 24]);
         put_be32(&mut o, self.tracks.len() as u32 + 1);
         let mut list = vec![full(b"mvhd", 0, 0, &o)];
+        let named_by = self.tracks.iter().position(|t| t.names).map_or(0, |i| i as u32 + 1);
         for (i, t) in self.tracks.iter().enumerate() {
             // A track that got nothing is left out, unless fragments may still fill it.
             if t.samples.is_empty() && !empty {
                 continue;
             }
-            list.push(t.write(self.quicktime, i as u32 + 1, moved, empty)?);
+            list.push(t.write(self.quicktime, i as u32 + 1, moved, empty, named_by)?);
         }
         if empty {
             let mut x = Vec::new();
@@ -615,7 +663,7 @@ impl MovMuxer {
             }
             list.push(wrap(b"mvex", &join(&x)));
         }
-        list.push(tags(&self.metadata));
+        list.push(tags(&self.metadata, &self.chapters));
         Ok(wrap(b"moov", &join(&list)))
     }
 
@@ -678,6 +726,41 @@ impl MovMuxer {
 }
 
 impl MovMuxer {
+    /// Writes a track with the names of the chapters, in the way of QuickTime.
+    fn name_chapters(&mut self) -> Result<()> {
+        let mut info = StreamInfo::new(MediaType::Subtitle, CodecId::None);
+        info.time_base = SCALE;
+        info.is_default = false;
+        let mut t = Track { info, samples: Vec::new(), unit: 0, last_duration: 0, first: 0, waiting: Vec::new(), sent: 0, names: true };
+        for c in &self.chapters {
+            let title = match c.metadata.get("title") {
+                Some(v) if v.len() < 0x10000 => v,
+                _ => continue,
+            };
+            let ms = |v: i64| rescale(v, c.time_base, SCALE);
+            let mut b = Vec::new();
+            put_be16(&mut b, title.len() as u32);
+            b.extend_from_slice(title.as_bytes());
+            // The text is in UTF-8.
+            b.extend_from_slice(&wrap(b"encd", &[0, 0, 1, 0]));
+            t.samples.push(Sample {
+                offset: self.sink.pos(),
+                size: b.len() as u32,
+                dts: ms(c.start),
+                later: 0,
+                key: true,
+                new_chunk: t.samples.is_empty(),
+            });
+            t.last_duration = (ms(c.end) - ms(c.start)).max(0);
+            self.sink.write(&b)?;
+        }
+        if !t.samples.is_empty() {
+            t.first = t.samples[0].dts;
+            self.tracks.push(t);
+        }
+        Ok(())
+    }
+
     /// Between two subtitles there has to be an empty one, since each lasts until the next.
     fn fill_gap(&mut self, i: usize, dts: i64) -> Result<bool> {
         let t = &self.tracks[i];
@@ -700,6 +783,10 @@ impl MovMuxer {
 }
 
 impl Muxer for MovMuxer {
+    fn set_chapters(&mut self, chapters: &[Chapter]) {
+        self.chapters = chapters.to_vec();
+    }
+
     fn start(&mut self, streams: &mut Vec<StreamInfo>, metadata: &Dict) -> Result<()> {
         self.metadata = metadata.clone();
         let mut has_h264 = false;
@@ -721,7 +808,7 @@ impl Muxer for MovMuxer {
                 }
             }
             has_h264 |= s.codec == CodecId::H264;
-            let t = Track { info: s.clone(), samples: Vec::new(), unit, last_duration: 0, first: 0, waiting: Vec::new(), sent: 0 };
+            let t = Track { info: s.clone(), samples: Vec::new(), unit, last_duration: 0, first: 0, waiting: Vec::new(), sent: 0, names: false };
             // What can't be described should fail now, and not after an hour's work.
             t.description(self.quicktime, 1)?;
             self.tracks.push(t);
@@ -748,7 +835,8 @@ impl Muxer for MovMuxer {
         // The empty box leaves room for a longer size.
         self.sink.write(&wrap(b"free", &[]))?;
         self.mdat = self.sink.pos();
-        self.sink.write(&[0, 0, 0, 0, b'm', b'd', b'a', b't'])
+        self.sink.write(&[0, 0, 0, 0, b'm', b'd', b'a', b't'])?;
+        self.name_chapters()
     }
 
     fn put(&mut self, p: &Packet) -> Result<()> {

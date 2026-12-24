@@ -61,6 +61,8 @@ struct InputFile {
     low: i64,
     high: i64,
     seek: Option<i64>,
+    /// How much of it to read, in microseconds.
+    length: Option<i64>,
     real_time: bool,
     packets: u64,
 }
@@ -403,6 +405,7 @@ impl Job {
             low: i64::MAX,
             high: i64::MIN,
             seek: start.map(|_| stamp),
+            length,
             packets: 0,
         });
         Ok(())
@@ -681,6 +684,7 @@ impl Job {
         out.shortest = g.has("shortest");
         out.keep_non_key = g.has("copyinkf");
         self.output_metadata(&g, &mut out, exact)?;
+        self.output_chapters(&g, &mut out)?;
         let index = self.outputs.len();
         let mut counts = [0usize; 4];
         for m in &chosen {
@@ -720,10 +724,45 @@ impl Job {
             };
             out.streams.push(made);
         }
-        if out.streams.is_empty() {
+        if format.name == "ffmetadata" {
+            out.begin()?;
+        } else if out.streams.is_empty() {
             return fail(format!("Output file #{} does not contain any stream", index));
         }
         self.outputs.push(out);
+        Ok(())
+    }
+
+    /// Copies the chapters of the first file that has some, or of the one that is asked for.
+    fn output_chapters(&self, g: &Group, out: &mut OutputFile) -> Result<()> {
+        let from = match g.get("map_chapters") {
+            Some(v) => match v.parse::<i64>() {
+                Ok(n) if n < self.inputs.len() as i64 => n,
+                _ => return fail(format!("Invalid input file index {} in chapter mapping.", v)),
+            },
+            None => self.inputs.iter().position(|f| !f.demux.container().chapters.is_empty()).map_or(-1, |i| i as i64),
+        };
+        if from < 0 {
+            return Ok(());
+        }
+        let file = &self.inputs[from as usize];
+        let mut list = Vec::new();
+        for c in &file.demux.container().chapters {
+            // They shift and end as the streams do.
+            let shift = rescale(out.start.unwrap_or(0) - file.offset, MICROS, c.time_base);
+            let last = out.length.map_or(i64::MAX, |l| rescale(l, MICROS, c.time_base));
+            if c.end < shift {
+                continue;
+            }
+            if out.length.is_some() && c.start > last.saturating_add(shift) {
+                break;
+            }
+            let mut c = c.clone();
+            c.start = (c.start - shift).max(0);
+            c.end = (c.end - shift).min(last);
+            list.push(c);
+        }
+        out.set_chapters(&list);
         Ok(())
     }
 
@@ -740,12 +779,12 @@ impl Job {
         };
         if from >= 0 && (from as usize) < self.inputs.len() {
             for (k, v) in &self.inputs[from as usize].demux.container().metadata.items {
-                let internal = match k.as_str() {
+                let internal = match k.to_ascii_lowercase().as_str() {
                     "encoder" | "creation_time" | "major_brand" | "minor_version" | "compatible_brands" | "duration"
                     | "company_name" | "product_name" | "product_version" => true,
                     _ => false,
                 };
-                if !internal {
+                if !internal || out.format.name == "ffmetadata" && !k.eq_ignore_ascii_case("encoder") {
                     out.metadata.set(k, v);
                 }
             }
@@ -1252,7 +1291,16 @@ impl Job {
         if self.inputs[f].streams[s].skipped {
             return Ok(());
         }
+        let is_over = match self.inputs[f].length {
+            Some(l) => rescale(estimate, tb, MICROS) >= l,
+            None => false,
+        };
         for (o, k) in self.inputs[f].streams[s].copies.clone() {
+            // Subtitles that change their format go on, as they do in FFmpeg.
+            if is_over && self.outputs[o].streams[k].converter.is_none() {
+                self.outputs[o].end_stream(k)?;
+                continue;
+            }
             self.outputs[o].copy(k, &p, estimate)?;
         }
         if self.inputs[f].streams[s].decoder.is_some() && !self.inputs[f].streams[s].chain.ended {

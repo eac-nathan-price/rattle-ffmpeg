@@ -3,8 +3,27 @@
 use avutil::dict::Dict;
 use avutil::error::Result;
 use avutil::frame::Packet;
-use avutil::rational::NOPTS;
+use avutil::rational::{rescale, Rational, NOPTS};
 use avutil::stream::{CodecId, StreamInfo};
+
+const MICROS: Rational = Rational::new(1, 1_000_000);
+
+/// A part of a file that has a name.
+#[derive(Debug, Clone)]
+pub struct Chapter {
+    pub id: i64,
+    pub time_base: Rational,
+    pub start: i64,
+    /// `NOPTS` while nothing says it.
+    pub end: i64,
+    pub metadata: Dict,
+}
+
+impl Chapter {
+    pub fn new(id: i64, time_base: Rational) -> Chapter {
+        Chapter { id, time_base, start: 0, end: NOPTS, metadata: Dict::new() }
+    }
+}
 
 /// What a file says about itself as a whole.
 #[derive(Debug, Clone)]
@@ -13,6 +32,7 @@ pub struct Container {
     pub format: &'static str,
     pub streams: Vec<StreamInfo>,
     pub metadata: Dict,
+    pub chapters: Vec<Chapter>,
     /// In microseconds, or `NOPTS`.
     pub duration: i64,
     pub start_time: i64,
@@ -25,9 +45,21 @@ impl Container {
             format,
             streams: Vec::new(),
             metadata: Dict::new(),
+            chapters: Vec::new(),
             duration: NOPTS,
             start_time: NOPTS,
             bit_rate: 0,
+        }
+    }
+
+    /// Lets each chapter without an end last until the next one, or as long as the file.
+    pub fn close_chapters(&mut self) {
+        let mut next = self.duration;
+        for c in self.chapters.iter_mut().rev() {
+            if c.end == NOPTS || c.end < c.start {
+                c.end = if next == NOPTS { c.start } else { rescale(next, MICROS, c.time_base).max(c.start) };
+            }
+            next = rescale(c.start, c.time_base, MICROS);
         }
     }
 
@@ -50,6 +82,9 @@ pub trait Demuxer {
 }
 
 pub trait Muxer {
+    /// Takes the chapters, before anything else.
+    fn set_chapters(&mut self, _chapters: &[Chapter]) {}
+
     /// Takes the streams, and sets the time base that it wants for each.
     fn start(&mut self, streams: &mut Vec<StreamInfo>, metadata: &Dict) -> Result<()>;
 

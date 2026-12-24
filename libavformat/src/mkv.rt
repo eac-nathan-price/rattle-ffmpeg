@@ -1,6 +1,6 @@
 //! Reads Matroska and WebM files.
 
-use crate::format::{Container, Demuxer};
+use crate::format::{Chapter, Container, Demuxer};
 use crate::index::{Entry, Index};
 use crate::ogg::opus_samples;
 use crate::riff;
@@ -164,7 +164,7 @@ impl MkvDemuxer {
         let mut c = Container::new("matroska");
         let mut w = Walk { tracks: Vec::new(), scale: 1_000_000, cluster: 0 };
         let mut length = 0.0;
-        let mut tags: Vec<(u64, String, String)> = Vec::new();
+        let mut tags: Vec<(u32, u64, String, String)> = Vec::new();
         while !source.at_end() {
             let at = source.pos();
             let h = source.peek(12)?;
@@ -217,6 +217,10 @@ impl MkvDemuxer {
                         }
                     }
                 }
+                0x1043_a770 => {
+                    let b = source.read_up_to(size as usize)?;
+                    read_chapters(&b, &mut c.chapters);
+                }
                 0x1254_c367 => {
                     let b = source.read_up_to(size as usize)?;
                     read_tags(&b, &mut tags);
@@ -265,14 +269,18 @@ impl MkvDemuxer {
         let mut tracks = w.tracks;
         let mut last = 0i64;
         let mut lists = Vec::new();
-        for (uid, k, v) in &tags {
-            if *uid == 0 && !k.eq_ignore_ascii_case("encoder") {
+        for (about, uid, k, v) in &tags {
+            if *about == CHAPTER_UID {
+                for p in c.chapters.iter_mut().filter(|p| p.id as u64 == *uid) {
+                    p.metadata.set(k, v);
+                }
+            } else if *uid == 0 && !k.eq_ignore_ascii_case("encoder") {
                 c.metadata.set(k, v);
             }
         }
         for t in &mut tracks {
-            for (uid, k, v) in &tags {
-                if *uid == t.uid && *uid != 0 {
+            for (about, uid, k, v) in &tags {
+                if *about != CHAPTER_UID && *uid == t.uid && *uid != 0 {
                     t.info.metadata.set(k, v);
                 }
             }
@@ -305,6 +313,7 @@ impl MkvDemuxer {
         if c.duration > 0 {
             c.bit_rate = (source.len() as i128 * 8_000_000 / c.duration as i128) as i64;
         }
+        c.close_chapters();
         Ok(MkvDemuxer { source, container: c, index: Index::new(lists), tracks })
     }
 }
@@ -453,16 +462,53 @@ fn read_track(b: &[u8], from: usize, to: usize) -> Option<Track> {
     Some(t)
 }
 
-fn read_tags(b: &[u8], o: &mut Vec<(u64, String, String)>) {
+/// Says in a tag that it's about a chapter.
+const CHAPTER_UID: u32 = 0x63c4;
+
+fn read_chapters(b: &[u8], o: &mut Vec<Chapter>) {
+    // Only the first edition counts.
+    let edition = match elements(b, 0, b.len()).into_iter().find(|e| e.id == 0x45b9) {
+        Some(e) => e,
+        None => return,
+    };
+    for e in elements(b, edition.from, edition.to) {
+        if e.id != 0xb6 {
+            continue;
+        }
+        let mut c = Chapter::new(o.len() as i64 + 1, NANOS);
+        for e in elements(b, e.from, e.to) {
+            let v = &b[e.from..e.to];
+            match e.id {
+                0x73c4 => c.id = number(v) as i64,
+                0x91 => c.start = number(v) as i64,
+                0x92 => c.end = number(v) as i64,
+                0x80 => {
+                    for e in elements(b, e.from, e.to) {
+                        if e.id == 0x85 {
+                            c.metadata.set("title", &text(&b[e.from..e.to]));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        o.push(c);
+    }
+}
+
+/// What each tag is about, which one of those, and the tag itself.
+fn read_tags(b: &[u8], o: &mut Vec<(u32, u64, String, String)>) {
     for e in elements(b, 0, b.len()) {
         if e.id != 0x7373 {
             continue;
         }
         let mut uid = 0;
+        let mut about = 0;
         for e in elements(b, e.from, e.to) {
             if e.id == 0x63c0 {
                 for e in elements(b, e.from, e.to) {
-                    if e.id == 0x63c5 {
+                    if e.id == 0x63c5 || e.id == CHAPTER_UID {
+                        about = e.id;
                         uid = number(&b[e.from..e.to]);
                     }
                 }
@@ -476,7 +522,7 @@ fn read_tags(b: &[u8], o: &mut Vec<(u64, String, String)>) {
                     }
                 }
                 if !k.is_empty() {
-                    o.push((uid, k, v));
+                    o.push((about, uid, k, v));
                 }
             }
         }

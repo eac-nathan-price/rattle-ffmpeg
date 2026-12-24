@@ -93,9 +93,14 @@ pub fn file_rate(url: &str, c: &Container) -> i64 {
     }
 }
 
+/// Whether the stream only has the names of an MP4's chapters.
+pub fn is_names(s: &StreamInfo) -> bool {
+    s.kind == MediaType::Other && s.tag == "text"
+}
+
 /// Such as `Video: h264 (High) (avc1 / 0x31637661), yuv420p, 320x240, 25 fps`.
 pub fn codec_line(s: &StreamInfo) -> String {
-    let mut o = format!("{}: {}", s.kind.title(), if s.codec == CodecId::None { "none" } else { s.codec.name() });
+    let mut o = format!("{}: {}", s.kind.title(), if is_names(s) { "bin_data" } else if s.codec == CodecId::None { "none" } else { s.codec.name() });
     if !s.profile.is_empty() {
         o.push_str(&format!(" ({})", s.profile));
     }
@@ -238,6 +243,14 @@ pub fn print_input(index: usize, url: &str, c: &Container) {
         o.push_str(", bitrate: N/A");
     }
     eprintln!("{}", o);
+    if !c.chapters.is_empty() {
+        eprintln!("  Chapters:");
+    }
+    for (i, p) in c.chapters.iter().enumerate() {
+        let tb = p.time_base.to_f64();
+        eprintln!("    Chapter #{}:{}: start {:.6}, end {:.6}", index, i, p.start as f64 * tb, p.end as f64 * tb);
+        metadata_lines(&p.metadata, "      ");
+    }
     for (i, s) in c.streams.iter().enumerate() {
         stream_line(index, i, s, c.format, false);
     }

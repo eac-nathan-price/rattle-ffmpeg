@@ -1,14 +1,15 @@
 //! The `ffprobe` program: tells what is in a file, in a form that other programs can read.
 
 use crate::describe::{
-    display_aspect, file_rate, is_progressive, is_unplaced, picture_info, print_input, range_of, samples_name, space_name,
+    display_aspect, file_rate, is_names, is_progressive, is_unplaced, picture_info, print_input, range_of,
+    samples_name, space_name,
 };
 use crate::listing;
 use crate::options::{covers, log_level, Group, Opt, ERROR, INFO};
 use crate::transcode::open_source;
 use avcodec::codec::Decoder;
 use avcodec::registry::{has_decoder, open_decoder};
-use avformat::format::Demuxer;
+use avformat::format::{Chapter, Demuxer};
 use avformat::registry::find_format;
 use avutil::dict::Dict;
 use avutil::error::{fail, Result};
@@ -92,6 +93,8 @@ struct Request {
     level: i32,
     format: bool,
     streams: bool,
+    chapters: bool,
+    programs: bool,
     packets: bool,
     frames: bool,
     count_packets: bool,
@@ -108,6 +111,8 @@ pub fn main(args: &[String]) -> i32 {
         level: INFO,
         format: false,
         streams: false,
+        chapters: false,
+        programs: false,
         packets: false,
         frames: false,
         count_packets: false,
@@ -159,7 +164,9 @@ fn read(args: &[String], r: &mut Request) -> Result<bool> {
             "count_packets" => r.count_packets = true,
             "count_frames" => r.count_frames = true,
             "hide_banner" => banner = false,
-            "show_error" | "show_programs" | "show_chapters" | "show_private_data" | "private" | "noprivate"
+            "show_programs" => r.programs = true,
+                    "show_chapters" => r.chapters = true,
+                    "show_error" | "show_private_data" | "private" | "noprivate"
             | "bitexact" | "show_data" | "unit" | "prefix" | "sexagesimal" | "pretty" => {}
             "h" | "help" | "?" => {
                 println!("usage: ffprobe [OPTIONS] INPUT_FILE\n");
@@ -216,7 +223,9 @@ fn entries(text: &str, r: &mut Request) -> Result<()> {
             "stream" | "stream_tags" | "stream_disposition" => r.streams = true,
             "packet" => r.packets = true,
             "frame" | "frame_tags" => r.frames = true,
-            "program" | "chapter" | "error" | "program_stream" | "stream_side_data" => {}
+            "program" => r.programs = true,
+            "chapter" | "chapter_tags" => r.chapters = true,
+            "error" | "program_stream" | "stream_side_data" => {}
             _ => return fail(format!("No match for section '{}'", name)),
         }
         r.entries.push((name.to_string(), fields.split(',').filter(|f| !f.is_empty()).map(|f| f.to_string()).collect()));
@@ -228,10 +237,31 @@ fn ratio(r: Rational, sep: char) -> String {
     format!("{}{}{}", r.num, sep, r.den)
 }
 
+fn chapter_section(c: &Chapter) -> Section {
+    let mut o = Section::new("chapter");
+    o.number("id", c.id);
+    o.text("time_base", &ratio(c.time_base, '/'));
+    o.number("start", c.start);
+    o.seconds("start_time", c.start, c.time_base);
+    o.number("end", c.end);
+    o.seconds("end_time", c.end, c.time_base);
+    if !c.metadata.items.is_empty() {
+        let mut t = Section::new("tags");
+        for (k, v) in &c.metadata.items {
+            t.text(k, v);
+        }
+        o.subs.push(t);
+    }
+    o
+}
+
 fn stream_section(i: usize, s: &StreamInfo, c: &dyn Demuxer, packets: Option<u64>, frames: Option<u64>) -> Section {
     let mut o = Section::new("stream");
     o.number("index", i as i64);
-    if s.codec != CodecId::None {
+    if is_names(s) {
+        o.text("codec_name", "bin_data");
+        o.text("codec_long_name", "binary data");
+    } else if s.codec != CodecId::None {
         o.text("codec_name", s.codec.name());
         o.text("codec_long_name", s.codec.long_name());
     } else {
@@ -638,6 +668,9 @@ fn run(r: &Request) -> Result<()> {
     } else if r.frames {
         lists.push(("frames", frames));
     }
+    if r.programs {
+        lists.push(("programs", Vec::new()));
+    }
     if r.streams {
         let mut v = Vec::new();
         for (i, s) in c.streams.iter().enumerate() {
@@ -648,6 +681,9 @@ fn run(r: &Request) -> Result<()> {
             }
         }
         lists.push(("streams", v));
+    }
+    if r.chapters {
+        lists.push(("chapters", c.chapters.iter().map(chapter_section).collect()));
     }
     if r.format {
         lists.push(("format", vec![format_section(&r.group.url, d.as_ref())]));
@@ -758,6 +794,9 @@ fn write(lists: &[(&'static str, Vec<Section>)], writer: &str) -> Result<()> {
         "ini" => {
             o.push_str("# ffprobe output\n\n");
             for (list, v) in lists {
+                if v.is_empty() {
+                    o.push('\n');
+                }
                 for (i, s) in v.iter().enumerate() {
                     // Mixed lists count each kind for itself.
                     let i = if *list == "packets_and_frames" { v[..i].iter().filter(|x| x.name == s.name).count() } else { i };
@@ -768,6 +807,7 @@ fn write(lists: &[(&'static str, Vec<Section>)], writer: &str) -> Result<()> {
             // Sections have a blank line between them, and none at the end.
             o.pop();
         }
+        "xml" => xml(lists, has("fully_qualified") || has("q"), &mut o),
         other => return fail(format!("Unknown output format with name '{}'", other)),
     }
     print!("{}", o);
@@ -829,6 +869,58 @@ fn ini(s: &Section, head: &str, o: &mut String) {
     }
 }
 
+fn xml(lists: &[(&'static str, Vec<Section>)], qualified: bool, o: &mut String) {
+    o.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    let root = if qualified { "ffprobe:ffprobe" } else { "ffprobe" };
+    let spaces = " xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xmlns:ffprobe=\"http://www.ffmpeg.org/schema/ffprobe\" xsi:schemaLocation=\"http://www.ffmpeg.org/schema/ffprobe ffprobe.xsd\"";
+    o.push_str(&format!("<{}{}>\n", root, if qualified { spaces } else { "" }));
+    for (n, (name, v)) in lists.iter().enumerate() {
+        if n > 0 {
+            o.push('\n');
+        }
+        if *name == "format" {
+            if let Some(s) = v.first() {
+                xml_section(s, 1, o);
+            }
+            continue;
+        }
+        o.push_str(&format!("    <{}>\n", name));
+        for s in v {
+            xml_section(s, 2, o);
+        }
+        o.push_str(&format!("    </{}>\n", name));
+    }
+    o.push_str(&format!("</{}>\n", root));
+}
+
+fn xml_section(s: &Section, depth: usize, o: &mut String) {
+    let space = "    ".repeat(depth);
+    let escaped = |t: &str| t.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;");
+    o.push_str(&format!("{}<{}", space, s.name));
+    if s.name == "tags" {
+        o.push_str(">\n");
+        for (k, v) in &s.fields {
+            o.push_str(&format!("{}    <tag key=\"{}\" value=\"{}\"/>\n", space, escaped(k), escaped(&plain(v))));
+        }
+        o.push_str(&format!("{}</tags>\n", space));
+        return;
+    }
+    for (k, v) in &s.fields {
+        if let Value::Text(t) | Value::Number(t) = v {
+            o.push_str(&format!(" {}=\"{}\"", k, escaped(t)));
+        }
+    }
+    if s.subs.is_empty() {
+        o.push_str("/>\n");
+        return;
+    }
+    o.push_str(">\n");
+    for x in &s.subs {
+        xml_section(x, depth + 1, o);
+    }
+    o.push_str(&format!("{}</{}>\n", space, s.name));
+}
+
 fn quote(t: &str) -> String {
     let mut o = String::from("\"");
     for c in t.chars() {
@@ -864,7 +956,7 @@ fn json(lists: &[(&'static str, Vec<Section>)], compact: bool, o: &mut String) {
             json_section(s, 2, compact, *name == "packets_and_frames", o);
             o.push_str(if i + 1 < v.len() { ",\n" } else { "\n" });
         }
-        o.push_str("    ]");
+        o.push_str(if v.is_empty() { "\n    ]" } else { "    ]" });
         o.push_str(end);
     }
     o.push_str("}\n");

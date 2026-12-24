@@ -1,6 +1,6 @@
 //! Writes Matroska and WebM files.
 
-use crate::format::Muxer;
+use crate::format::{Chapter, Muxer};
 use crate::mkv::{wants_title, CLUSTER, NAMES, SEGMENT};
 use avcodec::{aacconf, nal};
 use avutil::color::{Matrix, Range};
@@ -28,6 +28,7 @@ pub struct MkvMuxer {
     webm: bool,
     tracks: Vec<Track>,
     metadata: Dict,
+    chapters: Vec<Chapter>,
     /// Where the segment's contents start.
     base: u64,
     /// Places of the parts that the first element points to.
@@ -121,6 +122,7 @@ impl MkvMuxer {
             webm,
             tracks: Vec::new(),
             metadata: Dict::new(),
+            chapters: Vec::new(),
             base: 0,
             parts: Vec::new(),
             length_at: 0,
@@ -255,6 +257,10 @@ fn simple_tag(k: &str, v: &str) -> Vec<u8> {
 }
 
 impl Muxer for MkvMuxer {
+    fn set_chapters(&mut self, chapters: &[Chapter]) {
+        self.chapters = chapters.to_vec();
+    }
+
     fn start(&mut self, streams: &mut Vec<StreamInfo>, metadata: &Dict) -> Result<()> {
         self.metadata = metadata.clone();
         for s in streams.iter_mut() {
@@ -301,7 +307,46 @@ impl Muxer for MkvMuxer {
         self.length_at = self.sink.pos() - 8;
         self.part(0x1654_ae6b, &list)?;
 
+        if !self.chapters.is_empty() {
+            let mut edition = Vec::new();
+            for (id, v) in [(0x45bcu32, 1u64), (0x45db, 1), (0x45bd, 0)] {
+                put_number(&mut edition, id, v);
+            }
+            for (i, c) in self.chapters.iter().enumerate() {
+                let ns = |t: i64| rescale(t, c.time_base, Rational::new(1, 1_000_000_000)).max(0) as u64;
+                let mut a = Vec::new();
+                for (id, v) in [(0x73c4u32, i as u64 + 1), (0x91, ns(c.start)), (0x92, ns(c.end)), (0x98, 0), (0x4598, 1)] {
+                    put_number(&mut a, id, v);
+                }
+                if let Some(t) = c.metadata.get("title") {
+                    let mut d = Vec::new();
+                    put(&mut d, 0x85, t.as_bytes());
+                    put(&mut d, 0x437c, b"und");
+                    put(&mut a, 0x80, &d);
+                }
+                put(&mut edition, 0xb6, &a);
+            }
+            let mut o = Vec::new();
+            put(&mut o, 0x45b9, &edition);
+            self.part(0x1043_a770, &o)?;
+        }
+
         let mut tags = Vec::new();
+        for (i, c) in self.chapters.iter().enumerate() {
+            let mut target = Vec::new();
+            put_number(&mut target, 0x63c4, i as u64 + 1);
+            let mut t = Vec::new();
+            put(&mut t, 0x63c0, &target);
+            let bare = t.len();
+            for (k, v) in &c.metadata.items {
+                if !k.eq_ignore_ascii_case("title") {
+                    t.extend_from_slice(&simple_tag(&k.to_ascii_uppercase(), v));
+                }
+            }
+            if t.len() > bare {
+                put(&mut tags, 0x7373, &t);
+            }
+        }
         let mut t = Vec::new();
         put(&mut t, 0x63c0, &[]);
         let mut any = false;

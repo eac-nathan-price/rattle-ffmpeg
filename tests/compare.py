@@ -82,6 +82,8 @@ SETUP = [
     f"{V} -i sub.srt -pix_fmt yuv420p -c:s mov_text sub.mp4",
     f"{V} -i sub.srt -pix_fmt yuv420p sub.mkv",
     f"{V} {S} -c:v libx264 -pix_fmt yuv420p -c:a aac av.ts",
+    "-i av.mp4 -i chapters.txt -map_metadata 1 -c copy chap.mkv",
+    "-i av.mp4 -i chapters.txt -map_metadata 1 -c copy chap.mp4",
     f"{SS} -c:a aac -b:a 96k stereo.aac",
     f"{SS} -c:a libmp3lame -b:a 128k stereo.mp3",
     f"{S} -c:a libmp3lame -q:a 4 vbr.mp3",
@@ -314,6 +316,16 @@ FILE = {
     "srt-mkv-file": ("-i sub.mkv", "srt"),
     "srt-ass-file": ("-i sub.ass", "srt"),
     "srt-ass-copy-file": ("-i sub.mkv -c copy", "ass"),
+    "srt-cut-file": ("-ss 1 -i sub.srt -t 2", "srt"),
+    "srt-late-file": ("-i sub.srt -ss 1.5", "vtt"),
+    "srt-short-file": ("-t 2 -i sub.srt", "srt"),
+    "srt-cut-copy-file": ("-ss 1 -t 2 -i sub.srt -c copy", "srt"),
+    "srt-offset-file": ("-itsoffset 1.5 -i sub.srt", "srt"),
+    "meta-file": ("-i chapters.txt", "ffmeta"),
+    "meta-mkv-file": ("-i chap.mkv", "ffmeta"),
+    "meta-mp4-file": ("-i chap.mp4", "ffmeta"),
+    "meta-cut-file": ("-ss 0.2 -t 0.4 -i chap.mkv", "ffmeta"),
+    "meta-late-file": ("-i chap.mkv -ss 0.2 -t 0.4", "ffmeta"),
     "aiff-file": (PCM, "aiff"),
     "au-file": (PCM, "au"),
     "qoi-file": (V2 + " -frames:v 1 -pix_fmt rgb24", "qoi"),
@@ -451,12 +463,19 @@ PROBE = {
     "frames": ("-show_entries frame=media_type,key_frame,pts,pts_time,pkt_dts,duration,pkt_pos,pkt_size,pict_type,nb_samples -of csv %", "av.mp4 av.mkv both.avi mp3.mp4 vbr.mp3 stereo.wav"),
     "mixed": ("-show_entries packet=pts:frame=pts,nb_samples -of flat %", "av.mp4 stereo.wav"),
     "mixed-json": ("-show_entries packet=pts,size:frame=pts,pict_type -of json %", "both.avi stereo.wav"),
+    "xml": (f"{STREAMS} -of xml %", "av.mp4 stereo.wav"),
+    "xml-full": ("-show_format -of xml=q=1 %", "av.mp4"),
+    "chapters": ("-show_chapters %", "chap.mkv chap.mp4"),
+    "chapters-json": ("-show_chapters -show_programs -of json %", "chap.mkv chap.mp4 av.mp4"),
+    "chapters-xml": ("-show_chapters -of xml %", "chap.mkv av.mp4"),
+    "chapters-ini": ("-show_chapters -of ini %", "chap.mkv av.mp4"),
     "count": ("-count_frames -count_packets -show_entries stream=nb_read_frames,nb_read_packets %", "av.mp4 av.mkv stereo.mp3"),
 }
 
 # Files that are written out before anything else.
 LISTS = {
     "sub.srt": "1\n00:00:00,500 --> 00:00:01,800\nHello <i>there</i>, world\n\n2\n00:00:02,000 --> 00:00:03,250\nTwo lines\nand <b>bold</b> or <font color=\"#ff0000\">red</font>\n\n3\n00:00:03,300 --> 00:00:04,000 \n- <u>One</u>\n- Two {\\an8}top\n",
+    "chapters.txt": ";FFMETADATA1\ntitle=The whole\\; file\\=1\nartist=Some\\\none\n# A remark\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=300\ntitle=First \"part\" <one>\n[CHAPTER]\nTIMEBASE=1/10\nSTART=3\nEND=7\ntitle=Zweiter Teil \u00fc\n[CHAPTER]\nSTART=700000000\nEND=1000000000\ntitle=Third\nNOTE=x\n",
     "same.txt": "file 'vp9.webm'\nfile 'vp9.webm'\n",
     "sound.txt": "file 'stereo.wav'\nfile 'stereo.wav'\n",
     "motion.txt": "file 'both.avi'\nfile 'both.avi'\n",
@@ -478,6 +497,11 @@ COPY = {
     "opus-mp4": ("-i sixopus.ogg", "mp4"),
     "opus-mp4-mkv": ("-i opus.mp4", "mkv"),
     "opus-ts-mkv": ("-i opus.ts", "mkv"),
+    "chapters-mkv": ("-i av.mp4 -i chapters.txt -map_metadata 1", "mkv"),
+    "chapters-mp4": ("-i av.mp4 -i chapters.txt", "mp4"),
+    "chapters-mov": ("-ss 0.2 -t 0.4 -i chap.mkv", "mov"),
+    "chapters-off": ("-i chap.mkv -map_chapters -1", "mkv"),
+    "chapters-from": ("-i av.mp4 -i chap.mp4 -map 0 -map_chapters 1", "mkv"),
     "sub-mp4": ("-i sub.mp4 -map 0", "mp4"),
     "sub-mkv": ("-i sub.mkv -map 0", "mkv"),
     "sub-mkv-srt": ("-i sub.srt", "mkv"),
@@ -489,6 +513,9 @@ COPY = {
     "seek-ts": ("-ss 0.3 -i av.mp4", "ts"),
     "late-mp4": ("-i av.mp4 -ss 0.5", "mp4"),
     "late-avi-mp4": ("-i both.avi -ss 0.5", "mp4"),
+    "until-mkv": ("-t 0.5 -i av.mp4", "mkv"),
+    "until-mp4": ("-ss 0.2 -t 0.4 -i av.mkv", "mp4"),
+    "until-avi": ("-to 0.6 -i both.avi", "avi"),
     "short": ("-i av.mp4 -t 0.5", "mkv"),
     "shortest": ("-i av.mp4 -i stereo.wav -map 0:v -map 1:a -shortest", "mkv"),
     "offset": ("-i av.mp4 -itsoffset 0.5 -i stereo.wav -map 0:v -map 1:a", "mkv"),
@@ -712,7 +739,7 @@ def main():
             rows = [(p, q) for p, q in zip(fx, fy) if p != q]
             why = f"want {rows[0][0]}\n     got  {rows[0][1]}" if rows else y.stderr.strip()[:300]
             check(full, fx == fy and fx, why)
-    show = "-show_entries packet=stream_index,pts_time,dts_time,duration_time,size -of csv=p=0"
+    show = "-show_entries packet=stream_index,pts_time,dts_time,duration_time,size:chapter=start_time,end_time:chapter_tags -of csv=p=0"
     for name, (args, ext) in COPY.items():
         full = f"copy-{name}"
         if not chosen(full):

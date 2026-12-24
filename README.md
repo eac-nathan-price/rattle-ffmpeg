@@ -16,6 +16,7 @@ build/ffprobe -show_streams -of json talk.mp4
 | Video | H.264 (Baseline, Main and High, with 8 bits), VP8, MJPEG, GIF, PNG, QOI, BMP, PNM, raw | H.264, VP8, MJPEG, GIF, PNG, QOI, BMP, PNM, raw |
 | Sound | AAC-LC, MP3, MP2, MP1, Vorbis, Opus, FLAC, ADPCM, PCM, A-law, µ-law | AAC-LC, MP3, MP2, Opus, FLAC, ADPCM, PCM, A-law, µ-law |
 | Subtitles | SubRip, WebVTT, ASS, MP4 text | The same |
+| Chapters | Matroska, MP4, MOV, FFmpeg's metadata files | The same |
 | Containers | MP4, MOV, Matroska, WebM, MPEG-TS, AVI, Ogg, FLAC, MP3, ADTS, WAV, AIFF, AU, GIF, Y4M, SRT, VTT, ASS, image files, `concat` lists | The same, but for `concat` |
 
 Streams that it can't decode, such as VP9, can still be copied between containers. `build/ffmpeg -codecs`, `-formats` and `-filters` list everything.
@@ -67,7 +68,6 @@ Known differences from FFmpeg:
 - `testsrc2`, `mandelbrot`, `gradients` and `life` draw their own pictures.
 - Errors exit with 1, not with FFmpeg's several codes.
 - `-ss` before a TS file can start at another packet.
-- ffprobe can't write XML.
 - Opus voices are brought up to 48 kHz as in libopus, whose decoder the tests ask for. FFmpeg's own decoder does it in another way. Lost packets are silent.
 
 ## Credits

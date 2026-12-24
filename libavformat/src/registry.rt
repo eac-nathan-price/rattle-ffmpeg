@@ -7,6 +7,7 @@ use crate::format::{Demuxer, Muxer};
 use crate::giffile::{GifDemuxer, GifMuxer};
 use crate::hash::{HashKind, HashMuxer};
 use crate::image2::{self, ImageDemuxer, ImageMuxer};
+use crate::metafile::{MetaDemuxer, MetaMuxer};
 use crate::mkv::MkvDemuxer;
 use crate::mkvenc::MkvMuxer;
 use crate::mov::MovDemuxer;
@@ -53,13 +54,14 @@ const fn entry(
 
 const NONE: CodecId = CodecId::None;
 
-pub static FORMATS: [FormatEntry; 42] = [
+pub static FORMATS: [FormatEntry; 43] = [
     entry("aiff", "Audio IFF", "aif,aiff,afc,aifc", 3, NONE, CodecId::PcmS16be),
     entry("ass", "SSA (SubStation Alpha) subtitle", "ass,ssa", 3, NONE, NONE),
     entry("au", "Sun AU", "au", 3, NONE, CodecId::PcmS16be),
     entry("avi", "AVI (Audio Video Interleaved)", "avi", 3, CodecId::H264, CodecId::Mp3),
     entry("concat", "Virtual concatenation script", "ffconcat", 1, NONE, NONE),
     entry("crc", "CRC testing", "", 2, CodecId::RawVideo, CodecId::PcmS16le),
+    entry("ffmetadata", "FFmpeg metadata in text", "ffmeta", 3, NONE, NONE),
     entry("flac", "raw FLAC", "flac", 3, NONE, CodecId::Flac),
     entry("framecrc", "framecrc testing", "", 2, CodecId::RawVideo, CodecId::PcmS16le),
     entry("framemd5", "Per-frame MD5 testing", "", 2, CodecId::RawVideo, CodecId::PcmS16le),
@@ -164,6 +166,9 @@ fn probe(b: &[u8], url: &str) -> Option<&'static str> {
     }
     if b.starts_with(b"WEBVTT") || b.starts_with(b"\xef\xbb\xbfWEBVTT") {
         return Some("webvtt");
+    }
+    if b.starts_with(b";FFMETADATA") {
+        return Some("ffmetadata");
     }
     if b.starts_with(b"[Script Info]") || b.starts_with(b"\xef\xbb\xbf[Script Info]") {
         return Some("ass");
@@ -295,6 +300,7 @@ fn open_named(mut source: Source, name: &'static str, options: &Dict) -> Result<
         "srt" => Box::new(TextDemuxer::new(source, "srt")?),
         "webvtt" => Box::new(TextDemuxer::new(source, "webvtt")?),
         "ass" => Box::new(TextDemuxer::new(source, "ass")?),
+        "ffmetadata" => Box::new(MetaDemuxer::new(source)?),
         "ogg" => Box::new(OggDemuxer::new(source)?),
         "gif" => Box::new(GifDemuxer::new(source)?),
         "yuv4mpegpipe" => Box::new(Y4mDemuxer::new(source)?),
@@ -367,6 +373,7 @@ pub fn open_output(url: &str, name: &str, options: &Dict) -> Result<Box<dyn Muxe
         "mpegts" => Box::new(TsMuxer::new(sink)),
         "flac" => Box::new(FlacMuxer::new(sink)),
         "ogg" => Box::new(OggMuxer::new(sink)),
+        "ffmetadata" => Box::new(MetaMuxer::new(sink)),
         "srt" | "webvtt" | "ass" => Box::new(TextMuxer::new(sink, f.name)),
         "gif" => Box::new(GifMuxer::new(sink, options)?),
         "yuv4mpegpipe" => Box::new(Y4mMuxer::new(sink)),

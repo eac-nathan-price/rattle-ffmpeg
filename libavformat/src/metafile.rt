@@ -1,0 +1,178 @@
+//! Text files of metadata and chapters, which start with `;FFMETADATA1`.
+
+use crate::format::{Chapter, Container, Demuxer, Muxer};
+use avutil::dict::Dict;
+use avutil::error::{fail, Result};
+use avutil::frame::Packet;
+use avutil::io::{Sink, Source};
+use avutil::rational::Rational;
+use avutil::stream::StreamInfo;
+
+/// Splits a line at the first `=` that has no backslash before it, and takes the backslashes out.
+fn split(line: &str) -> Option<(String, String)> {
+    let mut sides = [String::new(), String::new()];
+    let mut side = 0;
+    let mut kept = false;
+    for c in line.chars() {
+        if kept {
+            sides[side].push(c);
+            kept = false;
+        } else if c == '\\' {
+            kept = true;
+        } else if c == '=' && side == 0 {
+            side = 1;
+        } else {
+            sides[side].push(c);
+        }
+    }
+    let [k, v] = sides;
+    if side == 1 { Some((k, v)) } else { None }
+}
+
+/// The lines of the file. A backslash keeps the end of a line in it.
+fn lines(text: &str) -> Vec<String> {
+    let mut o = Vec::new();
+    let mut line = String::new();
+    let mut kept = false;
+    for c in text.chars() {
+        if c == '\n' && !kept {
+            o.push(std::mem::take(&mut line));
+            continue;
+        }
+        kept = c == '\\' && !kept;
+        if c != '\r' {
+            line.push(c);
+        }
+    }
+    o.push(line);
+    o
+}
+
+pub struct MetaDemuxer {
+    container: Container,
+}
+
+impl MetaDemuxer {
+    pub fn new(mut source: Source) -> Result<MetaDemuxer> {
+        let bytes = source.read_all()?;
+        let text = String::from_utf8_lossy(&bytes).to_string();
+        let mut c = Container::new("ffmetadata");
+        // What the lines are about: the file, a chapter, or something that has no place here.
+        let mut other = false;
+        for line in lines(&text) {
+            if line.is_empty() || line.starts_with(';') || line.starts_with('#') {
+                continue;
+            }
+            if line.starts_with("[CHAPTER]") {
+                let id = c.chapters.len() as i64;
+                c.chapters.push(Chapter::new(id, Rational::new(1, 1_000_000_000)));
+                other = false;
+                continue;
+            }
+            if line.starts_with('[') && line.ends_with(']') {
+                other = true;
+                continue;
+            }
+            let (k, v) = match split(&line) {
+                Some(x) if !other => x,
+                _ => continue,
+            };
+            let part = match c.chapters.last_mut() {
+                Some(p) => p,
+                None => {
+                    c.metadata.set(&k, &v);
+                    continue;
+                }
+            };
+            match k.as_str() {
+                "TIMEBASE" => match Rational::parse(&v) {
+                    Some(r) if r.is_valid() => part.time_base = r,
+                    _ => return fail(format!("a chapter has the time base '{}'", v)),
+                },
+                "START" | "END" => {
+                    let t = match v.trim().parse::<i64>() {
+                        Ok(t) => t,
+                        Err(_) => return fail(format!("a chapter has the time '{}'", v)),
+                    };
+                    if k == "START" {
+                        part.start = t;
+                    } else {
+                        part.end = t;
+                    }
+                }
+                _ => part.metadata.set(&k, &v),
+            }
+        }
+        c.close_chapters();
+        Ok(MetaDemuxer { container: c })
+    }
+}
+
+impl Demuxer for MetaDemuxer {
+    fn container(&self) -> &Container {
+        &self.container
+    }
+
+    fn next_packet(&mut self) -> Result<Option<Packet>> {
+        Ok(None)
+    }
+
+    fn seek_to(&mut self, _us: i64) -> Result<bool> {
+        Ok(true)
+    }
+}
+
+pub struct MetaMuxer {
+    sink: Sink,
+    chapters: Vec<Chapter>,
+}
+
+impl MetaMuxer {
+    pub fn new(sink: Sink) -> MetaMuxer {
+        MetaMuxer { sink, chapters: Vec::new() }
+    }
+}
+
+fn put(o: &mut String, m: &Dict) {
+    let escaped = |t: &str| {
+        let mut o = String::new();
+        for c in t.chars() {
+            if "#;=\\\n".contains(c) {
+                o.push('\\');
+            }
+            o.push(c);
+        }
+        o
+    };
+    for (k, v) in &m.items {
+        o.push_str(&format!("{}={}\n", escaped(k), escaped(v)));
+    }
+}
+
+impl Muxer for MetaMuxer {
+    fn set_chapters(&mut self, chapters: &[Chapter]) {
+        self.chapters = chapters.to_vec();
+    }
+
+    fn start(&mut self, _streams: &mut Vec<StreamInfo>, metadata: &Dict) -> Result<()> {
+        let mut o = String::from(";FFMETADATA1\n");
+        put(&mut o, metadata);
+        for c in &self.chapters {
+            o.push_str(&format!("[CHAPTER]\nTIMEBASE={}/{}\nSTART={}\nEND={}\n", c.time_base.num, c.time_base.den, c.start, c.end));
+            put(&mut o, &c.metadata);
+        }
+        self.sink.write(o.as_bytes())
+    }
+
+    fn put(&mut self, _packet: &Packet) -> Result<()> {
+        Ok(())
+    }
+
+    fn end(&mut self, _streams: &[StreamInfo]) -> Result<()> {
+        self.sink.finish()
+    }
+
+    fn size(&self) -> u64 {
+        self.sink.pos()
+    }
+}
