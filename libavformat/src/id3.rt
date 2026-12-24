@@ -1,0 +1,199 @@
+//! ID3 tags, which come before and after MPEG audio.
+
+use avutil::bytes::{be32, put_be16};
+use avutil::dict::Dict;
+
+const NAMES: [(&str, &str); 15] = [
+    ("TIT2", "title"),
+    ("TPE1", "artist"),
+    ("TPE2", "album_artist"),
+    ("TPE3", "performer"),
+    ("TALB", "album"),
+    ("TRCK", "track"),
+    ("TPOS", "disc"),
+    ("TCON", "genre"),
+    ("TCOM", "composer"),
+    ("TCOP", "copyright"),
+    ("TDRC", "date"),
+    ("TYER", "date"),
+    ("TSSE", "encoder"),
+    ("TENC", "encoded_by"),
+    ("TPUB", "publisher"),
+];
+
+/// A size with seven bits in each byte.
+fn spread(b: &[u8], at: usize) -> usize {
+    (b[at] as usize & 127) << 21 | (b[at + 1] as usize & 127) << 14 | (b[at + 2] as usize & 127) << 7 | b[at + 3] as usize & 127
+}
+
+fn text(b: &[u8]) -> String {
+    if b.is_empty() {
+        return String::new();
+    }
+    let body = &b[1..];
+    let s = match b[0] {
+        0 => {
+            let mut s = String::new();
+            for c in body {
+                s.push(*c as char);
+            }
+            s
+        }
+        1 | 2 => {
+            let mut big = b[0] == 2;
+            let mut units: Vec<u16> = Vec::new();
+            for p in body.chunks_exact(2) {
+                let v = if big { (p[0] as u16) << 8 | p[1] as u16 } else { (p[1] as u16) << 8 | p[0] as u16 };
+                if v == 0xfffe {
+                    big = !big;
+                } else if v != 0xfeff {
+                    units.push(v);
+                }
+            }
+            String::from_utf16_lossy(&units)
+        }
+        _ => String::from_utf8_lossy(body).to_string(),
+    };
+    s.trim_end_matches('\0').to_string()
+}
+
+/// The length of a tag at the start, or 0.
+pub fn length(b: &[u8]) -> usize {
+    if b.len() < 10 || !b.starts_with(b"ID3") {
+        return 0;
+    }
+    spread(b, 6) + if b[5] & 0x10 != 0 { 20 } else { 10 }
+}
+
+/// Reads a tag at the start.
+pub fn read(b: &[u8], o: &mut Dict) {
+    let n = length(b);
+    if n == 0 || n > b.len() {
+        return;
+    }
+    let version = b[3];
+    let mut at = 10;
+    if b[5] & 0x40 != 0 && at + 4 <= n {
+        at += if version == 4 { spread(b, at) } else { be32(b, at) as usize + 4 };
+    }
+    if version < 3 {
+        // The oldest version has three letters and three bytes of size.
+        while at + 6 <= n && b[at] != 0 {
+            let size = (b[at + 3] as usize) << 16 | (b[at + 4] as usize) << 8 | b[at + 5] as usize;
+            if at + 6 + size > n {
+                break;
+            }
+            let name = match &b[at..at + 3] {
+                b"TT2" => "title",
+                b"TP1" => "artist",
+                b"TAL" => "album",
+                b"TRK" => "track",
+                b"TYE" => "date",
+                b"TCO" => "genre",
+                _ => "",
+            };
+            if !name.is_empty() {
+                o.set(name, &text(&b[at + 6..at + 6 + size]));
+            }
+            at += 6 + size;
+        }
+        return;
+    }
+    while at + 10 <= n && b[at] != 0 {
+        let size = if version == 4 { spread(b, at + 4) } else { be32(b, at + 4) as usize };
+        if size > n - at - 10 {
+            break;
+        }
+        let body = &b[at + 10..at + 10 + size];
+        let id = String::from_utf8_lossy(&b[at..at + 4]).to_string();
+        if id == "TXXX" {
+            let t = text(body);
+            if let Some(k) = t.find('\0') {
+                o.set(&t[..k], t[k + 1..].trim_start_matches('\0'));
+            }
+        } else if id == "COMM" && body.len() > 4 {
+            let mut rest = vec![body[0]];
+            rest.extend_from_slice(&body[4..]);
+            let t = text(&rest);
+            let comment = match t.find('\0') {
+                Some(k) => t[k + 1..].to_string(),
+                None => t,
+            };
+            o.set("comment", comment.trim_start_matches('\u{feff}'));
+        } else if id.starts_with('T') {
+            let mut name = id.as_str();
+            for (k, v) in NAMES.iter() {
+                if *k == name {
+                    name = v;
+                    break;
+                }
+            }
+            o.set(name, &text(body).replace('\0', ";"));
+        }
+        at += 10 + size;
+    }
+}
+
+fn put_spread(o: &mut Vec<u8>, n: usize) {
+    for s in [21, 14, 7, 0] {
+        o.push((n >> s & 127) as u8);
+    }
+}
+
+/// Makes a version 2.4 tag. It is empty if there is nothing to say.
+pub fn write(m: &Dict) -> Vec<u8> {
+    let mut o = Vec::new();
+    for (k, v) in &m.items {
+        let mut id = "TXXX";
+        for (tag, name) in NAMES.iter() {
+            if k.eq_ignore_ascii_case(name) {
+                id = tag;
+                break;
+            }
+        }
+        let mut body = vec![3u8];
+        if k.eq_ignore_ascii_case("comment") {
+            id = "COMM";
+            body.extend_from_slice(b"XXX\0");
+        } else if id == "TXXX" {
+            body.extend_from_slice(k.as_bytes());
+            body.push(0);
+        }
+        body.extend_from_slice(v.as_bytes());
+        body.push(0);
+        o.extend_from_slice(id.as_bytes());
+        put_spread(&mut o, body.len());
+        put_be16(&mut o, 0);
+        o.extend_from_slice(&body);
+    }
+    if o.is_empty() {
+        return o;
+    }
+    let mut h = b"ID3\x04\0\0".to_vec();
+    put_spread(&mut h, o.len());
+    h.extend_from_slice(&o);
+    h
+}
+
+/// Reads the 128 bytes that the first version puts at the end.
+pub fn read_old(b: &[u8], o: &mut Dict) {
+    if b.len() != 128 || !b.starts_with(b"TAG") {
+        return;
+    }
+    for (name, from, to) in [("title", 3usize, 33usize), ("artist", 33, 63), ("album", 63, 93), ("date", 93, 97), ("comment", 97, 127)] {
+        let mut s = String::new();
+        for c in &b[from..to] {
+            if *c == 0 {
+                break;
+            }
+            s.push(*c as char);
+        }
+        let s = s.trim_end();
+        if !s.is_empty() && o.get(name).is_none() {
+            o.set(name, s);
+        }
+    }
+    if b[125] == 0 && b[126] != 0 && o.get("track").is_none() {
+        o.set("track", &b[126].to_string());
+    }
+}

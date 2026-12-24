@@ -4,7 +4,7 @@ use crate::codec::{Decoder, Encoder, EncoderConfig};
 use avutil::bytes::{le16, put_le16};
 use avutil::error::{err, Result};
 use avutil::frame::{AudioFrame, Frame, Packet};
-use avutil::rational::NOPTS;
+use avutil::rational::{rescale, Rational, NOPTS};
 use avutil::samplefmt::{SampleFmt, Samples};
 use avutil::stream::{CodecId, StreamInfo};
 
@@ -70,6 +70,7 @@ pub struct AdpcmDecoder {
     codec: CodecId,
     channels: usize,
     rate: u32,
+    tb: Rational,
     block: usize,
 }
 
@@ -82,6 +83,7 @@ impl AdpcmDecoder {
             codec: info.codec,
             channels: info.channels,
             rate: info.sample_rate,
+            tb: info.time_base,
             block: info.block_align,
         })
     }
@@ -162,24 +164,29 @@ impl Decoder for AdpcmDecoder {
     fn decode(&mut self, packet: &Packet, out: &mut Vec<Frame>) -> Result<()> {
         let head = if self.codec == CodecId::AdpcmMs { 7 } else { 4 } * self.channels;
         let block = if self.block == 0 { packet.bytes.len() } else { self.block };
-        let mut o: Vec<i16> = Vec::new();
         let mut at = 0;
+        let mut pts = packet.pts;
         while at < packet.bytes.len() {
             let end = if at + block < packet.bytes.len() { at + block } else { packet.bytes.len() };
             let b = &packet.bytes[at..end];
             if b.len() < head {
                 break;
             }
+            let mut o: Vec<i16> = Vec::new();
             if self.codec == CodecId::AdpcmMs {
                 self.ms_block(b, &mut o);
             } else {
                 self.ima_block(b, &mut o);
             }
             at = end;
-        }
-        if !o.is_empty() {
+            if o.is_empty() {
+                continue;
+            }
             let mut f = AudioFrame::new(self.channels, self.rate, Samples::S16(o));
-            f.pts = packet.pts;
+            f.pts = pts;
+            if pts != NOPTS {
+                pts += rescale(f.count() as i64, Rational::new(1, self.rate as i64), self.tb);
+            }
             out.push(Frame::Audio(f));
         }
         Ok(())
@@ -190,7 +197,7 @@ impl Decoder for AdpcmDecoder {
     }
 }
 
-/// Writes IMA blocks of 1,024 bytes for each channel, or Microsoft's of the same size.
+/// Writes blocks of 1,024 bytes, IMA's or Microsoft's.
 pub struct AdpcmEncoder {
     info: StreamInfo,
     held: Vec<i16>,
@@ -208,9 +215,9 @@ impl AdpcmEncoder {
         let mut info = StreamInfo::audio(config.input.codec, config.input.sample_rate, ch);
         info.sample_fmt = SampleFmt::S16;
         info.bits_per_sample = 4;
-        info.block_align = 1024 * ch;
+        info.block_align = 1024;
         let per_block =
-            if info.codec == CodecId::AdpcmMs { (1024 - 7) * 2 + 2 } else { (1024 - 4) * 2 + 1 };
+            if info.codec == CodecId::AdpcmMs { (1024 / ch - 7) * 2 + 2 } else { (1024 / ch - 4) * 2 + 1 };
         info.frame_size = per_block;
         info.bit_rate = info.block_align as i64 * 8 * info.sample_rate as i64 / per_block as i64;
         if info.codec == CodecId::AdpcmMs {

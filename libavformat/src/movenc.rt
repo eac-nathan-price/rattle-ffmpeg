@@ -1,0 +1,815 @@
+//! Writes MP4 and QuickTime files.
+
+use crate::format::Muxer;
+use crate::mov::tag_for;
+use avcodec::{aacconf, nal};
+use avutil::bytes::{put_be16, put_be24, put_be32, put_be64, set_be32};
+use avutil::color::{Matrix, Range};
+use avutil::dict::Dict;
+use avutil::error::{fail, Result};
+use avutil::frame::Packet;
+use avutil::io::Sink;
+use avutil::rational::{rescale, rescale_with, Rational, Rounding, NOPTS};
+use avutil::stream::{CodecId, MediaType, StreamInfo};
+
+/// The movie's own time scale. Tracks have scales that suit them.
+const SCALE: Rational = Rational::new(1, 1000);
+
+#[derive(Clone, Copy)]
+struct Sample {
+    offset: u64,
+    size: u32,
+    dts: i64,
+    /// How far the time to show lies after the time to decode.
+    later: i32,
+    key: bool,
+    /// Whether it doesn't follow the one before it in the file.
+    new_chunk: bool,
+}
+
+struct Track {
+    info: StreamInfo,
+    samples: Vec<Sample>,
+    /// For sound without compression, the bytes of a moment. Its packets are cut into these.
+    unit: usize,
+    last_duration: i64,
+    first: i64,
+    /// Packets that wait for their fragment to be written.
+    waiting: Vec<u8>,
+    sent: usize,
+}
+
+pub struct MovMuxer {
+    sink: Sink,
+    quicktime: bool,
+    faststart: bool,
+    fragments: bool,
+    tracks: Vec<Track>,
+    metadata: Dict,
+    mdat: u64,
+    last: usize,
+    sequence: u32,
+}
+
+fn wrap(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+    let mut o = Vec::with_capacity(body.len() + 8);
+    put_be32(&mut o, body.len() as u32 + 8);
+    o.extend_from_slice(kind);
+    o.extend_from_slice(body);
+    o
+}
+
+/// A box that starts with a version and flags.
+fn full(kind: &[u8; 4], version: u32, flags: u32, body: &[u8]) -> Vec<u8> {
+    let mut o = Vec::with_capacity(body.len() + 12);
+    put_be32(&mut o, body.len() as u32 + 12);
+    o.extend_from_slice(kind);
+    put_be32(&mut o, version << 24 | flags);
+    o.extend_from_slice(body);
+    o
+}
+
+fn join(list: &[Vec<u8>]) -> Vec<u8> {
+    let mut o = Vec::new();
+    for x in list {
+        o.extend_from_slice(x);
+    }
+    o
+}
+
+fn matrix(rotation: i32) -> [i32; 9] {
+    let one = 65536;
+    let (a, b, c, d) = match rotation {
+        90 => (0, one, -one, 0),
+        180 => (-one, 0, 0, -one),
+        270 => (0, -one, one, 0),
+        _ => (one, 0, 0, one),
+    };
+    [a, b, 0, c, d, 0, 0, 0, 0x4000_0000]
+}
+
+fn put_matrix(o: &mut Vec<u8>, rotation: i32) {
+    for v in matrix(rotation) {
+        put_be32(o, v as u32);
+    }
+}
+
+/// A descriptor with its length in four bytes.
+fn descriptor(tag: u8, body: &[u8]) -> Vec<u8> {
+    let n = body.len();
+    let mut o = vec![tag, 0x80 | (n >> 21 & 127) as u8, 0x80 | (n >> 14 & 127) as u8, 0x80 | (n >> 7 & 127) as u8, (n & 127) as u8];
+    o.extend_from_slice(body);
+    o
+}
+
+fn elementary(object: u8, audio: bool, s: &StreamInfo, id: u32) -> Vec<u8> {
+    let mut config = vec![object, if audio { 0x15 } else { 0x11 }];
+    put_be24(&mut config, 0);
+    put_be32(&mut config, s.bit_rate as u32);
+    put_be32(&mut config, s.bit_rate as u32);
+    if !s.extradata.is_empty() {
+        config.extend_from_slice(&descriptor(5, &s.extradata));
+    }
+    let mut es = Vec::new();
+    put_be16(&mut es, id);
+    es.push(0);
+    es.extend_from_slice(&descriptor(4, &config));
+    es.extend_from_slice(&descriptor(6, &[2]));
+    full(b"esds", 0, 0, &descriptor(3, &es))
+}
+
+impl Track {
+    fn length(&self) -> i64 {
+        match self.samples.last() {
+            Some(s) => s.dts - self.samples[0].dts + self.last_duration,
+            None => 0,
+        }
+    }
+
+    /// The first and last moments that are shown.
+    fn shown(&self) -> (i64, i64) {
+        let mut from = i64::MAX;
+        let mut to = 0;
+        for (i, s) in self.samples.iter().enumerate() {
+            let t = s.dts + s.later as i64;
+            let d = if i + 1 < self.samples.len() { self.samples[i + 1].dts - s.dts } else { self.last_duration };
+            from = if t < from { t } else { from };
+            to = if t + d > to { t + d } else { to };
+        }
+        (if from == i64::MAX { 0 } else { from }, to)
+    }
+
+    /// The length in the movie's time scale, from its start.
+    fn movie_length(&self) -> i64 {
+        rescale_with(self.shown().1, self.info.time_base, SCALE, Rounding::Up)
+    }
+
+    fn description(&self, quicktime: bool, id: u32) -> Result<Vec<u8>> {
+        let s = &self.info;
+        let mut o = vec![0u8; 6];
+        put_be16(&mut o, 1);
+        if s.kind == MediaType::Video {
+            let (tag, extra): (&[u8; 4], Vec<u8>) = match s.codec {
+                CodecId::H264 => {
+                    let c = nal::to_avcc(&s.extradata);
+                    if c.is_empty() {
+                        return fail("H.264 in MP4 needs its parameter sets at the start".to_string());
+                    }
+                    (b"avc1", wrap(b"avcC", &c))
+                }
+                CodecId::Hevc if s.extradata.len() > 22 && s.extradata[0] == 1 => (b"hev1", wrap(b"hvcC", &s.extradata)),
+                CodecId::Av1 if s.extradata.len() >= 4 => (b"av01", wrap(b"av1C", &s.extradata)),
+                CodecId::Mjpeg if quicktime => (b"jpeg", Vec::new()),
+                CodecId::Mjpeg => (b"mp4v", elementary(0x6c, false, s, id)),
+                CodecId::Png if quicktime => (b"png ", Vec::new()),
+                CodecId::Png => (b"mp4v", elementary(0x6d, false, s, id)),
+                CodecId::Mpeg4 => (b"mp4v", elementary(0x20, false, s, id)),
+                c => return fail(format!("{} can't be kept in MP4", c.name())),
+            };
+            o.resize(24, 0);
+            put_be16(&mut o, s.width as u32);
+            put_be16(&mut o, s.height as u32);
+            put_be32(&mut o, 72 << 16);
+            put_be32(&mut o, 72 << 16);
+            put_be32(&mut o, 0);
+            put_be16(&mut o, 1);
+            o.resize(74, 0);
+            put_be16(&mut o, 24);
+            put_be16(&mut o, 0xffff);
+            o.extend_from_slice(&extra);
+            if s.color.matrix != Matrix::Unknown || s.color.range == Range::Full {
+                let (p, m) = match s.color.matrix {
+                    Matrix::Bt709 => (1, 1),
+                    Matrix::Bt601 => (6, 6),
+                    Matrix::Bt2020 => (9, 9),
+                    Matrix::Unknown => (2, 2),
+                };
+                let mut c = if quicktime { b"nclc".to_vec() } else { b"nclx".to_vec() };
+                for v in [p, if m == 9 { 14 } else { p }, m] {
+                    put_be16(&mut c, v);
+                }
+                if !quicktime {
+                    c.push(if s.color.range == Range::Full { 0x80 } else { 0 });
+                }
+                o.extend_from_slice(&wrap(b"colr", &c));
+            }
+            if s.sar.is_valid() {
+                let mut p = Vec::new();
+                put_be32(&mut p, s.sar.num as u32);
+                put_be32(&mut p, s.sar.den as u32);
+                o.extend_from_slice(&wrap(b"pasp", &p));
+            }
+            return Ok(wrap(tag, &o));
+        }
+        if s.kind == MediaType::Subtitle {
+            if s.codec != CodecId::MovText {
+                return fail(format!("{} can't be kept in MP4", s.codec.name()));
+            }
+            o.extend_from_slice(&[0, 0, 0, 0, 1, 0xff, 0, 0, 0, 0]);
+            o.extend_from_slice(&[0; 8]);
+            o.extend_from_slice(&[0, 0, 0, 0, 0, 1, 0, 18, 255, 255, 255, 255]);
+            o.extend_from_slice(&wrap(b"ftab", &[0, 1, 0, 1, 5, b'S', b'e', b'r', b'i', b'f']));
+            return Ok(wrap(b"tx3g", &o));
+        }
+        let pcm = s.codec.is_pcm();
+        let bits = if pcm { s.codec.pcm_bits() } else { 16 };
+        let (tag, extra): (&[u8; 4], Vec<u8>) = match s.codec {
+            CodecId::Aac => {
+                if s.extradata.is_empty() {
+                    return fail("AAC in MP4 needs its configuration".to_string());
+                }
+                (b"mp4a", elementary(0x40, true, s, id))
+            }
+            CodecId::Mp3 => (b"mp4a", elementary(if s.sample_rate < 32000 { 0x69 } else { 0x6b }, true, s, id)),
+            CodecId::Flac if s.extradata.len() >= 34 => {
+                let mut b = vec![0x80, 0, 0, 34];
+                b.extend_from_slice(&s.extradata[..34]);
+                (b"fLaC", full(b"dfLa", 0, 0, &b))
+            }
+            CodecId::PcmAlaw => (b"alaw", Vec::new()),
+            CodecId::PcmMulaw => (b"ulaw", Vec::new()),
+            CodecId::PcmS16le if quicktime => (b"sowt", Vec::new()),
+            CodecId::PcmS16be if quicktime => (b"twos", Vec::new()),
+            c if pcm && quicktime => {
+                let little = match c {
+                    CodecId::PcmS24le | CodecId::PcmS32le | CodecId::PcmF32le | CodecId::PcmF64le => true,
+                    _ => false,
+                };
+                let tag = match c {
+                    CodecId::PcmU8 => b"raw ",
+                    CodecId::PcmS8 => b"twos",
+                    CodecId::PcmS24le | CodecId::PcmS24be => b"in24",
+                    CodecId::PcmS32le | CodecId::PcmS32be => b"in32",
+                    CodecId::PcmF32le | CodecId::PcmF32be => b"fl32",
+                    _ => b"fl64",
+                };
+                let mut w = Vec::new();
+                if little {
+                    w = wrap(b"wave", &join(&[wrap(b"frma", tag), wrap(b"enda", &[0, 1]), vec![0, 0, 0, 8, 0, 0, 0, 0]]));
+                }
+                (tag, w)
+            }
+            c if pcm && bits > 8 => {
+                let float = c == CodecId::PcmF32le || c == CodecId::PcmF32be || c == CodecId::PcmF64le || c == CodecId::PcmF64be;
+                let little = match c {
+                    CodecId::PcmS16le | CodecId::PcmS24le | CodecId::PcmS32le | CodecId::PcmF32le | CodecId::PcmF64le => 1,
+                    _ => 0,
+                };
+                (if float { b"fpcm" } else { b"ipcm" }, full(b"pcmC", 0, 0, &[little, bits as u8]))
+            }
+            c => return fail(format!("{} can't be kept in MP4", c.name())),
+        };
+        let wide = quicktime && pcm && bits > 16;
+        put_be16(&mut o, if wide { 1 } else { 0 });
+        o.resize(16, 0);
+        put_be16(&mut o, s.channels as u32);
+        put_be16(&mut o, if quicktime && bits > 16 { 16 } else { bits });
+        put_be32(&mut o, 0);
+        put_be32(&mut o, if s.sample_rate < 65536 { s.sample_rate << 16 } else { 0 });
+        if wide {
+            put_be32(&mut o, 1);
+            put_be32(&mut o, bits / 8);
+            put_be32(&mut o, bits / 8 * s.channels as u32);
+            put_be32(&mut o, 2);
+        }
+        o.extend_from_slice(&extra);
+        Ok(wrap(tag, &o))
+    }
+
+    /// The tables that say where the samples are and when they are due. `moved` is added to every place.
+    fn tables(&self, quicktime: bool, id: u32, moved: u64, empty: bool) -> Result<Vec<u8>> {
+        let mut stsd = Vec::new();
+        put_be32(&mut stsd, 1);
+        stsd.extend_from_slice(&self.description(quicktime, id)?);
+        let mut list = vec![full(b"stsd", 0, 0, &stsd)];
+        let none: Vec<Sample> = Vec::new();
+        let samples = if empty { &none } else { &self.samples };
+        let n = samples.len();
+
+        let mut runs: Vec<(u32, u32)> = Vec::new();
+        if self.unit > 0 {
+            let mut all = 0u32;
+            for s in samples {
+                all += s.size / self.unit as u32;
+            }
+            if all > 0 {
+                runs.push((all, 1));
+            }
+        } else {
+            for i in 0..n {
+                let d = if i + 1 < n { samples[i + 1].dts - samples[i].dts } else { self.last_duration };
+                let d = if d < 0 { 0 } else { d as u32 };
+                match runs.last_mut() {
+                    Some(r) if r.1 == d => r.0 += 1,
+                    _ => runs.push((1, d)),
+                }
+            }
+        }
+        list.push(table(b"stts", 0, &runs));
+
+        let mut keys = Vec::new();
+        for (i, s) in samples.iter().enumerate() {
+            if s.key {
+                keys.push(i as u32 + 1);
+            }
+        }
+        if self.info.kind == MediaType::Video && keys.len() < n {
+            let mut b = Vec::new();
+            put_be32(&mut b, keys.len() as u32);
+            for k in &keys {
+                put_be32(&mut b, *k);
+            }
+            list.push(full(b"stss", 0, 0, &b));
+        }
+        if samples.iter().any(|s| s.later != 0) {
+            let mut runs: Vec<(u32, u32)> = Vec::new();
+            let mut below = false;
+            for s in samples {
+                below |= s.later < 0;
+                match runs.last_mut() {
+                    Some(r) if r.1 == s.later as u32 => r.0 += 1,
+                    _ => runs.push((1, s.later as u32)),
+                }
+            }
+            list.push(table(b"ctts", if below { 1 } else { 0 }, &runs));
+        }
+
+        let mut chunks: Vec<(u32, u32)> = Vec::new();
+        let mut places: Vec<u64> = Vec::new();
+        for s in samples {
+            let k = if self.unit > 0 { s.size / self.unit as u32 } else { 1 };
+            match chunks.last_mut() {
+                Some(c) if !s.new_chunk => c.1 += k,
+                _ => {
+                    places.push(s.offset + moved);
+                    chunks.push((places.len() as u32, k));
+                }
+            }
+        }
+        let mut b = Vec::new();
+        let mut count = 0;
+        let mut same = 0;
+        for (first, k) in &chunks {
+            if *k != same {
+                put_be32(&mut b, *first);
+                put_be32(&mut b, *k);
+                put_be32(&mut b, 1);
+                same = *k;
+                count += 1;
+            }
+        }
+        let mut stsc = Vec::new();
+        put_be32(&mut stsc, count);
+        stsc.extend_from_slice(&b);
+        list.push(full(b"stsc", 0, 0, &stsc));
+
+        let mut b = Vec::new();
+        if self.unit > 0 {
+            put_be32(&mut b, self.unit as u32);
+            put_be32(&mut b, if runs.is_empty() { 0 } else { runs[0].0 });
+        } else {
+            let equal = n > 0 && samples.iter().all(|s| s.size == samples[0].size);
+            put_be32(&mut b, if equal { samples[0].size } else { 0 });
+            put_be32(&mut b, n as u32);
+            if !equal {
+                for s in samples {
+                    put_be32(&mut b, s.size);
+                }
+            }
+        }
+        list.push(full(b"stsz", 0, 0, &b));
+
+        let mut b = Vec::new();
+        put_be32(&mut b, places.len() as u32);
+        let far = places.iter().any(|p| *p > u32::MAX as u64);
+        for p in &places {
+            if far {
+                put_be64(&mut b, *p);
+            } else {
+                put_be32(&mut b, *p as u32);
+            }
+        }
+        list.push(full(if far { b"co64" } else { b"stco" }, 0, 0, &b));
+        Ok(wrap(b"stbl", &join(&list)))
+    }
+
+    fn write(&self, quicktime: bool, id: u32, moved: u64, empty: bool) -> Result<Vec<u8>> {
+        let s = &self.info;
+        let video = s.kind == MediaType::Video;
+        let audio = s.kind == MediaType::Audio;
+        let length = if empty { 0 } else { self.movie_length() };
+        let mut o = Vec::new();
+        put_be32(&mut o, 0);
+        put_be32(&mut o, 0);
+        put_be32(&mut o, id);
+        put_be32(&mut o, 0);
+        put_be32(&mut o, length as u32);
+        o.extend_from_slice(&[0; 10]);
+        put_be16(&mut o, if audio { 1 } else { 0 });
+        put_be16(&mut o, if audio { 0x100 } else { 0 });
+        put_be16(&mut o, 0);
+        put_matrix(&mut o, s.rotation);
+        let shape = if s.sar.is_valid() { s.sar.to_f64() } else { 1.0 };
+        put_be32(&mut o, if video { (s.width as f64 * shape * 65536.0) as u32 } else { 0 });
+        put_be32(&mut o, if video { (s.height as u32) << 16 } else { 0 });
+        let mut list = vec![full(b"tkhd", 0, if s.is_default { 3 } else { 2 }, &o)];
+
+        // The movie starts at 0. What lies before that is skipped, and a later start needs a pause.
+        let (from, to) = self.shown();
+        if !empty && !self.samples.is_empty() {
+            let mut edits: Vec<(i64, i64)> = Vec::new();
+            let mut start = 0;
+            if from > 0 {
+                start = from;
+                edits.push((rescale(from, s.time_base, SCALE), -1));
+            }
+            edits.push((rescale_with(to - start, s.time_base, SCALE, Rounding::Up), start - self.samples[0].dts));
+            let mut o = Vec::new();
+            put_be32(&mut o, edits.len() as u32);
+            for (d, m) in &edits {
+                put_be32(&mut o, *d as u32);
+                put_be32(&mut o, *m as i32 as u32);
+                put_be32(&mut o, 0x10000);
+            }
+            list.push(wrap(b"edts", &full(b"elst", 0, 0, &o)));
+        }
+
+        let mut o = Vec::new();
+        put_be32(&mut o, 0);
+        put_be32(&mut o, 0);
+        put_be32(&mut o, s.time_base.den as u32);
+        put_be32(&mut o, if empty { 0 } else { self.length() as u32 });
+        let code = s.metadata.get("language").unwrap_or("und").as_bytes();
+        let mut packed = 0u32;
+        for k in 0..3 {
+            let c = if code.len() == 3 { code[k] } else { b"und"[k] };
+            packed = packed << 5 | (c as u32 & 31);
+        }
+        put_be16(&mut o, packed);
+        put_be16(&mut o, 0);
+        let mut mdia = vec![full(b"mdhd", 0, 0, &o)];
+
+        let (kind, name): (&[u8; 4], &str) = if video {
+            (b"vide", "VideoHandler")
+        } else if audio {
+            (b"soun", "SoundHandler")
+        } else {
+            (b"sbtl", "SubtitleHandler")
+        };
+        let mut o = Vec::new();
+        o.extend_from_slice(if quicktime { b"mhlr" } else { &[0; 4] });
+        o.extend_from_slice(kind);
+        o.extend_from_slice(&[0; 12]);
+        let name = s.metadata.get("handler_name").unwrap_or(name);
+        if quicktime {
+            o.push(name.len() as u8);
+            o.extend_from_slice(name.as_bytes());
+        } else {
+            o.extend_from_slice(name.as_bytes());
+            o.push(0);
+        }
+        mdia.push(full(b"hdlr", 0, 0, &o));
+
+        let head = if video {
+            full(b"vmhd", 0, 1, &[0; 8])
+        } else if audio {
+            full(b"smhd", 0, 0, &[0; 4])
+        } else {
+            full(b"nmhd", 0, 0, &[])
+        };
+        let mut dref = Vec::new();
+        put_be32(&mut dref, 1);
+        dref.extend_from_slice(&full(b"url ", 0, 1, &[]));
+        let mut minf = vec![head];
+        if quicktime {
+            let mut o = b"dhlrurl ".to_vec();
+            o.extend_from_slice(&[0; 12]);
+            o.push(11);
+            o.extend_from_slice(b"DataHandler");
+            minf.push(full(b"hdlr", 0, 0, &o));
+        }
+        minf.push(wrap(b"dinf", &full(b"dref", 0, 0, &dref)));
+        minf.push(self.tables(quicktime, id, moved, empty)?);
+        mdia.push(wrap(b"minf", &join(&minf)));
+        list.push(wrap(b"mdia", &join(&mdia)));
+        Ok(wrap(b"trak", &join(&list)))
+    }
+}
+
+fn table(kind: &[u8; 4], version: u32, runs: &[(u32, u32)]) -> Vec<u8> {
+    let mut b = Vec::new();
+    put_be32(&mut b, runs.len() as u32);
+    for (n, v) in runs {
+        put_be32(&mut b, *n);
+        put_be32(&mut b, *v);
+    }
+    full(kind, version, 0, &b)
+}
+
+fn tags(m: &Dict) -> Vec<u8> {
+    let mut list = Vec::new();
+    for (k, v) in &m.items {
+        let data = |kind: u32, body: &[u8]| {
+            let mut d = Vec::new();
+            put_be32(&mut d, kind);
+            put_be32(&mut d, 0);
+            d.extend_from_slice(body);
+            wrap(b"data", &d)
+        };
+        if let Some(tag) = tag_for(k) {
+            list.push(wrap(&tag, &data(1, v.as_bytes())));
+        } else if k.eq_ignore_ascii_case("track") || k.eq_ignore_ascii_case("disc") {
+            let mut n = [0u32; 2];
+            for (i, p) in v.split('/').take(2).enumerate() {
+                n[i] = p.trim().parse::<u32>().unwrap_or(0) & 0xffff;
+            }
+            let mut b = Vec::new();
+            for x in [0, n[0], n[1]] {
+                put_be16(&mut b, x);
+            }
+            let track = k.eq_ignore_ascii_case("track");
+            if track {
+                put_be16(&mut b, 0);
+            }
+            list.push(wrap(if track { b"trkn" } else { b"disk" }, &data(0, &b)));
+        }
+    }
+    if list.is_empty() {
+        return Vec::new();
+    }
+    let mut h = vec![0u8; 4];
+    h.extend_from_slice(b"mdirappl");
+    h.extend_from_slice(&[0; 9]);
+    let body = join(&[full(b"hdlr", 0, 0, &h), wrap(b"ilst", &join(&list))]);
+    wrap(b"udta", &full(b"meta", 0, 0, &body))
+}
+
+impl MovMuxer {
+    pub fn new(mut sink: Sink, quicktime: bool, options: &Dict) -> MovMuxer {
+        let flags = options.get("movflags").unwrap_or("").to_string();
+        let has = |name: &str| flags.split('+').any(|f| f == name);
+        let fragments = has("frag_keyframe") || has("empty_moov") || has("dash") || has("cmaf");
+        let faststart = has("faststart") && !fragments;
+        if faststart || !fragments && !sink.can_seek() {
+            sink.hold();
+        }
+        MovMuxer {
+            sink,
+            quicktime,
+            faststart,
+            fragments,
+            tracks: Vec::new(),
+            metadata: Dict::new(),
+            mdat: 0,
+            last: usize::MAX,
+            sequence: 1,
+        }
+    }
+
+    fn movie(&self, moved: u64, empty: bool) -> Result<Vec<u8>> {
+        let mut longest = 0;
+        for t in &self.tracks {
+            let n = if empty { 0 } else { t.movie_length() };
+            longest = if n > longest { n } else { longest };
+        }
+        let mut o = Vec::new();
+        put_be32(&mut o, 0);
+        put_be32(&mut o, 0);
+        put_be32(&mut o, 1000);
+        put_be32(&mut o, longest as u32);
+        put_be32(&mut o, 0x10000);
+        put_be16(&mut o, 0x100);
+        o.extend_from_slice(&[0; 10]);
+        put_matrix(&mut o, 0);
+        o.extend_from_slice(&[0; 24]);
+        put_be32(&mut o, self.tracks.len() as u32 + 1);
+        let mut list = vec![full(b"mvhd", 0, 0, &o)];
+        for (i, t) in self.tracks.iter().enumerate() {
+            list.push(t.write(self.quicktime, i as u32 + 1, moved, empty)?);
+        }
+        if empty {
+            let mut x = Vec::new();
+            for i in 0..self.tracks.len() {
+                let mut o = Vec::new();
+                for v in [i as u32 + 1, 1, 0, 0, 0] {
+                    put_be32(&mut o, v);
+                }
+                x.push(full(b"trex", 0, 0, &o));
+            }
+            list.push(wrap(b"mvex", &join(&x)));
+        }
+        list.push(tags(&self.metadata));
+        Ok(wrap(b"moov", &join(&list)))
+    }
+
+    /// Writes what waits as one fragment.
+    fn fragment(&mut self) -> Result<()> {
+        let mut o = Vec::new();
+        put_be32(&mut o, self.sequence);
+        let mut moof = full(b"mfhd", 0, 0, &o);
+        let mut fixes = Vec::new();
+        let mut place = 8usize;
+        for (i, t) in self.tracks.iter().enumerate() {
+            let list = &t.samples[t.sent..];
+            if list.is_empty() {
+                continue;
+            }
+            let mut o = Vec::new();
+            put_be32(&mut o, i as u32 + 1);
+            let tfhd = full(b"tfhd", 0, 0x20000, &o);
+            let mut o = Vec::new();
+            put_be64(&mut o, (list[0].dts - t.first) as u64);
+            let tfdt = full(b"tfdt", 1, 0, &o);
+            let mut o = Vec::new();
+            put_be32(&mut o, list.len() as u32);
+            put_be32(&mut o, 0);
+            for (k, s) in list.iter().enumerate() {
+                let d = if k + 1 < list.len() { list[k + 1].dts - s.dts } else { t.last_duration };
+                put_be32(&mut o, d as u32);
+                put_be32(&mut o, s.size);
+                put_be32(&mut o, if s.key { 0x0200_0000 } else { 0x0101_0000 });
+                // Without an edit list, the start before 0 is taken off here.
+                put_be32(&mut o, (s.later as i64 + if t.first < 0 && t.info.kind == MediaType::Video { t.first } else { 0 }) as i32 as u32);
+            }
+            let trun = full(b"trun", 1, 0xf01, &o);
+            // The place of the data is known once the whole box is.
+            fixes.push((moof.len() + 8 + 8 + tfhd.len() + tfdt.len() + 16, place));
+            place += t.waiting.len();
+            moof.extend_from_slice(&wrap(b"traf", &join(&[tfhd, tfdt, trun])));
+        }
+        if fixes.is_empty() {
+            return Ok(());
+        }
+        let mut moof = wrap(b"moof", &moof);
+        let n = moof.len();
+        for (at, place) in fixes {
+            set_be32(&mut moof, at, (n + place) as u32);
+        }
+        self.sink.write(&moof)?;
+        let mut h = Vec::new();
+        put_be32(&mut h, place as u32);
+        h.extend_from_slice(b"mdat");
+        self.sink.write(&h)?;
+        for t in &mut self.tracks {
+            let b = std::mem::take(&mut t.waiting);
+            self.sink.write(&b)?;
+            t.sent = t.samples.len();
+        }
+        self.sequence += 1;
+        self.sink.flush()
+    }
+}
+
+impl Muxer for MovMuxer {
+    fn start(&mut self, streams: &mut Vec<StreamInfo>, metadata: &Dict) -> Result<()> {
+        self.metadata = metadata.clone();
+        let mut has_h264 = false;
+        for s in streams.iter_mut() {
+            let mut unit = 0;
+            match s.kind {
+                MediaType::Audio => {
+                    s.time_base = Rational::new(1, s.sample_rate as i64);
+                    if s.codec.is_pcm() {
+                        unit = s.channels * s.codec.pcm_bits() as usize / 8;
+                    }
+                }
+                _ => {
+                    let mut den = s.time_base.den;
+                    while den < 10000 {
+                        den *= 2;
+                    }
+                    s.time_base = Rational::new(1, den);
+                }
+            }
+            has_h264 |= s.codec == CodecId::H264;
+            let t = Track { info: s.clone(), samples: Vec::new(), unit, last_duration: 0, first: 0, waiting: Vec::new(), sent: 0 };
+            // What can't be described should fail now, and not after an hour's work.
+            t.description(self.quicktime, 1)?;
+            self.tracks.push(t);
+        }
+        let mut o = Vec::new();
+        if self.quicktime {
+            o.extend_from_slice(b"qt  ");
+            put_be32(&mut o, 512);
+            o.extend_from_slice(b"qt  ");
+        } else {
+            o.extend_from_slice(if self.fragments { b"iso5" } else { b"isom" });
+            put_be32(&mut o, 512);
+            o.extend_from_slice(if self.fragments { b"iso5iso6" } else { b"isomiso2" });
+            if has_h264 && !self.fragments {
+                o.extend_from_slice(b"avc1");
+            }
+            o.extend_from_slice(b"mp41");
+        }
+        self.sink.write(&wrap(b"ftyp", &o))?;
+        if self.fragments {
+            let moov = self.movie(0, true)?;
+            return self.sink.write(&moov);
+        }
+        // The empty box leaves room for a longer size.
+        self.sink.write(&wrap(b"free", &[]))?;
+        self.mdat = self.sink.pos();
+        self.sink.write(&[0, 0, 0, 0, b'm', b'd', b'a', b't'])
+    }
+
+    fn put(&mut self, p: &Packet) -> Result<()> {
+        let i = p.stream;
+        let mut bytes: Option<Vec<u8>> = None;
+        if self.tracks[i].info.codec == CodecId::H264 && !nal::is_avcc(&self.tracks[i].info.extradata) {
+            bytes = Some(nal::to_lengths(&p.bytes));
+        }
+        let body: &[u8] = match &bytes {
+            Some(b) => b,
+            None if self.tracks[i].info.codec == CodecId::Aac => aacconf::without_adts(&p.bytes),
+            None => &p.bytes,
+        };
+        if body.is_empty() {
+            return Ok(());
+        }
+        let dts = if p.dts != NOPTS { p.dts } else { p.pts };
+        if dts == NOPTS {
+            return fail("a packet has no time, which MP4 needs".to_string());
+        }
+        let pts = if p.pts != NOPTS { p.pts } else { dts };
+        if self.fragments && p.key && i == 0 && self.tracks[0].samples.len() > self.tracks[0].sent {
+            let t = &self.tracks[0];
+            let old = t.samples[t.sent].dts;
+            // Sound alone has nothing but keys, so its fragments go by time.
+            if t.info.kind == MediaType::Video || dts - old >= t.info.time_base.den {
+                self.fragment()?;
+            }
+        }
+        let offset = self.sink.pos();
+        let sample = Sample {
+            offset,
+            size: body.len() as u32,
+            dts,
+            later: (pts - dts) as i32,
+            key: p.key,
+            new_chunk: self.last != i,
+        };
+        let t = &mut self.tracks[i];
+        if t.samples.is_empty() {
+            t.first = dts;
+        }
+        if p.duration > 0 {
+            t.last_duration = p.duration;
+        } else if let Some(s) = t.samples.last() {
+            t.last_duration = dts - s.dts;
+        }
+        if t.unit > 0 {
+            t.last_duration = (body.len() / t.unit) as i64;
+        }
+        t.samples.push(sample);
+        self.last = i;
+        if self.fragments {
+            t.waiting.extend_from_slice(body);
+            return Ok(());
+        }
+        self.sink.write(body)
+    }
+
+    fn end(&mut self, streams: &[StreamInfo]) -> Result<()> {
+        if self.fragments {
+            self.fragment()?;
+            return self.sink.finish();
+        }
+        for (i, s) in streams.iter().enumerate() {
+            if i < self.tracks.len() && !s.extradata.is_empty() {
+                self.tracks[i].info.extradata = s.extradata.clone();
+            }
+        }
+        for t in &mut self.tracks {
+            if t.info.bit_rate == 0 && t.length() > 0 {
+                let mut n = 0i128;
+                for s in &t.samples {
+                    n += s.size as i128;
+                }
+                t.info.bit_rate = (n * 8 * t.info.time_base.den as i128 / t.length() as i128) as i64;
+            }
+        }
+        let size = self.sink.pos() - self.mdat;
+        if size <= u32::MAX as u64 {
+            self.sink.patch(self.mdat, &(size as u32).to_be_bytes())?;
+        } else {
+            let mut h = vec![0, 0, 0, 1, b'm', b'd', b'a', b't'];
+            put_be64(&mut h, size + 8);
+            self.sink.patch(self.mdat - 8, &h)?;
+        }
+        if self.faststart {
+            // The tables grow only when places stop fitting in 32 bits, so the second try is right.
+            let mut n = self.movie(0, false)?.len() as u64;
+            n = self.movie(n, false)?.len() as u64;
+            let moov = self.movie(n, false)?;
+            self.sink.insert(self.mdat - 8, &moov)?;
+        } else {
+            let moov = self.movie(0, false)?;
+            self.sink.write(&moov)?;
+        }
+        self.sink.finish()
+    }
+
+    fn size(&self) -> u64 {
+        self.sink.pos()
+    }
+}

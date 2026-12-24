@@ -1,0 +1,317 @@
+//! Writes MPEG transport streams.
+
+use crate::format::Muxer;
+use crate::mpafile::with_adts;
+use avcodec::aacconf::{self, AacConfig};
+use avcodec::nal::{self, AvcConfig};
+use avutil::bytes::{put_be16, put_be32};
+use avutil::checksum::ForwardCrc;
+use avutil::dict::Dict;
+use avutil::error::{fail, Result};
+use avutil::frame::Packet;
+use avutil::io::Sink;
+use avutil::rational::{Rational, NOPTS};
+use avutil::stream::{CodecId, MediaType, StreamInfo};
+
+const LEN: usize = 188;
+const MAP_PID: u32 = 0x1000;
+const FIRST_PID: u32 = 0x100;
+/// Everything is shown this much later, so that the clock can start before the first picture.
+const DELAY: i64 = 126_000;
+/// How far the clock runs behind the times.
+const LEAD: i64 = 63_000;
+/// Sound is collected into units of about this many bytes.
+const SOUND_UNIT: usize = 2930;
+/// The tables are repeated after this many ticks of the clock.
+const TABLES_EVERY: i64 = 9000;
+
+struct Track {
+    info: StreamInfo,
+    kind: u8,
+    counter: u8,
+    avc: Option<AvcConfig>,
+    aac: Option<AacConfig>,
+    waiting: Vec<u8>,
+    wait_pts: i64,
+    wait_dts: i64,
+}
+
+pub struct TsMuxer {
+    sink: Sink,
+    crc: ForwardCrc,
+    tracks: Vec<Track>,
+    metadata: Dict,
+    clock: usize,
+    counters: [u8; 3],
+    last_tables: i64,
+    last_clock: i64,
+}
+
+impl TsMuxer {
+    pub fn new(sink: Sink) -> TsMuxer {
+        TsMuxer {
+            sink,
+            crc: ForwardCrc::crc32(),
+            tracks: Vec::new(),
+            metadata: Dict::new(),
+            clock: 0,
+            counters: [0; 3],
+            last_tables: NOPTS,
+            last_clock: NOPTS,
+        }
+    }
+
+    fn section(&mut self, which: usize, pid: u32, table: u32, number: u32, body: &[u8]) -> Result<()> {
+        let mut s = vec![table as u8];
+        put_be16(&mut s, if table == 0x42 { 0xf000 } else { 0xb000 } | (body.len() + 9) as u32);
+        put_be16(&mut s, number);
+        s.extend_from_slice(&[0xc1, 0, 0]);
+        s.extend_from_slice(body);
+        let c = self.crc.run(0xffff_ffff, &s);
+        put_be32(&mut s, c);
+        let mut b = vec![0x47, 0x40 | (pid >> 8) as u8, (pid & 255) as u8, 0x10 | self.counters[which], 0];
+        self.counters[which] = (self.counters[which] + 1) & 15;
+        b.extend_from_slice(&s);
+        if b.len() > LEN {
+            return fail("too many streams for the program's table".to_string());
+        }
+        b.resize(LEN, 0xff);
+        self.sink.write(&b)
+    }
+
+    fn tables(&mut self) -> Result<()> {
+        let mut service = vec![0xff, 0x01, 0xff, 0, 1, 0xfc];
+        let name = self.metadata.get("service_name").unwrap_or("Service01").to_string();
+        let maker = self.metadata.get("service_provider").unwrap_or("rattle-ffmpeg").to_string();
+        let name = &name.as_bytes()[..name.len().min(60)];
+        let maker = &maker.as_bytes()[..maker.len().min(60)];
+        let n = 3 + name.len() + maker.len();
+        put_be16(&mut service, 0x8000 | (n + 2) as u32);
+        service.extend_from_slice(&[0x48, n as u8, 1, maker.len() as u8]);
+        service.extend_from_slice(maker);
+        service.push(name.len() as u8);
+        service.extend_from_slice(name);
+        // The first two bytes are the network, and `section` has no place for what comes after them.
+        self.section(0, 0x11, 0x42, 1, &service)?;
+
+        let mut b = Vec::new();
+        put_be16(&mut b, 1);
+        put_be16(&mut b, 0xe000 | MAP_PID);
+        self.section(1, 0, 0, 1, &b)?;
+
+        let mut b = Vec::new();
+        put_be16(&mut b, 0xe000 | (FIRST_PID + self.clock as u32));
+        put_be16(&mut b, 0xf000);
+        for (i, t) in self.tracks.iter().enumerate() {
+            b.push(t.kind);
+            put_be16(&mut b, 0xe000 | (FIRST_PID + i as u32));
+            let mut d = Vec::new();
+            if let Some(l) = t.info.metadata.get("language") {
+                if l.len() == 3 {
+                    d.extend_from_slice(&[10, 4]);
+                    d.extend_from_slice(l.as_bytes());
+                    d.push(0);
+                }
+            }
+            if t.info.codec == CodecId::Hevc {
+                d.extend_from_slice(b"\x05\x04HEVC");
+            }
+            put_be16(&mut b, 0xf000 | d.len() as u32);
+            b.extend_from_slice(&d);
+        }
+        self.section(2, MAP_PID, 2, 1, &b)
+    }
+
+    /// Cuts a unit into transport packets.
+    fn unit(&mut self, i: usize, body: &[u8], pts: i64, dts: i64, key: bool) -> Result<()> {
+        let now = dts + DELAY - LEAD;
+        if self.last_tables == NOPTS || now - self.last_tables >= TABLES_EVERY || key && self.tracks[i].info.kind == MediaType::Video {
+            self.tables()?;
+            self.last_tables = now;
+        }
+        let video = self.tracks[i].info.kind == MediaType::Video;
+        let (pts, dts) = (pts + DELAY, dts + DELAY);
+        let mut h = vec![0, 0, 1, if video { 0xe0 } else { 0xc0 }];
+        if self.tracks[i].info.codec == CodecId::Ac3 {
+            h[3] = 0xbd;
+        }
+        let both = pts != dts;
+        let n = if both { 10 } else { 5 };
+        let total = body.len() + 3 + n;
+        put_be16(&mut h, if video || total > 0xffff { 0 } else { total as u32 });
+        h.extend_from_slice(&[0x84, if both { 0xc0 } else { 0x80 }, n as u8]);
+        put_stamp(&mut h, if both { 3 } else { 2 }, pts);
+        if both {
+            put_stamp(&mut h, 1, dts);
+        }
+        h.extend_from_slice(body);
+
+        let pid = FIRST_PID + i as u32;
+        let mut at = 0;
+        while at < h.len() {
+            let mut b = vec![0x47, if at == 0 { 0x40 } else { 0 } | (pid >> 8) as u8, (pid & 255) as u8, 0x10 | self.tracks[i].counter];
+            self.tracks[i].counter = (self.tracks[i].counter + 1) & 15;
+            let mut field: Vec<u8> = Vec::new();
+            let mut flags = 0u8;
+            if at == 0 {
+                if key && video || i == self.clock && !video {
+                    flags |= 0x40;
+                }
+                if i == self.clock && (self.last_clock == NOPTS || now - self.last_clock >= 1800 || key) {
+                    flags |= 0x10;
+                    self.last_clock = now;
+                    let base = now & ((1i64 << 33) - 1);
+                    field.extend_from_slice(&[
+                        (base >> 25) as u8,
+                        (base >> 17 & 255) as u8,
+                        (base >> 9 & 255) as u8,
+                        (base >> 1 & 255) as u8,
+                        (base << 7 & 0x80) as u8 | 0x7e,
+                        0,
+                    ]);
+                }
+            }
+            let mut extra = if flags != 0 { 2 + field.len() } else { 0 };
+            let left = h.len() - at;
+            if left < LEN - 4 - extra {
+                // The last packet is filled up in front.
+                extra = LEN - 4 - left;
+            }
+            if extra > 0 {
+                b[3] |= 0x20;
+                b.push(extra as u8 - 1);
+                if extra > 1 {
+                    b.push(flags);
+                    b.extend_from_slice(&field);
+                    b.resize(4 + extra, 0xff);
+                }
+            }
+            let take = LEN - b.len();
+            b.extend_from_slice(&h[at..at + take]);
+            at += take;
+            self.sink.write(&b)?;
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self, i: usize) -> Result<()> {
+        if self.tracks[i].waiting.is_empty() {
+            return Ok(());
+        }
+        let b = std::mem::take(&mut self.tracks[i].waiting);
+        let (pts, dts) = (self.tracks[i].wait_pts, self.tracks[i].wait_dts);
+        self.unit(i, &b, pts, dts, false)
+    }
+}
+
+fn put_stamp(o: &mut Vec<u8>, mark: u8, t: i64) {
+    o.push(mark << 4 | (t >> 29 & 14) as u8 | 1);
+    put_be16(o, (t >> 14 & 0xfffe) as u32 | 1);
+    put_be16(o, (t << 1 & 0xfffe) as u32 | 1);
+}
+
+/// Makes a unit start with a delimiter, and with the parameter sets if it is a key.
+fn complete(b: &[u8], extra: &[u8], key: bool) -> Vec<u8> {
+    let units = nal::split(b);
+    let mut has_sets = false;
+    let mut has_mark = false;
+    for (s, _) in &units {
+        has_sets |= b[*s] & 31 == 7;
+        has_mark |= b[*s] & 31 == 9;
+    }
+    let mut o = Vec::with_capacity(b.len() + 64);
+    if !has_mark {
+        o.extend_from_slice(&[0, 0, 0, 1, 9, 0xf0]);
+    }
+    if key && !has_sets {
+        o.extend_from_slice(extra);
+    }
+    o.extend_from_slice(b);
+    o
+}
+
+impl Muxer for TsMuxer {
+    fn start(&mut self, streams: &mut Vec<StreamInfo>, metadata: &Dict) -> Result<()> {
+        self.metadata = metadata.clone();
+        for (i, s) in streams.iter_mut().enumerate() {
+            let kind = match s.codec {
+                CodecId::H264 => 0x1b,
+                CodecId::Hevc => 0x24,
+                CodecId::Mpeg1Video => 1,
+                CodecId::Mpeg2Video => 2,
+                CodecId::Mpeg4 => 0x10,
+                CodecId::Aac => 0x0f,
+                CodecId::Mp3 => if s.sample_rate < 32000 { 4 } else { 3 },
+                CodecId::Ac3 => 0x81,
+                c => return fail(format!("{} can't be kept in a transport stream", c.name())),
+            };
+            s.time_base = Rational::new(1, 90000);
+            if s.kind == MediaType::Video && (self.tracks.is_empty() || self.tracks[self.clock].info.kind != MediaType::Video) {
+                self.clock = i;
+            }
+            let avc = if s.codec == CodecId::H264 { nal::read_avcc(&s.extradata) } else { None };
+            let aac = if s.codec == CodecId::Aac { aacconf::read_config(&s.extradata) } else { None };
+            self.tracks.push(Track {
+                info: s.clone(),
+                kind,
+                counter: 0,
+                avc,
+                aac,
+                waiting: Vec::new(),
+                wait_pts: NOPTS,
+                wait_dts: NOPTS,
+            });
+        }
+        Ok(())
+    }
+
+    fn put(&mut self, p: &Packet) -> Result<()> {
+        let i = p.stream;
+        let dts = if p.dts != NOPTS { p.dts } else { p.pts };
+        if dts == NOPTS {
+            return fail("a packet has no time, which a transport stream needs".to_string());
+        }
+        let pts = if p.pts != NOPTS { p.pts } else { dts };
+        let t = &mut self.tracks[i];
+        if t.info.kind == MediaType::Video {
+            let mut b = p.bytes.clone();
+            if t.info.codec == CodecId::H264 {
+                let extra = match &t.avc {
+                    Some(c) => {
+                        b = nal::to_start_codes(&p.bytes, c);
+                        Vec::new()
+                    }
+                    None => t.info.extradata.clone(),
+                };
+                b = complete(&b, &extra, p.key);
+            }
+            return self.unit(i, &b, pts, dts, p.key);
+        }
+        let made = if t.info.codec == CodecId::Aac { with_adts(&t.aac, &p.bytes) } else { None };
+        let b: &[u8] = match &made {
+            Some(b) => b,
+            None => &p.bytes,
+        };
+        if !t.waiting.is_empty() && (t.waiting.len() + b.len() > SOUND_UNIT || dts - t.wait_dts > LEAD / 2) {
+            self.flush(i)?;
+        }
+        let t = &mut self.tracks[i];
+        if t.waiting.is_empty() {
+            t.wait_pts = pts;
+            t.wait_dts = dts;
+        }
+        t.waiting.extend_from_slice(b);
+        Ok(())
+    }
+
+    fn end(&mut self, _streams: &[StreamInfo]) -> Result<()> {
+        for i in 0..self.tracks.len() {
+            self.flush(i)?;
+        }
+        self.sink.finish()
+    }
+
+    fn size(&self) -> u64 {
+        self.sink.pos()
+    }
+}

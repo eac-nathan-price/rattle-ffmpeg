@@ -632,7 +632,13 @@ impl Job {
             }
         }
         self.may_write(&g.url, format)?;
-        let muxer = match open_output(&g.url, format.name, &options) {
+        // Some formats share an entry, but differ a little in the file.
+        let name = match g.get("f") {
+            Some("mov") => "mov",
+            Some("webm") => "webm",
+            _ => format.name,
+        };
+        let muxer = match open_output(&g.url, name, &options) {
             Ok(m) => m,
             Err(e) => return Err(e.context(&format!("Error opening output file {}", g.url))),
         };
@@ -716,7 +722,7 @@ impl Job {
                     | "company_name" | "product_name" | "product_version" => true,
                     _ => false,
                 };
-                if !internal || k == "encoder" && exact && out.format.name == "wav" {
+                if !internal {
                     out.metadata.set(k, v);
                 }
             }
@@ -863,6 +869,8 @@ impl Job {
             Some("passthrough") | Some("0") | Some("drop") => Fit::Passthrough,
             Some("cfr") | Some("1") => Fit::Constant,
             Some("vfr") | Some("2") => Fit::Variable,
+            // A rate that was asked for is kept to, even where it could vary.
+            None | Some("auto") | Some("-1") if o.rate.is_some() => Fit::Constant,
             None | Some("auto") | Some("-1") => match out.format.name {
                 "null" => Fit::Passthrough,
                 "avi" | "gif" | "mp4" | "matroska" | "mpegts" | "framecrc" | "framemd5" | "crc" | "md5" => Fit::Variable,

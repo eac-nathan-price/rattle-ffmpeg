@@ -87,7 +87,8 @@ impl PictureSource {
             n: 0,
             fmt: match pattern {
                 Pattern::Color => PixFmt::Yuv420p,
-                Pattern::SmpteBars | Pattern::Yuv => PixFmt::Yuv444p,
+                Pattern::SmpteBars => PixFmt::Yuv420p,
+                Pattern::Yuv => PixFmt::Yuv444p,
                 Pattern::Test => PixFmt::Rgb24,
                 Pattern::Life => PixFmt::Gray8,
                 _ => PixFmt::Rgba,
@@ -452,7 +453,7 @@ fn smpte_bars(f: &mut VideoFrame) {
     bar(f, BLACK, x, low, t, ph);
     x += t;
     let t = up(rw / 3, sx);
-    for c in [[12, 128, 128], BLACK, [20, 128, 128]] {
+    for c in [[7, 128, 128], BLACK, [24, 128, 128]] {
         bar(f, c, x, low, t, ph);
         x += t;
     }

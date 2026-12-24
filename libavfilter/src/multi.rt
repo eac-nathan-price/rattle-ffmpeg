@@ -57,7 +57,8 @@ impl Overlay {
             format: a.text(&["format"], "yuv420"),
             sync,
             tb: Rational::new(1, 1),
-            n: 0.0,
+            // This filter counts from 1.
+            n: 1.0,
         })
     }
 
@@ -851,8 +852,9 @@ impl<'a> Lookup for Look<'a> {
         let limit = |v: f64, n: usize| {
             if v.is_nan() || v < 0.0 {
                 0.0
-            } else if v > (n - 1) as f64 {
-                (n - 1) as f64
+            } else if n >= 2 && v > (n - 2) as f64 {
+                // Like ffmpeg's, this never reads the last row or column.
+                (n - 2) as f64
             } else {
                 v
             }

@@ -330,7 +330,7 @@ impl Filter for Crop {
             let y = ey.eval(&self.vars);
             let (sx, sy) = v.fmt.chroma_shift();
             let place = |t: f64, most: usize, shift: u32| {
-                let t = if t.is_nan() || t < 0.0 { 0 } else { t as usize };
+                let t = if t.is_nan() || t < 0.0 { 0 } else { t.round_ties_even() as usize };
                 let t = if t > most { most } else { t };
                 t >> shift << shift
             };
@@ -687,19 +687,20 @@ impl Filter for Rotate {
                         let fx = (dx * cos + dy * sin) / kx + (iw as f64 - 1.0) / 2.0;
                         let fy = (-dx * sin + dy * cos) / ky + (ih as f64 - 1.0) / 2.0;
                         let (x0, y0) = (fx.floor(), fy.floor());
-                        if !(x0 >= -1.0 && y0 >= -1.0 && x0 < iw as f64 && y0 < ih as f64) {
+                        if !(x0 >= -1.0 && y0 >= -1.0 && x0 <= iw as f64 && y0 <= ih as f64) {
                             continue;
                         }
                         let (ax, ay) = (fx - x0, fy - y0);
                         let clamp = |v: i64, n: i64| if v < 0 { 0 } else if v >= n { n - 1 } else { v } as usize;
                         let (x0, y0) = (x0 as i64, y0 as i64);
-                        let (xa, xb) = (clamp(x0, iw) * step, clamp(x0 + 1, iw) * step);
-                        let (ya, yb) = (clamp(y0, ih), clamp(y0 + 1, ih));
+                        let (xa, ya) = (clamp(x0, iw), clamp(y0, ih));
+                        let (xb, yb) = (clamp(xa as i64 + 1, iw) * step, clamp(ya as i64 + 1, ih));
+                        let xa = xa * step;
                         for k in 0..step {
                             let value = if self.smooth {
                                 let top = from.at(xa + k, ya) as f64 * (1.0 - ax) + from.at(xb + k, ya) as f64 * ax;
                                 let low = from.at(xa + k, yb) as f64 * (1.0 - ax) + from.at(xb + k, yb) as f64 * ax;
-                                (top * (1.0 - ay) + low * ay + 0.5) as u8
+                                (top * (1.0 - ay) + low * ay) as u8
                             } else {
                                 from.at(xa + k, ya)
                             };

@@ -101,6 +101,8 @@ pub struct OutStream {
     info: Option<StreamInfo>,
     tb: Rational,
     filter_tb: Rational,
+    /// The rate of the pictures that come in, if it's known.
+    filter_rate: Rational,
     next: i64,
     last: Option<VideoFrame>,
     repeats: [usize; 3],
@@ -136,6 +138,7 @@ impl OutStream {
             info: None,
             tb: MICROS,
             filter_tb: MICROS,
+            filter_rate: Rational::new(0, 1),
             next: 0,
             last: None,
             repeats: [0; 3],
@@ -225,6 +228,7 @@ impl OutputFile {
         let o = &mut self.streams[s];
         let mut input = o.trim.setup(format)?;
         o.filter_tb = input.time_base;
+        o.filter_rate = input.frame_rate;
         input.codec = o.codec;
         input.tag = String::new();
         input.extradata = Vec::new();
@@ -345,7 +349,9 @@ impl OutputFile {
                 at += if at < 0.0 { -1.0 } else { 1.0 } / (1i64 << 17) as f64;
             }
             let mut duration = 1.0;
-            if v.duration > 0 {
+            if o.filter_rate.is_valid() {
+                duration = 1.0 / (o.filter_rate.to_f64() * o.tb.to_f64());
+            } else if v.duration > 0 {
                 let d = (v.duration as f64 * o.filter_tb.to_f64() / o.tb.to_f64()).round();
                 if d > 0.0 {
                     duration = d;
@@ -503,7 +509,7 @@ impl OutputFile {
         // Formats that can't have times below zero get everything moved.
         if self.shift.is_none() {
             let negative = match self.format.name {
-                "matroska" | "avi" | "flac" | "gif" => true,
+                "avi" | "flac" | "gif" | "mpegts" => true,
                 _ => false,
             };
             self.shift = Some(if negative && p.dts != NOPTS && p.dts < 0 { -rescale_with(p.dts, tb, MICROS, Rounding::Down) } else { 0 });

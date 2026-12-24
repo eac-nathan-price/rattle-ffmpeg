@@ -677,13 +677,15 @@ impl Filter for Loop {
             Frame::Audio(a) => a.count() as i64,
             _ => 1,
         };
-        if self.times != 0 && !self.done && self.n >= self.start && self.size > 0 {
+        // Pictures are counted from 1 here, and samples from 0.
+        let ahead = if size == 1 { 1 } else { 0 };
+        if self.times != 0 && !self.done && self.n + ahead >= self.start && self.size > 0 {
             self.held.push(frame.clone());
         }
         frame.set_pts(frame.pts() + self.shift);
         out.send(frame);
         self.n += size;
-        if self.n >= self.start + self.size {
+        if self.n + ahead >= self.start + self.size && self.held.len() as i64 * size >= self.size {
             self.repeat(out);
         }
         Ok(())

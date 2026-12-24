@@ -1,0 +1,218 @@
+//! The headers of AAC: the configuration that containers keep, and ADTS.
+
+use avutil::bits::{BitReader, BitWriter};
+use avutil::stream::StreamInfo;
+
+pub const RATES: [u32; 13] = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AacConfig {
+    /// 2 for AAC-LC.
+    pub object: u32,
+    pub rate_index: usize,
+    pub sample_rate: u32,
+    /// The number in the header. 7 stands for eight channels, and 0 for a layout that is described elsewhere.
+    pub layout: u32,
+    pub frame_size: usize,
+    /// The rate with spectral band replication, or 0 without it.
+    pub extended_rate: u32,
+    pub parametric: bool,
+}
+
+impl AacConfig {
+    pub fn channels(&self) -> usize {
+        match self.layout {
+            7 => 8,
+            n => n as usize,
+        }
+    }
+
+    pub fn profile(&self) -> &'static str {
+        if self.parametric {
+            return "HE-AACv2";
+        }
+        if self.extended_rate > 0 {
+            return "HE-AAC";
+        }
+        match self.object {
+            1 => "Main",
+            2 => "LC",
+            3 => "SSR",
+            4 => "LTP",
+            _ => "",
+        }
+    }
+}
+
+pub fn layout_of(channels: usize) -> Option<u32> {
+    match channels {
+        1..=6 => Some(channels as u32),
+        8 => Some(7),
+        _ => None,
+    }
+}
+
+/// The index of a rate, or of the nearest one.
+pub fn rate_index(rate: u32) -> usize {
+    let mut best = 0;
+    for i in 0..RATES.len() {
+        if RATES[i].abs_diff(rate) < RATES[best].abs_diff(rate) {
+            best = i;
+        }
+    }
+    best
+}
+
+fn object(r: &mut BitReader) -> u32 {
+    let n = r.get(5);
+    if n == 31 {
+        32 + r.get(6)
+    } else {
+        n
+    }
+}
+
+fn rate(r: &mut BitReader) -> (usize, u32) {
+    let i = r.get(4) as usize;
+    if i == 15 {
+        let v = r.get(24);
+        (rate_index(v), v)
+    } else if i < RATES.len() {
+        (i, RATES[i])
+    } else {
+        (i, 0)
+    }
+}
+
+/// Reads an AudioSpecificConfig.
+pub fn read_config(b: &[u8]) -> Option<AacConfig> {
+    if b.len() < 2 {
+        return None;
+    }
+    let mut r = BitReader::new(b);
+    let mut kind = object(&mut r);
+    let (index, sample_rate) = rate(&mut r);
+    let layout = r.get(4);
+    let mut c = AacConfig {
+        object: kind,
+        rate_index: index,
+        sample_rate,
+        layout,
+        frame_size: 1024,
+        extended_rate: 0,
+        parametric: false,
+    };
+    if kind == 5 || kind == 29 {
+        c.parametric = kind == 29;
+        c.extended_rate = rate(&mut r).1;
+        kind = object(&mut r);
+        c.object = kind;
+    }
+    if kind != 5 && kind <= 4 {
+        if r.bit() == 1 {
+            c.frame_size = 960;
+        }
+        if r.bit() == 1 {
+            r.skip(14);
+        }
+        r.bit();
+        // The extension may also come after what older decoders read.
+        if layout != 0 && c.extended_rate == 0 && b.len() * 8 >= r.pos + 16 && r.get(11) == 0x2b7 && object(&mut r) == 5 && r.bit() == 1 {
+            c.extended_rate = rate(&mut r).1;
+            if b.len() * 8 >= r.pos + 12 && r.get(11) == 0x548 {
+                c.parametric = r.bit() == 1;
+            }
+        }
+    }
+    if c.sample_rate == 0 {
+        return None;
+    }
+    Some(c)
+}
+
+pub fn write_config(sample_rate: u32, channels: usize) -> Vec<u8> {
+    let mut w = BitWriter::new();
+    w.put(5, 2);
+    let i = rate_index(sample_rate);
+    if RATES[i] == sample_rate {
+        w.put(4, i as u32);
+    } else {
+        w.put(4, 15);
+        w.put(24, sample_rate);
+    }
+    w.put(4, layout_of(channels).unwrap_or(0));
+    w.put(3, 0);
+    w.finish()
+}
+
+/// Fills in what the configuration tells about a stream.
+pub fn describe(extradata: &[u8], info: &mut StreamInfo) -> bool {
+    match read_config(extradata) {
+        Some(c) => {
+            info.sample_rate = c.sample_rate;
+            if c.layout != 0 {
+                info.channels = c.channels();
+            }
+            info.frame_size = c.frame_size;
+            info.profile = c.profile().to_string();
+            true
+        }
+        None => false,
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct AdtsHeader {
+    pub config: AacConfig,
+    pub header_len: usize,
+    /// With the header.
+    pub frame_len: usize,
+    pub blocks: usize,
+}
+
+pub fn read_adts(b: &[u8]) -> Option<AdtsHeader> {
+    if b.len() < 7 || b[0] != 0xff || b[1] & 0xf6 != 0xf0 {
+        return None;
+    }
+    let index = (b[2] >> 2 & 15) as usize;
+    if index >= RATES.len() {
+        return None;
+    }
+    let config = AacConfig {
+        object: (b[2] >> 6) as u32 + 1,
+        rate_index: index,
+        sample_rate: RATES[index],
+        layout: (b[2] as u32 & 1) << 2 | b[3] as u32 >> 6,
+        frame_size: 1024,
+        extended_rate: 0,
+        parametric: false,
+    };
+    let header_len = if b[1] & 1 == 0 { 9 } else { 7 };
+    let frame_len = (b[3] as usize & 3) << 11 | (b[4] as usize) << 3 | b[5] as usize >> 5;
+    if frame_len < header_len {
+        return None;
+    }
+    Some(AdtsHeader { config, header_len, frame_len, blocks: (b[6] & 3) as usize + 1 })
+}
+
+/// The sound after an ADTS header, or all of it if there is none.
+pub fn without_adts(b: &[u8]) -> &[u8] {
+    match read_adts(b) {
+        Some(h) if h.frame_len == b.len() => &b[h.header_len..],
+        _ => b,
+    }
+}
+
+pub fn write_adts(c: &AacConfig, body: usize) -> [u8; 7] {
+    let n = body + 7;
+    let object = if c.object >= 1 && c.object <= 4 { c.object - 1 } else { 1 };
+    [
+        0xff,
+        0xf1,
+        (object << 6) as u8 | (c.rate_index as u8) << 2 | (c.layout >> 2 & 1) as u8,
+        (c.layout << 6 & 0xc0) as u8 | (n >> 11 & 3) as u8,
+        (n >> 3 & 255) as u8,
+        (n << 5 & 0xe0) as u8 | 0x1f,
+        0xfc,
+    ]
+}

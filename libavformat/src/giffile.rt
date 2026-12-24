@@ -122,7 +122,7 @@ impl GifDemuxer {
         s.frames = packets.len() as i64;
         s.start_time = 0;
         if b[12] != 0 {
-            s.sar = Rational::new(b[12] as i64 + 15, 64).reduced();
+            s.sar = Rational::new(b[12] as i64 + 15, 64);
         }
         c.start_time = 0;
         c.duration = pts * 10_000;

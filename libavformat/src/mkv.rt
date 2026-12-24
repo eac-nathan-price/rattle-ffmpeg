@@ -1,0 +1,765 @@
+//! Reads Matroska and WebM files.
+
+use crate::format::{Container, Demuxer};
+use crate::index::{Entry, Index};
+use crate::riff;
+use avcodec::{aacconf, deflate, nal};
+use avutil::bytes::le32;
+use avutil::color::{Matrix, Range};
+use avutil::dict::Dict;
+use avutil::error::{err, fail, Result};
+use avutil::frame::Packet;
+use avutil::io::Source;
+use avutil::rational::{rescale, Rational, NOPTS};
+use avutil::stream::{CodecId, MediaType, StreamInfo};
+
+const NANOS: Rational = Rational::new(1, 1_000_000_000);
+const MICROS: Rational = Rational::new(1, 1_000_000);
+const UNKNOWN: u64 = u64::MAX;
+
+pub const SEGMENT: u32 = 0x1853_8067;
+pub const CLUSTER: u32 = 0x1f43_b675;
+
+/// The name of a codec, and the name that Matroska has for it. The first that fits is written.
+pub const NAMES: [(CodecId, &str); 26] = [
+    (CodecId::H264, "V_MPEG4/ISO/AVC"),
+    (CodecId::Hevc, "V_MPEGH/ISO/HEVC"),
+    (CodecId::Vp8, "V_VP8"),
+    (CodecId::Vp9, "V_VP9"),
+    (CodecId::Av1, "V_AV1"),
+    (CodecId::Mjpeg, "V_MJPEG"),
+    (CodecId::Mpeg4, "V_MPEG4/ISO/ASP"),
+    (CodecId::Mpeg2Video, "V_MPEG2"),
+    (CodecId::Mpeg1Video, "V_MPEG1"),
+    (CodecId::Aac, "A_AAC"),
+    (CodecId::Mp3, "A_MPEG/L3"),
+    (CodecId::Opus, "A_OPUS"),
+    (CodecId::Vorbis, "A_VORBIS"),
+    (CodecId::Flac, "A_FLAC"),
+    (CodecId::Ac3, "A_AC3"),
+    (CodecId::PcmS16le, "A_PCM/INT/LIT"),
+    (CodecId::PcmS24le, "A_PCM/INT/LIT"),
+    (CodecId::PcmS32le, "A_PCM/INT/LIT"),
+    (CodecId::PcmU8, "A_PCM/INT/LIT"),
+    (CodecId::PcmS16be, "A_PCM/INT/BIG"),
+    (CodecId::PcmS24be, "A_PCM/INT/BIG"),
+    (CodecId::PcmS32be, "A_PCM/INT/BIG"),
+    (CodecId::PcmF32le, "A_PCM/FLOAT/IEEE"),
+    (CodecId::PcmF64le, "A_PCM/FLOAT/IEEE"),
+    (CodecId::Subrip, "S_TEXT/UTF8"),
+    (CodecId::MovText, "S_TEXT/ASCII"),
+];
+
+/// An element inside a buffer.
+struct Element {
+    id: u32,
+    from: usize,
+    to: usize,
+}
+
+/// Reads a number that tells its own length. `keep` leaves the marking bit, as in IDs.
+fn variable(b: &[u8], at: usize, keep: bool) -> Option<(u64, usize)> {
+    if at >= b.len() || b[at] == 0 {
+        return None;
+    }
+    let n = b[at].leading_zeros() as usize + 1;
+    if at + n > b.len() {
+        return None;
+    }
+    let mut v = if keep { b[at] as u64 } else { (b[at] as u64) & ((1u64 << (8 - n)) - 1) };
+    for i in 1..n {
+        v = v << 8 | b[at + i] as u64;
+    }
+    if !keep && v == (1u64 << (7 * n)) - 1 {
+        v = UNKNOWN;
+    }
+    Some((v, n))
+}
+
+fn elements(b: &[u8], from: usize, to: usize) -> Vec<Element> {
+    let mut o = Vec::new();
+    let mut at = from;
+    while at < to {
+        let (id, n) = match variable(b, at, true) {
+            Some(x) => x,
+            None => break,
+        };
+        at += n;
+        let (size, n) = match variable(b, at, false) {
+            Some(x) => x,
+            None => break,
+        };
+        at += n;
+        if at > to {
+            break;
+        }
+        let left = (to - at) as u64;
+        let end = at + if size > left { left } else { size } as usize;
+        o.push(Element { id: id as u32, from: at, to: end });
+        at = end;
+    }
+    o
+}
+
+fn number(b: &[u8]) -> u64 {
+    let mut v = 0u64;
+    for x in b.iter().take(8) {
+        v = v << 8 | *x as u64;
+    }
+    v
+}
+
+fn real(b: &[u8]) -> f64 {
+    match b.len() {
+        4 => f32::from_bits(number(b) as u32) as f64,
+        8 => f64::from_bits(number(b)),
+        _ => 0.0,
+    }
+}
+
+fn text(b: &[u8]) -> String {
+    let end = b.iter().position(|c| *c == 0).unwrap_or(b.len());
+    String::from_utf8_lossy(&b[..end]).to_string()
+}
+
+struct Track {
+    number: u64,
+    uid: u64,
+    info: StreamInfo,
+    entries: Vec<Entry>,
+    /// The length of a packet in nanoseconds, or 0.
+    each: u64,
+    delay: i64,
+    /// What was taken off the start of every packet.
+    prefix: Vec<u8>,
+    deflated: bool,
+}
+
+pub struct MkvDemuxer {
+    source: Source,
+    container: Container,
+    index: Index,
+    tracks: Vec<Track>,
+}
+
+struct Walk {
+    tracks: Vec<Track>,
+    /// Nanoseconds in each tick.
+    scale: u64,
+    cluster: i64,
+}
+
+impl MkvDemuxer {
+    pub fn new(mut source: Source) -> Result<MkvDemuxer> {
+        let mut c = Container::new("matroska");
+        let mut w = Walk { tracks: Vec::new(), scale: 1_000_000, cluster: 0 };
+        let mut length = 0.0;
+        let mut tags: Vec<(u64, String, String)> = Vec::new();
+        while !source.at_end() {
+            let at = source.pos();
+            let h = source.peek(12)?;
+            let (id, n) = match variable(&h, 0, true) {
+                Some(x) => x,
+                None => {
+                    // Damaged data. The next cluster is the next safe place.
+                    if !next_cluster(&mut source)? {
+                        break;
+                    }
+                    continue;
+                }
+            };
+            let (size, m) = match variable(&h, n, false) {
+                Some(x) => x,
+                None => break,
+            };
+            let body = at + (n + m) as u64;
+            source.seek(body);
+            let id = id as u32;
+            // These are entered, and what they hold comes next.
+            if id == SEGMENT || id == CLUSTER {
+                continue;
+            }
+            if size == UNKNOWN {
+                return fail(format!("the element {:x} has no size", id));
+            }
+            let end = body.saturating_add(size);
+            match id {
+                0x1549_a966 => {
+                    let b = source.read_up_to(size as usize)?;
+                    for e in elements(&b, 0, b.len()) {
+                        let v = &b[e.from..e.to];
+                        match e.id {
+                            0x2a_d7b1 => w.scale = if number(v) > 0 { number(v) } else { 1_000_000 },
+                            0x4489 => length = real(v),
+                            0x7ba9 => c.metadata.set("title", &text(v)),
+                            0x5741 => c.metadata.set("ENCODER", &text(v)),
+                            _ => {}
+                        }
+                    }
+                }
+                0x1654_ae6b => {
+                    let b = source.read_up_to(size as usize)?;
+                    for e in elements(&b, 0, b.len()) {
+                        if e.id == 0xae {
+                            if let Some(t) = read_track(&b, e.from, e.to) {
+                                w.tracks.push(t);
+                            }
+                        }
+                    }
+                }
+                0x1254_c367 => {
+                    let b = source.read_up_to(size as usize)?;
+                    read_tags(&b, &mut tags);
+                }
+                0xe7 => {
+                    let b = source.read_up_to(size as usize)?;
+                    w.cluster = number(&b) as i64;
+                }
+                0xa3 => {
+                    // The packet itself isn't needed yet.
+                    let b = source.read_up_to(if size > 4096 { 4096 } else { size as usize })?;
+                    w.block(&b, body, end, 0, true);
+                }
+                0xa0 => {
+                    // A group is a block with details, and the block is most of it.
+                    let b = source.read_up_to(size as usize)?;
+                    let mut duration = 0;
+                    let mut key = true;
+                    let mut block = None;
+                    for e in elements(&b, 0, b.len()) {
+                        match e.id {
+                            0xa1 => block = Some((e.from, e.to)),
+                            0x9b => duration = number(&b[e.from..e.to]) as i64,
+                            0xfb => key = false,
+                            _ => {}
+                        }
+                    }
+                    if let Some((f, t)) = block {
+                        let mut v = b[f..t].to_vec();
+                        if v.len() > 4 {
+                            v[3] = v[3] & 0x7f | if key { 0x80 } else { 0 };
+                        }
+                        w.block(&v, body + f as u64, body + t as u64, duration, true);
+                    }
+                }
+                _ => {}
+            }
+            source.seek(end);
+        }
+        if w.tracks.is_empty() {
+            return err("the file has no tracks");
+        }
+        let scale = Rational::new(w.scale as i64, 1_000_000_000).reduced();
+        let mut tracks = w.tracks;
+        let mut last = 0i64;
+        let mut lists = Vec::new();
+        for (uid, k, v) in &tags {
+            if *uid == 0 && !k.eq_ignore_ascii_case("encoder") {
+                c.metadata.set(k, v);
+            }
+        }
+        for t in &mut tracks {
+            for (uid, k, v) in &tags {
+                if *uid == t.uid && *uid != 0 {
+                    t.info.metadata.set(k, v);
+                }
+            }
+            t.info.time_base = scale;
+            t.finish(&mut source)?;
+            for e in &t.entries {
+                let us = rescale(e.pts + e.duration, scale, MICROS);
+                last = if us > last { us } else { last };
+            }
+            c.streams.push(t.info.clone());
+            lists.push(std::mem::take(&mut t.entries));
+        }
+        c.start_time = NOPTS;
+        for s in &c.streams {
+            if s.start_time != NOPTS {
+                let us = rescale(s.start_time, s.time_base, MICROS);
+                c.start_time = if c.start_time == NOPTS || us < c.start_time { us } else { c.start_time };
+            }
+        }
+        c.duration = if length > 0.0 { (length * w.scale as f64 / 1000.0).round() as i64 } else { last };
+        if c.duration > 0 {
+            c.bit_rate = (source.len() as i128 * 8_000_000 / c.duration as i128) as i64;
+        }
+        Ok(MkvDemuxer { source, container: c, index: Index::new(lists), tracks })
+    }
+}
+
+/// Goes to the next cluster's ID, wherever it is.
+fn next_cluster(source: &mut Source) -> Result<bool> {
+    source.skip(1);
+    while !source.at_end() {
+        let b = source.peek(1 << 16)?;
+        for i in 0..b.len().saturating_sub(3) {
+            if b[i] == 0x1f && b[i + 1] == 0x43 && b[i + 2] == 0xb6 && b[i + 3] == 0x75 {
+                source.skip(i as u64);
+                return Ok(true);
+            }
+        }
+        if b.len() < 4 {
+            break;
+        }
+        source.skip(b.len() as u64 - 3);
+    }
+    Ok(false)
+}
+
+fn read_track(b: &[u8], from: usize, to: usize) -> Option<Track> {
+    let mut t = Track {
+        number: 0,
+        uid: 0,
+        info: StreamInfo::new(MediaType::Other, CodecId::None),
+        entries: Vec::new(),
+        each: 0,
+        delay: 0,
+        prefix: Vec::new(),
+        deflated: false,
+    };
+    t.info.is_default = true;
+    let mut name = String::new();
+    let mut language = "eng".to_string();
+    let (mut shown_w, mut shown_h) = (0u64, 0u64);
+    for e in elements(b, from, to) {
+        let v = &b[e.from..e.to];
+        match e.id {
+            0xd7 => t.number = number(v),
+            0x73c5 => t.uid = number(v),
+            0x83 => {
+                t.info.kind = match number(v) {
+                    1 => MediaType::Video,
+                    2 => MediaType::Audio,
+                    17 => MediaType::Subtitle,
+                    _ => MediaType::Other,
+                }
+            }
+            0x86 => name = text(v),
+            0x63a2 => t.info.extradata = v.to_vec(),
+            0x23_e383 => t.each = number(v),
+            0x56aa => t.delay = number(v) as i64,
+            0x88 => t.info.is_default = number(v) != 0,
+            0x22_b59c => language = text(v),
+            0x536e => t.info.metadata.set("title", &text(v)),
+            0xe0 => {
+                for e in elements(b, e.from, e.to) {
+                    let v = &b[e.from..e.to];
+                    match e.id {
+                        0xb0 => t.info.width = number(v) as usize,
+                        0xba => t.info.height = number(v) as usize,
+                        0x54b0 => shown_w = number(v),
+                        0x54ba => shown_h = number(v),
+                        0x55b0 => {
+                            for e in elements(b, e.from, e.to) {
+                                let v = number(&b[e.from..e.to]);
+                                match (e.id, v) {
+                                    (0x55b1, 1) => t.info.color.matrix = Matrix::Bt709,
+                                    (0x55b1, 5) | (0x55b1, 6) => t.info.color.matrix = Matrix::Bt601,
+                                    (0x55b1, 9) | (0x55b1, 10) => t.info.color.matrix = Matrix::Bt2020,
+                                    (0x55b9, 1) => t.info.color.range = Range::Limited,
+                                    (0x55b9, 2) => t.info.color.range = Range::Full,
+                                    _ => {}
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            0xe1 => {
+                for e in elements(b, e.from, e.to) {
+                    let v = &b[e.from..e.to];
+                    match e.id {
+                        0xb5 => t.info.sample_rate = real(v).round() as u32,
+                        0x9f => t.info.channels = number(v) as usize,
+                        0x6264 => t.info.bits_per_sample = number(v) as u32,
+                        _ => {}
+                    }
+                }
+            }
+            0x6d80 => {
+                for e in elements(b, e.from, e.to) {
+                    for e in elements(b, e.from, e.to) {
+                        if e.id != 0x5034 {
+                            continue;
+                        }
+                        let mut way = 0;
+                        for e in elements(b, e.from, e.to) {
+                            match e.id {
+                                0x4254 => way = number(&b[e.from..e.to]),
+                                0x4255 => t.prefix = b[e.from..e.to].to_vec(),
+                                _ => {}
+                            }
+                        }
+                        t.deflated = way == 0;
+                        if way != 3 {
+                            t.prefix.clear();
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if language != "und" {
+        t.info.metadata.set("language", &language);
+    }
+    if t.info.kind == MediaType::Audio && t.info.channels == 0 {
+        t.info.channels = 1;
+    }
+    if t.info.kind == MediaType::Audio && t.info.sample_rate == 0 {
+        t.info.sample_rate = 8000;
+    }
+    if t.info.kind == MediaType::Video {
+        let (w, h) = (t.info.width as i64, t.info.height as i64);
+        if shown_w > 0 && shown_h > 0 && w > 0 && h > 0 {
+            let r = Rational::new(shown_w as i64 * h, shown_h as i64 * w).reduced();
+            t.info.sar = r;
+        } else {
+            t.info.sar = Rational::new(1, 1);
+        }
+        if t.each > 0 {
+            t.info.frame_rate = Rational::from_f64(1e9 / t.each as f64, 30000);
+        }
+    }
+    t.name_codec(&name);
+    if t.number == 0 || t.info.kind == MediaType::Other {
+        return None;
+    }
+    Some(t)
+}
+
+fn read_tags(b: &[u8], o: &mut Vec<(u64, String, String)>) {
+    for e in elements(b, 0, b.len()) {
+        if e.id != 0x7373 {
+            continue;
+        }
+        let mut uid = 0;
+        for e in elements(b, e.from, e.to) {
+            if e.id == 0x63c0 {
+                for e in elements(b, e.from, e.to) {
+                    if e.id == 0x63c5 {
+                        uid = number(&b[e.from..e.to]);
+                    }
+                }
+            } else if e.id == 0x67c8 {
+                let (mut k, mut v) = (String::new(), String::new());
+                for e in elements(b, e.from, e.to) {
+                    match e.id {
+                        0x45a3 => k = text(&b[e.from..e.to]),
+                        0x4487 => v = text(&b[e.from..e.to]),
+                        _ => {}
+                    }
+                }
+                if !k.is_empty() {
+                    o.push((uid, k, v));
+                }
+            }
+        }
+    }
+}
+
+/// The samples in an Opus packet at 48 kHz, by its first bytes.
+fn opus_samples(b: &[u8]) -> i64 {
+    if b.is_empty() {
+        return 0;
+    }
+    let config = (b[0] >> 3) as i64;
+    let each = if config < 12 {
+        [480, 960, 1920, 2880][(config & 3) as usize]
+    } else if config < 16 {
+        480 << (config & 1)
+    } else {
+        120 << (config & 3)
+    };
+    match b[0] & 3 {
+        0 => each,
+        3 if b.len() > 1 => each * (b[1] & 63) as i64,
+        3 => 0,
+        _ => each * 2,
+    }
+}
+
+impl Track {
+    fn name_codec(&mut self, name: &str) {
+        let s = &mut self.info;
+        let bits = s.bits_per_sample;
+        s.codec = match name {
+            "A_PCM/INT/LIT" => match bits {
+                8 => CodecId::PcmU8,
+                24 => CodecId::PcmS24le,
+                32 => CodecId::PcmS32le,
+                _ => CodecId::PcmS16le,
+            },
+            "A_PCM/INT/BIG" => match bits {
+                8 => CodecId::PcmU8,
+                24 => CodecId::PcmS24be,
+                32 => CodecId::PcmS32be,
+                _ => CodecId::PcmS16be,
+            },
+            "A_PCM/FLOAT/IEEE" => if bits == 64 { CodecId::PcmF64le } else { CodecId::PcmF32le },
+            "V_MS/VFW/FOURCC" if s.extradata.len() >= 40 => {
+                let c = riff::video_codec(&s.extradata[16..20]);
+                let n = le32(&s.extradata, 0) as usize;
+                s.extradata = if n < s.extradata.len() && n >= 40 { s.extradata[n..].to_vec() } else { Vec::new() };
+                c
+            }
+            "A_MS/ACM" => match riff::read_wave_format(&s.extradata) {
+                Ok(w) => {
+                    s.extradata = w.extradata;
+                    s.block_align = w.block_align;
+                    w.codec
+                }
+                Err(_) => CodecId::None,
+            },
+            n if n.starts_with("A_AAC") => CodecId::Aac,
+            n => {
+                let mut c = CodecId::None;
+                for (id, known) in NAMES.iter() {
+                    if n == *known {
+                        c = *id;
+                        break;
+                    }
+                }
+                c
+            }
+        };
+        if s.codec == CodecId::Aac && s.extradata.is_empty() {
+            s.extradata = aacconf::write_config(s.sample_rate, s.channels);
+        }
+        if s.codec == CodecId::Flac && s.extradata.len() >= 42 && s.extradata.starts_with(b"fLaC") {
+            s.extradata = s.extradata[8..42].to_vec();
+        }
+        if s.codec.is_pcm() {
+            s.bits_per_sample = s.codec.pcm_bits();
+            s.block_align = s.channels * s.bits_per_sample as usize / 8;
+        }
+    }
+
+    /// Works out what the blocks leave unsaid.
+    fn finish(&mut self, source: &mut Source) -> Result<()> {
+        let tb = self.info.time_base;
+        let extra = self.info.extradata.clone();
+        match self.info.codec {
+            CodecId::H264 => {
+                let (w, h, sar, rate) = (self.info.width, self.info.height, self.info.sar, self.info.frame_rate);
+                nal::describe(&extra, &mut self.info);
+                self.info.width = w;
+                self.info.height = h;
+                self.info.sar = sar;
+                self.info.frame_rate = rate;
+            }
+            CodecId::Aac => {
+                aacconf::describe(&extra, &mut self.info);
+            }
+            CodecId::Mp3 => self.info.frame_size = if self.info.sample_rate < 32000 { 576 } else { 1152 },
+            CodecId::Mjpeg => {
+                if let Some(e) = self.entries.first() {
+                    source.seek(e.offset);
+                    let b = source.read_up_to(e.size as usize)?;
+                    let sar = self.info.sar;
+                    crate::image2::describe_picture(&b, CodecId::Mjpeg, &mut self.info).unwrap_or(());
+                    self.info.sar = sar;
+                }
+            }
+            _ => {}
+        }
+        if self.delay > 0 {
+            let d = rescale(self.delay, NANOS, tb);
+            for e in &mut self.entries {
+                e.pts -= d;
+            }
+            self.info.priming = rescale(self.delay, NANOS, Rational::new(1, self.info.sample_rate as i64)) as usize;
+        }
+        let n = self.entries.len();
+        if n == 0 {
+            return Ok(());
+        }
+        let mut times: Vec<i64> = Vec::with_capacity(n);
+        for e in &self.entries {
+            times.push(e.pts);
+        }
+        times.sort_unstable();
+        if self.info.kind == MediaType::Video {
+            if !self.info.frame_rate.is_valid() && n > 1 && times[n - 1] > times[0] {
+                let span = Rational::new((n - 1) as i64, times[n - 1] - times[0]);
+                let rate = span.times(tb.inverse()).to_f64();
+                self.info.frame_rate = Rational::from_f64(if (rate - rate.round()).abs() < 0.02 { rate.round() } else { rate }, 1001);
+            }
+            let each = if self.each > 0 {
+                rescale(self.each as i64, NANOS, tb)
+            } else if self.info.frame_rate.is_valid() {
+                rescale(1, self.info.frame_rate.inverse(), tb)
+            } else {
+                0
+            };
+            // Pictures are decoded in time order, less as many as may be held back.
+            let held = self.info.has_b_frames as usize;
+            for i in 0..n {
+                let e = &mut self.entries[i];
+                if e.duration == 0 {
+                    e.duration = each;
+                }
+                e.dts = if i >= held { times[i - held] } else { times[0] - (held - i) as i64 * each };
+            }
+        } else {
+            for i in 0..n {
+                self.entries[i].dts = self.entries[i].pts;
+                if self.info.codec == CodecId::Opus && self.entries[i].duration == 0 {
+                    source.seek(self.entries[i].offset);
+                    let b = source.peek(2.min(self.entries[i].size as usize))?;
+                    self.entries[i].duration = rescale(opus_samples(&b), Rational::new(1, 48000), tb);
+                }
+                if self.entries[i].duration == 0 {
+                    let count = if self.info.block_align > 0 && self.info.codec.is_pcm() {
+                        self.entries[i].size as i64 / self.info.block_align as i64
+                    } else {
+                        self.info.frame_size as i64
+                    };
+                    self.entries[i].duration = if self.each > 0 {
+                        rescale(self.each as i64, NANOS, tb)
+                    } else if count > 0 {
+                        rescale(count, Rational::new(1, self.info.sample_rate as i64), tb)
+                    } else if i + 1 < n {
+                        self.entries[i + 1].pts - self.entries[i].pts
+                    } else {
+                        0
+                    };
+                }
+            }
+        }
+        self.info.start_time = times[0];
+        Ok(())
+    }
+}
+
+impl Walk {
+    /// Lists the packets of a block. `b` is its start, and `from` and `to` are its place in the file.
+    fn block(&mut self, b: &[u8], from: u64, to: u64, duration: i64, _simple: bool) {
+        let (number, n) = match variable(b, 0, false) {
+            Some(x) => x,
+            None => return,
+        };
+        if n + 3 > b.len() {
+            return;
+        }
+        let t = match self.tracks.iter_mut().find(|t| t.number == number) {
+            Some(t) => t,
+            None => return,
+        };
+        let time = self.cluster + ((b[n] as u32) << 8 | b[n + 1] as u32) as u16 as i16 as i64;
+        let flags = b[n + 2];
+        let key = flags & 0x80 != 0 || t.info.kind != MediaType::Video;
+        let mut at = n + 3;
+        let mut sizes: Vec<u64> = Vec::new();
+        let total = to - from;
+        let lacing = flags >> 1 & 3;
+        if lacing != 0 {
+            if at >= b.len() {
+                return;
+            }
+            let count = b[at] as usize + 1;
+            at += 1;
+            let mut sum = 0u64;
+            let mut last = 0i64;
+            for i in 0..count - 1 {
+                match lacing {
+                    1 => {
+                        let mut s = 0u64;
+                        while at < b.len() {
+                            let v = b[at];
+                            at += 1;
+                            s += v as u64;
+                            if v != 255 {
+                                break;
+                            }
+                        }
+                        sizes.push(s);
+                    }
+                    3 => {
+                        let (v, n) = match variable(b, at, false) {
+                            Some(x) if x.0 != UNKNOWN => x,
+                            _ => return,
+                        };
+                        at += n;
+                        // The first is a size, and the others are differences around the middle.
+                        last = if i == 0 { v as i64 } else { last + v as i64 - ((1i64 << (7 * n - 1)) - 1) };
+                        if last < 0 {
+                            return;
+                        }
+                        sizes.push(last as u64);
+                    }
+                    _ => sizes.push(0),
+                }
+                sum += sizes[i];
+            }
+            if at as u64 + sum > total {
+                return;
+            }
+            let left = total - at as u64 - sum;
+            if lacing == 2 {
+                let each = left / count as u64;
+                sizes = vec![each; count];
+            } else {
+                sizes.push(left);
+            }
+        } else {
+            sizes.push(total - at as u64);
+        }
+        let mut place = from + at as u64;
+        let mut each = 0;
+        if sizes.len() > 1 {
+            each = if t.each > 0 {
+                (t.each / self.scale) as i64
+            } else if duration > 0 {
+                duration / sizes.len() as i64
+            } else {
+                0
+            };
+        }
+        for (i, s) in sizes.iter().enumerate() {
+            t.entries.push(Entry {
+                offset: place,
+                size: *s as u32,
+                key,
+                pts: time + each * i as i64,
+                dts: 0,
+                duration: if sizes.len() > 1 { each } else { duration },
+            });
+            place += s;
+        }
+    }
+}
+
+impl Demuxer for MkvDemuxer {
+    fn container(&self) -> &Container {
+        &self.container
+    }
+
+    fn next_packet(&mut self) -> Result<Option<Packet>> {
+        let mut p = match self.index.read(&mut self.source, &self.container.streams)? {
+            Some(p) => p,
+            None => return Ok(None),
+        };
+        let t = &self.tracks[p.stream];
+        if !t.prefix.is_empty() {
+            let mut b = t.prefix.clone();
+            b.extend_from_slice(&p.bytes);
+            p.bytes = b;
+        } else if t.deflated {
+            p.bytes = deflate::zlib_decompress(&p.bytes, 1 << 26)?;
+        }
+        Ok(Some(p))
+    }
+
+    fn seek_to(&mut self, us: i64) -> Result<bool> {
+        self.index.seek(us, &self.container.streams);
+        Ok(true)
+    }
+}
+
+/// Used by the muxer too.
+pub fn wants_title(m: &Dict) -> Option<&str> {
+    m.get("title")
+}

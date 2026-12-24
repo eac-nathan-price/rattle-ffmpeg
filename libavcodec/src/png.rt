@@ -69,6 +69,7 @@ pub struct Header {
 impl Header {
     pub fn fmt(&self) -> PixFmt {
         match self.color {
+            0 if self.depth == 1 => PixFmt::Monob,
             0 => PixFmt::Gray8,
             2 => PixFmt::Rgb24,
             3 => PixFmt::Pal8,
@@ -230,6 +231,22 @@ pub fn decode(b: &[u8]) -> Result<VideoFrame> {
         }
         pixels = wide;
         fmt = if ch == 1 { PixFmt::Ya8 } else { PixFmt::Rgba };
+    }
+    if fmt == PixFmt::Monob {
+        // Back to one bit for each pixel.
+        let mut packed = VideoFrame::new(h.width, h.height, PixFmt::Monob);
+        for y in 0..h.height {
+            let row = packed.planes[0].row_mut(y);
+            for x in 0..h.width {
+                if pixels[y * h.width + x] != 0 {
+                    row[x / 8] |= 0x80 >> (x % 8);
+                }
+            }
+        }
+        packed.sar = sar;
+        packed.key = true;
+        packed.kind = PictureType::I;
+        return Ok(packed);
     }
     let mut f = VideoFrame::new(1, 1, PixFmt::Gray8);
     f.width = h.width;

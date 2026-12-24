@@ -6,10 +6,12 @@ const HALF: f64 = std::f64::consts::FRAC_1_SQRT_2;
 pub fn matrix(from: usize, to: usize) -> Vec<Vec<f64>> {
     let mut m = vec![vec![0.0; from]; to];
     if from == 1 {
-        // One channel goes to the front pair, or to all if there is no such pair.
-        m[0][0] = 1.0;
+        // One channel goes to the front pair, at half its power each.
         if to >= 2 {
-            m[1][0] = 1.0;
+            m[0][0] = HALF;
+            m[1][0] = HALF;
+        } else {
+            m[0][0] = 1.0;
         }
         return m;
     }
@@ -98,4 +100,36 @@ pub fn apply(v: &[f64], from: usize, m: &[Vec<f64>]) -> Vec<f64> {
 
 pub fn remix(v: &[f64], from: usize, to: usize) -> Vec<f64> {
     apply(v, from, &matrix(from, to))
+}
+
+/// Mixes 16-bit samples with weights of 15 bits below the point, which is what ffmpeg does with them.
+pub fn apply_s16(v: &[i16], from: usize, m: &[Vec<f64>]) -> Vec<i16> {
+    if from == 0 {
+        return Vec::new();
+    }
+    let mut w: Vec<Vec<i64>> = Vec::with_capacity(m.len());
+    for row in m {
+        // What rounding a weight loses goes to the next one.
+        let mut lost = 0.0;
+        let mut r = Vec::with_capacity(from);
+        for x in row {
+            let t = x * 32768.0 + lost;
+            let k = t.round_ties_even();
+            lost = t - k;
+            r.push(k as i64);
+        }
+        w.push(r);
+    }
+    let mut o = Vec::with_capacity(v.len() / from * m.len());
+    for frame in v.chunks_exact(from) {
+        for row in &w {
+            let mut s = 16384i64;
+            for k in 0..from {
+                s += row[k] * frame[k] as i64;
+            }
+            let s = s >> 15;
+            o.push(if s < -32768 { -32768 } else if s > 32767 { 32767 } else { s as i16 });
+        }
+    }
+    o
 }

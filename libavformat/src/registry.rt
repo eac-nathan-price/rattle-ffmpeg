@@ -6,8 +6,15 @@ use crate::format::{Demuxer, Muxer};
 use crate::giffile::{GifDemuxer, GifMuxer};
 use crate::hash::{HashKind, HashMuxer};
 use crate::image2::{self, ImageDemuxer, ImageMuxer};
+use crate::mkv::MkvDemuxer;
+use crate::mkvenc::MkvMuxer;
+use crate::mov::MovDemuxer;
+use crate::movenc::MovMuxer;
+use crate::mpafile::{AdtsMuxer, FrameDemuxer, Mp3Muxer};
 use crate::pcmfile::{PcmDemuxer, PcmMuxer};
 use crate::rawfile::{ListDemuxer, RawMuxer, RawVideoDemuxer};
+use crate::ts::TsDemuxer;
+use crate::tsenc::TsMuxer;
 use crate::wav::{WavDemuxer, WavMuxer};
 use crate::y4m::{Y4mDemuxer, Y4mMuxer};
 use avutil::dict::Dict;
@@ -250,6 +257,11 @@ fn open_named(mut source: Source, name: &'static str, options: &Dict) -> Result<
         "avi" => Box::new(AviDemuxer::new(source)?),
         "aiff" => Box::new(PcmDemuxer::aiff(source)?),
         "au" => Box::new(PcmDemuxer::au(source)?),
+        "matroska" => Box::new(MkvDemuxer::new(source)?),
+        "mp4" => Box::new(MovDemuxer::new(source)?),
+        "adts" => Box::new(FrameDemuxer::adts(source)?),
+        "mp3" => Box::new(FrameDemuxer::mp3(source)?),
+        "mpegts" => Box::new(TsDemuxer::new(source)?),
         "flac" => Box::new(FlacDemuxer::new(source)?),
         "gif" => Box::new(GifDemuxer::new(source)?),
         "yuv4mpegpipe" => Box::new(Y4mDemuxer::new(source)?),
@@ -315,6 +327,11 @@ pub fn open_output(url: &str, name: &str, options: &Dict) -> Result<Box<dyn Muxe
         "avi" => Box::new(AviMuxer::new(sink)),
         "aiff" => Box::new(PcmMuxer::aiff(sink)),
         "au" => Box::new(PcmMuxer::au(sink)),
+        "matroska" => Box::new(MkvMuxer::new(sink, name == "webm" || extension(url) == "webm")),
+        "mp4" => Box::new(MovMuxer::new(sink, name == "mov" || extension(url) == "mov", options)),
+        "adts" => Box::new(AdtsMuxer::new(sink)),
+        "mp3" => Box::new(Mp3Muxer::new(sink)),
+        "mpegts" => Box::new(TsMuxer::new(sink)),
         "flac" => Box::new(FlacMuxer::new(sink)),
         "gif" => Box::new(GifMuxer::new(sink, options)?),
         "yuv4mpegpipe" => Box::new(Y4mMuxer::new(sink)),

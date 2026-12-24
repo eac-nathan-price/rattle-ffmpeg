@@ -1,0 +1,384 @@
+//! ADTS and MP3 files, which are frames of sound in a row.
+
+use crate::format::{Container, Demuxer, Muxer};
+use crate::id3;
+use crate::index::{Entry, Index};
+use avcodec::aacconf::{self, AacConfig};
+use avcodec::mpaudio::{self, MpaHeader};
+use avutil::bytes::{be32, set_be32};
+use avutil::dict::Dict;
+use avutil::error::{err, Result};
+use avutil::frame::Packet;
+use avutil::io::{Sink, Source};
+use avutil::rational::{rescale, Rational};
+use avutil::stream::{CodecId, StreamInfo};
+
+const MICROS: Rational = Rational::new(1, 1_000_000);
+/// Decoding itself delays the sound by this much, on top of what the encoder did.
+const DECODER_DELAY: i64 = 529;
+
+pub struct FrameDemuxer {
+    source: Source,
+    container: Container,
+    index: Index,
+    /// Samples at the end that were only added to fill a frame, and where they start.
+    shown_to: i64,
+    /// Ticks in a sample.
+    ticks: i64,
+}
+
+impl FrameDemuxer {
+    fn build(mut source: Source, name: &'static str, tags: Dict, mut s: StreamInfo, mut list: Vec<Entry>, ticks: i64, samples: i64) -> FrameDemuxer {
+        let mut bytes = 0i64;
+        for (i, e) in list.iter_mut().enumerate() {
+            e.pts = i as i64 * samples * ticks;
+            e.dts = e.pts;
+            e.duration = samples * ticks;
+            bytes += e.size as i64;
+        }
+        s.time_base = Rational::new(1, s.sample_rate as i64 * ticks);
+        s.duration = list.len() as i64 * samples * ticks;
+        s.frame_size = samples as usize;
+        let mut c = Container::new(name);
+        c.metadata = tags;
+        c.duration = rescale(s.duration, s.time_base, MICROS);
+        if c.duration > 0 {
+            if s.bit_rate == 0 {
+                s.bit_rate = (bytes as i128 * 8_000_000 / c.duration as i128) as i64;
+            }
+            c.bit_rate = (source.len() as i128 * 8_000_000 / c.duration as i128) as i64;
+        }
+        c.streams.push(s);
+        source.seek(0);
+        FrameDemuxer { source, container: c, index: Index::new(vec![list]), shown_to: i64::MAX, ticks }
+    }
+
+    pub fn adts(mut source: Source) -> Result<FrameDemuxer> {
+        let (mut at, tags) = read_tags(&mut source)?;
+        let mut list = Vec::new();
+        let mut first = None;
+        while at + 7 <= source.len() {
+            source.seek(at);
+            let b = source.peek(16)?;
+            match aacconf::read_adts(&b) {
+                Some(h) if at + h.frame_len as u64 <= source.len() => {
+                    if first.is_none() {
+                        first = Some(h.config);
+                    }
+                    list.push(Entry { offset: at, size: h.frame_len as u32, key: true, pts: 0, dts: 0, duration: 0 });
+                    at += h.frame_len as u64;
+                }
+                _ => at += 1,
+            }
+        }
+        let c = match first {
+            Some(c) => c,
+            None => return err("there are no AAC frames"),
+        };
+        let mut s = StreamInfo::audio(CodecId::Aac, c.sample_rate, c.channels());
+        s.extradata = aacconf::write_config(c.sample_rate, c.channels());
+        aacconf::describe(&s.extradata.clone(), &mut s);
+        let ticks = 28_224_000 / c.sample_rate as i64;
+        Ok(FrameDemuxer::build(source, "adts", tags, s, list, ticks, 1024))
+    }
+
+    pub fn mp3(mut source: Source) -> Result<FrameDemuxer> {
+        let (mut at, mut tags) = read_tags(&mut source)?;
+        if source.len() >= 128 {
+            source.seek(source.len() - 128);
+            let b = source.read(128)?;
+            id3::read_old(&b, &mut tags);
+        }
+        let mut list: Vec<Entry> = Vec::new();
+        let mut first: Option<MpaHeader> = None;
+        let mut delay = 0;
+        let mut padding = 0;
+        let mut varies = false;
+        while at + 4 <= source.len() {
+            source.seek(at);
+            let b = source.peek(4)?;
+            let h = match mpaudio::read_header(&b) {
+                Some(h) => h,
+                None => {
+                    at += 1;
+                    continue;
+                }
+            };
+            let end = at + h.frame_len as u64;
+            let same = match &first {
+                Some(f) => f.version == h.version && f.layer == h.layer && f.sample_rate == h.sample_rate,
+                None => {
+                    // The first one must be followed by another, since the sync word is short.
+                    source.seek(end);
+                    let next = source.peek(4)?;
+                    next.len() < 4 || mpaudio::read_header(&next).is_some_and(|n| n.sample_rate == h.sample_rate && n.layer == h.layer)
+                }
+            };
+            if !same {
+                at += 1;
+                continue;
+            }
+            if end > source.len() {
+                break;
+            }
+            if first.is_none() {
+                first = Some(h);
+                source.seek(at);
+                let b = source.read(h.frame_len)?;
+                // The first frame may hold facts and no sound.
+                let x = 4 + h.side_len();
+                if h.layer == 3 && b.len() >= x + 8 && (&b[x..x + 4] == b"Xing" || &b[x..x + 4] == b"Info") {
+                    varies = &b[x..x + 4] == b"Xing";
+                    let flags = be32(&b, x + 4);
+                    let lame = x + 8 + 4 * (flags & 1) as usize + 4 * (flags >> 1 & 1) as usize + 100 * (flags >> 2 & 1) as usize + 4 * (flags >> 3 & 1) as usize;
+                    if b.len() >= lame + 24 {
+                        let v = (b[lame + 21] as i64) << 16 | (b[lame + 22] as i64) << 8 | b[lame + 23] as i64;
+                        delay = v >> 12;
+                        padding = v & 4095;
+                        if v != 0 {
+                            delay += DECODER_DELAY;
+                            padding = (padding - DECODER_DELAY).max(0);
+                        }
+                    }
+                    at = end;
+                    continue;
+                }
+                if b.len() >= 40 && &b[36..40] == b"VBRI" {
+                    varies = true;
+                    at = end;
+                    continue;
+                }
+            }
+            list.push(Entry { offset: at, size: h.frame_len as u32, key: true, pts: 0, dts: 0, duration: 0 });
+            at = end;
+        }
+        let h = match first {
+            Some(h) if !list.is_empty() => h,
+            _ => return err("there are no MPEG audio frames"),
+        };
+        let mut s = StreamInfo::audio(CodecId::Mp3, h.sample_rate, h.channels());
+        if !varies {
+            s.bit_rate = h.bit_rate as i64;
+        }
+        let ticks = 14_112_000 / h.sample_rate as i64;
+        s.priming = delay as usize;
+        s.start_time = delay * ticks;
+        let count = list.len() as i64;
+        let start = s.start_time;
+        let mut d = FrameDemuxer::build(source, "mp3", tags, s, list, ticks, h.samples as i64);
+        d.shown_to = count * h.samples as i64 - padding;
+        d.container.start_time = rescale(start, d.container.streams[0].time_base, MICROS);
+        Ok(d)
+    }
+}
+
+fn read_tags(source: &mut Source) -> Result<(u64, Dict)> {
+    let mut tags = Dict::new();
+    let mut at = 0;
+    loop {
+        source.seek(at);
+        let n = id3::length(&source.peek(10)?);
+        if n == 0 {
+            return Ok((at, tags));
+        }
+        let b = source.read_up_to(n)?;
+        id3::read(&b, &mut tags);
+        at += n as u64;
+    }
+}
+
+impl Demuxer for FrameDemuxer {
+    fn container(&self) -> &Container {
+        &self.container
+    }
+
+    fn next_packet(&mut self) -> Result<Option<Packet>> {
+        let mut p = match self.index.read(&mut self.source, &self.container.streams)? {
+            Some(p) => p,
+            None => return Ok(None),
+        };
+        let end = (p.pts + p.duration) / self.ticks;
+        if end > self.shown_to {
+            p.trim = (end - self.shown_to).min(p.duration / self.ticks) as usize;
+        }
+        Ok(Some(p))
+    }
+
+    fn seek_to(&mut self, us: i64) -> Result<bool> {
+        self.index.seek(us, &self.container.streams);
+        Ok(true)
+    }
+}
+
+/// Puts an ADTS header before a packet that has none.
+pub fn with_adts(config: &Option<AacConfig>, b: &[u8]) -> Option<Vec<u8>> {
+    if aacconf::read_adts(b).is_some() {
+        return None;
+    }
+    let c = match config {
+        Some(c) => c,
+        None => return None,
+    };
+    let mut o = aacconf::write_adts(c, b.len()).to_vec();
+    o.extend_from_slice(b);
+    Some(o)
+}
+
+pub struct AdtsMuxer {
+    sink: Sink,
+    config: Option<AacConfig>,
+}
+
+impl AdtsMuxer {
+    pub fn new(sink: Sink) -> AdtsMuxer {
+        AdtsMuxer { sink, config: None }
+    }
+}
+
+impl Muxer for AdtsMuxer {
+    fn start(&mut self, streams: &mut Vec<StreamInfo>, _metadata: &Dict) -> Result<()> {
+        if streams.len() != 1 || streams[0].codec != CodecId::Aac {
+            return err("an ADTS file holds one AAC stream");
+        }
+        self.config = aacconf::read_config(&streams[0].extradata);
+        streams[0].time_base = Rational::new(1, streams[0].sample_rate as i64);
+        Ok(())
+    }
+
+    fn put(&mut self, p: &Packet) -> Result<()> {
+        match with_adts(&self.config, &p.bytes) {
+            Some(b) => self.sink.write(&b),
+            None => self.sink.write(&p.bytes),
+        }
+    }
+
+    fn end(&mut self, _streams: &[StreamInfo]) -> Result<()> {
+        self.sink.finish()
+    }
+
+    fn size(&self) -> u64 {
+        self.sink.pos()
+    }
+}
+
+/// Writes MP3 frames after a first one that tells how many there are.
+pub struct Mp3Muxer {
+    sink: Sink,
+    info: Option<StreamInfo>,
+    at: u64,
+    head: Vec<u8>,
+    frames: u32,
+    bytes: u32,
+    places: Vec<u32>,
+    first_rate: u32,
+    varies: bool,
+    /// What the last packet was told to leave out.
+    trim: i64,
+}
+
+impl Mp3Muxer {
+    pub fn new(sink: Sink) -> Mp3Muxer {
+        Mp3Muxer {
+            sink,
+            info: None,
+            at: 0,
+            head: Vec::new(),
+            frames: 0,
+            bytes: 0,
+            places: Vec::new(),
+            first_rate: 0,
+            varies: false,
+            trim: 0,
+        }
+    }
+
+    /// Makes the first frame, which decoders play as nothing.
+    fn facts(&self, h: &[u8]) -> Vec<u8> {
+        let mut b = h[..4].to_vec();
+        // Room for the facts needs a rate that is high enough.
+        let mut frame = mpaudio::read_header(&b);
+        let mut r = 1u8;
+        while r < 15 {
+            b[2] = b[2] & 0x0d | r << 4;
+            b[1] |= 1;
+            frame = mpaudio::read_header(&b);
+            if frame.is_some_and(|f| f.frame_len >= 4 + f.side_len() + 156) {
+                break;
+            }
+            r += 1;
+        }
+        let f = match frame {
+            Some(f) => f,
+            None => return Vec::new(),
+        };
+        b.resize(f.frame_len, 0);
+        let mut at = 4 + f.side_len();
+        b[at..at + 4].copy_from_slice(if self.varies { b"Xing" } else { b"Info" });
+        set_be32(&mut b, at + 4, 15);
+        set_be32(&mut b, at + 8, self.frames);
+        set_be32(&mut b, at + 12, self.bytes + f.frame_len as u32);
+        for i in 0..100 {
+            let k = i * self.places.len() / 100;
+            let place = if k < self.places.len() { self.places[k] as u64 } else { 0 };
+            b[at + 16 + i] = (place * 256 / (self.bytes as u64 + 1)) as u8;
+        }
+        set_be32(&mut b, at + 116, 0);
+        at += 120;
+        b[at..at + 9].copy_from_slice(b"rattle0.1");
+        let priming = match &self.info {
+            Some(s) => s.priming as i64,
+            None => 0,
+        };
+        let delay = (priming - DECODER_DELAY).clamp(0, 4095);
+        let padding = if self.trim > 0 { (self.trim + DECODER_DELAY).clamp(0, 4095) } else { 0 };
+        let v = if priming > 0 { delay << 12 | padding } else { 0 };
+        b[at + 21] = (v >> 16) as u8;
+        b[at + 22] = (v >> 8 & 255) as u8;
+        b[at + 23] = (v & 255) as u8;
+        b
+    }
+}
+
+impl Muxer for Mp3Muxer {
+    fn start(&mut self, streams: &mut Vec<StreamInfo>, metadata: &Dict) -> Result<()> {
+        if streams.len() != 1 || streams[0].codec != CodecId::Mp3 {
+            return err("an MP3 file holds one MP3 stream");
+        }
+        streams[0].time_base = Rational::new(1, streams[0].sample_rate as i64);
+        self.info = Some(streams[0].clone());
+        self.sink.write(&id3::write(metadata))?;
+        self.at = self.sink.pos();
+        Ok(())
+    }
+
+    fn put(&mut self, p: &Packet) -> Result<()> {
+        let h = match mpaudio::read_header(&p.bytes) {
+            Some(h) => h,
+            None => return err("a packet isn't MPEG audio"),
+        };
+        if self.head.is_empty() {
+            self.head = p.bytes[..4].to_vec();
+            self.first_rate = h.bit_rate;
+            let b = self.facts(&p.bytes);
+            self.sink.write(&b)?;
+        }
+        self.varies |= h.bit_rate != self.first_rate;
+        self.places.push(self.bytes);
+        self.frames += 1;
+        self.bytes += p.bytes.len() as u32;
+        self.trim += p.trim as i64;
+        self.sink.write(&p.bytes)
+    }
+
+    fn end(&mut self, _streams: &[StreamInfo]) -> Result<()> {
+        if self.sink.can_seek() && !self.head.is_empty() {
+            let b = self.facts(&self.head.clone());
+            self.sink.patch(self.at, &b)?;
+        }
+        self.sink.finish()
+    }
+
+    fn size(&self) -> u64 {
+        self.sink.pos()
+    }
+}

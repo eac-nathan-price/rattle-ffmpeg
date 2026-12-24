@@ -2,6 +2,7 @@
 
 #![dialect(Rust)]
 
+pub mod aacconf;
 pub mod adpcm;
 pub mod codec;
 pub mod dct;
@@ -11,6 +12,7 @@ pub mod gif;
 pub mod huffman;
 pub mod image;
 pub mod jpeg;
+pub mod mpaudio;
 pub mod nal;
 pub mod pcm;
 pub mod png;

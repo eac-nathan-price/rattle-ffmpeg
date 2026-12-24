@@ -1,0 +1,573 @@
+//! Reads MPEG transport streams.
+
+use crate::format::{Container, Demuxer};
+use avcodec::{aacconf, mpaudio, nal};
+use avutil::bytes::be16;
+use avutil::error::{err, Result};
+use avutil::frame::Packet;
+use avutil::io::Source;
+use avutil::rational::{rescale, Rational, NOPTS};
+use avutil::stream::{CodecId, MediaType, StreamInfo};
+use std::collections::VecDeque;
+
+const CLOCK: Rational = Rational::new(1, 90000);
+const MICROS: Rational = Rational::new(1, 1_000_000);
+const LEN: usize = 188;
+/// Times have 33 bits, and start over after that.
+const WRAP: i64 = 1 << 33;
+
+struct Track {
+    pid: u32,
+    info: StreamInfo,
+    /// The unit that is being put together, and its times.
+    unit: Vec<u8>,
+    open: bool,
+    pts: i64,
+    dts: i64,
+    key: bool,
+    pos: i64,
+    /// Sound left over from the last unit.
+    rest: Vec<u8>,
+    /// The time of the frame that `rest` starts with.
+    base: i64,
+    last: i64,
+    /// While looking through the file: where units that start with a key begin, and the times seen.
+    keys: Vec<(i64, u64)>,
+    first: i64,
+    end: i64,
+    pictures: i64,
+}
+
+pub struct TsDemuxer {
+    source: Source,
+    container: Container,
+    tracks: Vec<Track>,
+    ready: VecDeque<Packet>,
+    /// Bytes between packets: 188, or more with extra time stamps or checks.
+    stride: usize,
+    start: u64,
+    ended: bool,
+}
+
+fn codec_of(kind: u32, descriptors: &[u8]) -> CodecId {
+    match kind {
+        1 => CodecId::Mpeg1Video,
+        2 => CodecId::Mpeg2Video,
+        3 | 4 => CodecId::Mp3,
+        0x0f => CodecId::Aac,
+        0x10 => CodecId::Mpeg4,
+        0x1b => CodecId::H264,
+        0x24 => CodecId::Hevc,
+        0x81 => CodecId::Ac3,
+        6 => {
+            let mut at = 0;
+            while at + 2 <= descriptors.len() {
+                let n = descriptors[at + 1] as usize;
+                let body = &descriptors[at + 2..(at + 2 + n).min(descriptors.len())];
+                match descriptors[at] {
+                    0x6a => return CodecId::Ac3,
+                    5 if body.starts_with(b"Opus") => return CodecId::Opus,
+                    5 if body.starts_with(b"HEVC") => return CodecId::Hevc,
+                    _ => {}
+                }
+                at += 2 + n;
+            }
+            CodecId::None
+        }
+        _ => CodecId::None,
+    }
+}
+
+fn stamp(b: &[u8]) -> i64 {
+    (b[0] as i64 >> 1 & 7) << 30 | (b[1] as i64) << 22 | (b[2] as i64 >> 1) << 15 | (b[3] as i64) << 7 | b[4] as i64 >> 1
+}
+
+/// The time nearest to `near` that has the same 33 bits.
+fn unwrap(t: i64, near: i64) -> i64 {
+    if near == NOPTS || t == NOPTS {
+        return t;
+    }
+    let turns = (near - t + WRAP / 2).div_euclid(WRAP);
+    t + turns * WRAP
+}
+
+/// The time after a frame of sound. Rounding goes by the frames since 0, so errors don't add up.
+fn after(t: i64, frame: Rational) -> i64 {
+    let n = rescale(t, CLOCK, frame);
+    rescale(n + 1, frame, CLOCK) + t - rescale(n, frame, CLOCK)
+}
+
+/// The parts of a transport packet: its PID, whether a unit starts, the random access flag and the payload's place.
+fn open_packet(b: &[u8]) -> Option<(u32, bool, bool, usize)> {
+    if b.len() < LEN || b[0] != 0x47 || b[1] & 0x80 != 0 {
+        return None;
+    }
+    let pid = be16(b, 1) & 0x1fff;
+    let mut at = 4;
+    let mut access = false;
+    if b[3] & 0x20 != 0 {
+        let n = b[4] as usize;
+        access = n > 0 && b[5] & 0x40 != 0;
+        at = 5 + n;
+    }
+    if b[3] & 0x10 == 0 || at >= LEN {
+        at = LEN;
+    }
+    Some((pid, b[1] & 0x40 != 0, access, at))
+}
+
+impl Track {
+    fn new(pid: u32, codec: CodecId) -> Track {
+        let kind = codec.kind();
+        let mut info = StreamInfo::new(kind, codec);
+        info.time_base = CLOCK;
+        info.is_default = true;
+        Track {
+            pid,
+            info,
+            unit: Vec::new(),
+            open: false,
+            pts: NOPTS,
+            dts: NOPTS,
+            key: false,
+            pos: 0,
+            rest: Vec::new(),
+            base: NOPTS,
+            last: NOPTS,
+            keys: Vec::new(),
+            first: NOPTS,
+            end: NOPTS,
+            pictures: 0,
+        }
+    }
+
+    fn forget(&mut self) {
+        self.unit.clear();
+        self.open = false;
+        self.rest.clear();
+        self.base = NOPTS;
+        self.last = NOPTS;
+    }
+
+    /// Reads the header at the front of a unit and removes it.
+    fn read_header(&mut self) -> bool {
+        let b = &self.unit;
+        if b.len() < 9 || b[0] != 0 || b[1] != 0 || b[2] != 1 {
+            return false;
+        }
+        let n = 9 + b[8] as usize;
+        let total = be16(b, 4) as usize;
+        self.pts = NOPTS;
+        self.dts = NOPTS;
+        if b[7] & 0x80 != 0 && b.len() >= 14 {
+            self.pts = unwrap(stamp(&b[9..14]), self.last);
+            self.dts = self.pts;
+            if b[7] & 0x40 != 0 && b.len() >= 19 {
+                self.dts = unwrap(stamp(&b[14..19]), self.last);
+            }
+            self.last = self.dts;
+        }
+        let end = if total > 0 && total + 6 < b.len() { total + 6 } else { b.len() };
+        if n > end {
+            return false;
+        }
+        self.unit = self.unit[n..end].to_vec();
+        true
+    }
+
+    /// Cuts a finished unit into packets.
+    fn finish(&mut self, stream: usize, o: &mut VecDeque<Packet>) {
+        if !self.open {
+            return;
+        }
+        self.open = false;
+        if !self.read_header() {
+            self.unit.clear();
+            return;
+        }
+        let unit = std::mem::take(&mut self.unit);
+        match self.info.codec {
+            CodecId::Aac | CodecId::Mp3 => {
+                let fresh = self.rest.is_empty();
+                self.rest.extend_from_slice(&unit);
+                if fresh || self.base == NOPTS {
+                    self.base = self.pts;
+                }
+                let mut carried = !fresh;
+                let mut at = 0;
+                loop {
+                    let b = &self.rest[at..];
+                    if b.len() < 7 {
+                        break;
+                    }
+                    let (n, samples, rate) = if self.info.codec == CodecId::Aac {
+                        match aacconf::read_adts(b) {
+                            Some(h) => (h.frame_len, 1024 * h.blocks as i64, h.config.sample_rate),
+                            None => {
+                                at += 1;
+                                continue;
+                            }
+                        }
+                    } else {
+                        match mpaudio::read_header(b) {
+                            Some(h) => (h.frame_len, h.samples as i64, h.sample_rate),
+                            None => {
+                                at += 1;
+                                continue;
+                            }
+                        }
+                    };
+                    if n > b.len() {
+                        break;
+                    }
+                    let mut p = Packet::new(b[..n].to_vec());
+                    p.stream = stream;
+                    p.pos = self.pos;
+                    p.pts = self.base;
+                    p.dts = self.base;
+                    if self.base != NOPTS {
+                        self.base = after(self.base, Rational::new(samples, rate as i64));
+                    }
+                    p.duration = samples * 90000 / rate as i64;
+                    o.push_back(p);
+                    at += n;
+                    if carried && self.pts != NOPTS {
+                        // The unit's own time belongs to the first frame that starts in it.
+                        self.base = self.pts;
+                    }
+                    carried = false;
+                }
+                self.rest = self.rest[at..].to_vec();
+            }
+            _ => {
+                if unit.is_empty() {
+                    return;
+                }
+                let mut p = Packet::new(unit);
+                p.stream = stream;
+                p.pts = self.pts;
+                p.dts = self.dts;
+                p.pos = self.pos;
+                p.key = self.key || self.info.kind != MediaType::Video;
+                if self.info.codec == CodecId::H264 {
+                    p.key = nal::has_idr(&p.bytes, 0);
+                }
+                if self.info.frame_rate.is_valid() {
+                    p.duration = rescale(1, self.info.frame_rate.inverse(), CLOCK);
+                }
+                o.push_back(p);
+            }
+        }
+    }
+
+    /// Learns about the stream from a packet.
+    fn learn(&mut self, p: &Packet) {
+        if self.info.kind == MediaType::Video {
+            self.pictures += 1;
+        }
+        if p.pts != NOPTS {
+            self.first = if self.first == NOPTS || p.pts < self.first { p.pts } else { self.first };
+            let end = p.pts + p.duration;
+            self.end = if end > self.end { end } else { self.end };
+        }
+        let s = &mut self.info;
+        match s.codec {
+            CodecId::H264 if s.width == 0 => {
+                let c = nal::config_of(&p.bytes);
+                if c.sps.is_empty() || c.pps.is_empty() {
+                    return;
+                }
+                let mut extra = Vec::new();
+                for u in c.sps.iter().chain(c.pps.iter()) {
+                    extra.extend_from_slice(&[0, 0, 0, 1]);
+                    extra.extend_from_slice(u);
+                }
+                nal::describe(&extra, s);
+                s.extradata = extra;
+            }
+            CodecId::Aac if s.sample_rate == 0 => {
+                if let Some(h) = aacconf::read_adts(&p.bytes) {
+                    s.sample_rate = h.config.sample_rate;
+                    s.channels = h.config.channels();
+                    s.extradata = aacconf::write_config(s.sample_rate, s.channels);
+                    let e = s.extradata.clone();
+                    aacconf::describe(&e, s);
+                }
+            }
+            CodecId::Mp3 if s.sample_rate == 0 => {
+                if let Some(h) = mpaudio::read_header(&p.bytes) {
+                    s.sample_rate = h.sample_rate;
+                    s.channels = h.channels();
+                    s.frame_size = h.samples;
+                    s.bit_rate = h.bit_rate as i64;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl TsDemuxer {
+    pub fn new(mut source: Source) -> Result<TsDemuxer> {
+        let head = source.peek(204 * 8 + 64)?;
+        let mut stride = 0;
+        let mut start = 0;
+        for s in [188usize, 192, 204] {
+            for from in 0..s {
+                if from + 3 * s < head.len() && (0..4).all(|i| head[from + i * s] == 0x47) {
+                    stride = s;
+                    start = from as u64;
+                    break;
+                }
+            }
+            if stride > 0 {
+                break;
+            }
+        }
+        if stride == 0 {
+            return err("there are no transport packets");
+        }
+        source.seek(start);
+        let mut d = TsDemuxer {
+            source,
+            container: Container::new("mpegts"),
+            tracks: Vec::new(),
+            ready: VecDeque::new(),
+            stride,
+            start,
+            ended: false,
+        };
+        d.look_through()?;
+        Ok(d)
+    }
+
+    fn read_one(&mut self) -> Result<Option<Vec<u8>>> {
+        loop {
+            let b = self.source.read_up_to(LEN)?;
+            if b.len() < LEN {
+                return Ok(None);
+            }
+            if b[0] == 0x47 {
+                self.source.skip((self.stride - LEN) as u64);
+                return Ok(Some(b));
+            }
+            // Lost the rhythm. The next sync byte with another behind it will do.
+            let at = self.source.pos() - LEN as u64 + 1;
+            self.source.seek(at);
+            let b = self.source.peek(self.stride * 3)?;
+            let mut found = b.len();
+            for i in 0..b.len() {
+                if b[i] == 0x47 && (i + self.stride >= b.len() || b[i + self.stride] == 0x47) {
+                    found = i;
+                    break;
+                }
+            }
+            self.source.skip(found as u64);
+        }
+    }
+
+    /// Reads the whole file once to list the streams, their lengths, and the places to seek to.
+    fn look_through(&mut self) -> Result<()> {
+        let mut maps: Vec<u32> = Vec::new();
+        let mut tables: Vec<(u32, Vec<u8>)> = Vec::new();
+        let mut known = false;
+        loop {
+            let at = self.source.pos();
+            let b = match self.read_one()? {
+                Some(b) => b,
+                None => break,
+            };
+            let (pid, starts, access, from) = match open_packet(&b) {
+                Some(x) => x,
+                None => continue,
+            };
+            if !known && (pid == 0 || maps.contains(&pid)) {
+                if starts {
+                    tables.retain(|t| t.0 != pid);
+                    let skip = from + 1 + b[from.min(LEN - 1)] as usize;
+                    tables.push((pid, b[skip.min(LEN)..].to_vec()));
+                } else if let Some(t) = tables.iter_mut().find(|t| t.0 == pid) {
+                    t.1.extend_from_slice(&b[from..]);
+                }
+                let mut whole: Vec<u8> = Vec::new();
+                if let Some(t) = tables.iter().find(|t| t.0 == pid) {
+                    if t.1.len() >= 3 && t.1.len() >= 3 + (be16(&t.1, 1) & 0xfff) as usize {
+                        whole = t.1[..3 + (be16(&t.1, 1) & 0xfff) as usize].to_vec();
+                    }
+                }
+                if whole.len() < 12 {
+                    continue;
+                }
+                let end = whole.len() - 4;
+                if pid == 0 && whole[0] == 0 {
+                    let mut k = 8;
+                    while k + 4 <= end {
+                        if be16(&whole, k) != 0 {
+                            let p = be16(&whole, k + 2) & 0x1fff;
+                            if !maps.contains(&p) {
+                                maps.push(p);
+                            }
+                        }
+                        k += 4;
+                    }
+                } else if whole[0] == 2 {
+                    let mut k = 12 + (be16(&whole, 10) & 0xfff) as usize;
+                    while k + 5 <= end {
+                        let p = be16(&whole, k + 1) & 0x1fff;
+                        let n = (be16(&whole, k + 3) & 0xfff) as usize;
+                        let codec = codec_of(whole[k] as u32, &whole[k + 5..(k + 5 + n).min(end)]);
+                        if codec != CodecId::None && !self.tracks.iter().any(|t| t.pid == p) {
+                            let mut t = Track::new(p, codec);
+                            read_language(&whole[k + 5..(k + 5 + n).min(end)], &mut t.info);
+                            t.info.tag = format!("[{}][0][0][0]", whole[k]);
+                            self.tracks.push(t);
+                        }
+                        k += 5 + n;
+                    }
+                    maps.retain(|m| *m != pid);
+                    known = maps.is_empty();
+                }
+                continue;
+            }
+            self.take(&b, pid, starts, access, from, at);
+            while let Some(p) = self.ready.pop_front() {
+                self.tracks[p.stream].learn(&p);
+                if p.key && p.dts != NOPTS {
+                    self.tracks[p.stream].keys.push((p.pts, p.pos as u64));
+                }
+            }
+        }
+        self.finish_all();
+        while let Some(p) = self.ready.pop_front() {
+            self.tracks[p.stream].learn(&p);
+        }
+        if self.tracks.is_empty() {
+            return err("the transport stream has no streams that are known");
+        }
+        let mut from = NOPTS;
+        let mut to = NOPTS;
+        for t in &mut self.tracks {
+            if t.info.kind == MediaType::Video && !t.info.frame_rate.is_valid() && t.pictures > 1 && t.end > t.first {
+                let r = (t.pictures - 1) as f64 * 90000.0 / (t.end - t.first) as f64;
+                t.info.frame_rate = Rational::from_f64(r, 1001);
+            }
+            t.info.start_time = t.first;
+            t.forget();
+            if t.first != NOPTS {
+                t.info.duration = t.end - t.first;
+                from = if from == NOPTS || t.first < from { t.first } else { from };
+                to = if t.end > to { t.end } else { to };
+            }
+            self.container.streams.push(t.info.clone());
+        }
+        if from != NOPTS {
+            self.container.start_time = rescale(from, CLOCK, MICROS);
+            self.container.duration = rescale(to - from, CLOCK, MICROS);
+            if self.container.duration > 0 {
+                self.container.bit_rate = (self.source.len() as i128 * 8_000_000 / self.container.duration as i128) as i64;
+            }
+        }
+        self.source.seek(self.start);
+        self.ended = false;
+        Ok(())
+    }
+
+    fn take(&mut self, b: &[u8], pid: u32, starts: bool, access: bool, from: usize, at: u64) {
+        for i in 0..self.tracks.len() {
+            if self.tracks[i].pid != pid {
+                continue;
+            }
+            let t = &mut self.tracks[i];
+            if starts {
+                t.finish(i, &mut self.ready);
+                t.open = true;
+                t.key = access;
+                t.pos = at as i64;
+            }
+            if t.open {
+                t.unit.extend_from_slice(&b[from..]);
+                // A unit that states its length needn't wait for the next one.
+                if t.unit.len() >= 6 {
+                    let n = be16(&t.unit, 4) as usize;
+                    if n > 0 && t.unit.len() >= n + 6 {
+                        t.finish(i, &mut self.ready);
+                    }
+                }
+            }
+            return;
+        }
+    }
+
+    fn finish_all(&mut self) {
+        for i in 0..self.tracks.len() {
+            self.tracks[i].finish(i, &mut self.ready);
+        }
+    }
+}
+
+fn read_language(d: &[u8], s: &mut StreamInfo) {
+    let mut at = 0;
+    while at + 2 <= d.len() {
+        let n = d[at + 1] as usize;
+        if d[at] == 10 && n >= 3 && at + 5 <= d.len() {
+            let l = String::from_utf8_lossy(&d[at + 2..at + 5]).to_string();
+            if l != "und" {
+                s.metadata.set("language", &l);
+            }
+        }
+        at += 2 + n;
+    }
+}
+
+impl Demuxer for TsDemuxer {
+    fn container(&self) -> &Container {
+        &self.container
+    }
+
+    fn next_packet(&mut self) -> Result<Option<Packet>> {
+        loop {
+            if let Some(p) = self.ready.pop_front() {
+                return Ok(Some(p));
+            }
+            if self.ended {
+                return Ok(None);
+            }
+            let at = self.source.pos();
+            match self.read_one()? {
+                Some(b) => {
+                    if let Some((pid, starts, access, from)) = open_packet(&b) {
+                        self.take(&b, pid, starts, access, from, at);
+                    }
+                }
+                None => {
+                    self.ended = true;
+                    self.finish_all();
+                }
+            }
+        }
+    }
+
+    fn seek_to(&mut self, us: i64) -> Result<bool> {
+        let mut lead = 0;
+        for i in 0..self.tracks.len() {
+            if self.tracks[i].info.kind == MediaType::Video {
+                lead = i;
+                break;
+            }
+        }
+        let wanted = rescale(us, MICROS, CLOCK);
+        let mut place = self.start;
+        for (t, at) in &self.tracks[lead].keys {
+            if *t <= wanted {
+                place = *at;
+            }
+        }
+        for t in &mut self.tracks {
+            t.forget();
+        }
+        self.ready.clear();
+        self.ended = false;
+        self.source.seek(place);
+        Ok(true)
+    }
+}

@@ -221,10 +221,12 @@ pub struct Packet {
     pub key: bool,
     pub bytes: Vec<u8>,
     pub pos: i64,
+    /// Samples to leave out at the end of the sound that this decodes to.
+    pub trim: usize,
 }
 
 impl Packet {
     pub fn new(bytes: Vec<u8>) -> Packet {
-        Packet { stream: 0, pts: NOPTS, dts: NOPTS, duration: 0, key: true, bytes, pos: -1 }
+        Packet { stream: 0, pts: NOPTS, dts: NOPTS, duration: 0, key: true, bytes, pos: -1, trim: 0 }
     }
 }

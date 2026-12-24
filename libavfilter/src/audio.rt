@@ -32,6 +32,23 @@ fn remade(a: &AudioFrame, v: &[f64], fmt: SampleFmt) -> Frame {
     Frame::Audio(o)
 }
 
+/// Like `remade`, but whole numbers lose their fraction, as they do in most of ffmpeg's filters.
+fn remade_cut(a: &AudioFrame, v: &mut [f64], fmt: SampleFmt) -> Frame {
+    cut(v, fmt);
+    remade(a, v, fmt)
+}
+
+fn cut(v: &mut [f64], fmt: SampleFmt) {
+    let k = match fmt {
+        SampleFmt::S16 => 32768.0,
+        SampleFmt::S32 => 2147483648.0,
+        _ => return,
+    };
+    for x in v.iter_mut() {
+        *x = (*x * k).trunc() / k;
+    }
+}
+
 pub struct Volume {
     text: String,
     fixed: Option<f64>,
@@ -198,7 +215,7 @@ impl Filter for AudioFade {
                     }
                 }
             }
-            out.send(remade(&a, &v, a.fmt()));
+            out.send(remade_cut(&a, &mut v, a.fmt()));
         }
         Ok(())
     }
@@ -230,7 +247,7 @@ impl Biquad {
         Ok(Biquad {
             kind: k.to_string(),
             freq: a.number(&["frequency", "f"], freq)?,
-            width: a.number(&["width", "w"], if shelf { 0.5 } else if k == "equalizer" { 1.0 } else { 0.707 })?,
+            width: a.number(&["width", "w"], if shelf || k == "bandpass" || k == "bandreject" { 0.5 } else if k == "equalizer" { 1.0 } else { 0.707 })?,
             width_type: a.text(&["width_type", "t"], "q"),
             gain: a.number(&["gain", "g"], 0.0)?,
             poles: a.integer(&["poles", "p"], 2)?,
@@ -238,6 +255,43 @@ impl Biquad {
             c: [0.0; 5],
             state: Vec::new(),
         })
+    }
+}
+
+impl Biquad {
+    /// The same in single precision, for samples that need no more. The sum's order matters for the last bit.
+    fn run_single(&mut self, a: &AudioFrame, out: &mut Output) -> Result<()> {
+        let mut v = a.samples.to_f32();
+        let n = a.channels;
+        let scale = if a.fmt() == SampleFmt::S16 { 32768.0f32 } else { 1.0 };
+        let c = self.c;
+        let (b0, b1, b2) = (c[0] as f32, c[1] as f32, c[2] as f32);
+        let (a1, a2) = (-c[3] as f32, -c[4] as f32);
+        let wet = self.mix as f32;
+        let dry = 1.0 - wet;
+        for ch in 0..n {
+            let s = &mut self.state[ch];
+            let (mut i1, mut i2, mut o1, mut o2) = (s[0] as f32, s[1] as f32, s[2] as f32, s[3] as f32);
+            let mut i = ch;
+            while i < v.len() {
+                let x = v[i] * scale;
+                let y = i2 * b2 + i1 * b1 + x * b0 + o2 * a2 + o1 * a1;
+                i2 = i1;
+                i1 = x;
+                o2 = o1;
+                o1 = y;
+                let r = y * wet + x * dry;
+                v[i] = if scale > 1.0 { r.trunc() / scale } else { r };
+                i += n;
+            }
+            *s = [i1 as f64, i2 as f64, o1 as f64, o2 as f64];
+        }
+        let mut wide = Vec::with_capacity(v.len());
+        for x in &v {
+            wide.push(*x as f64);
+        }
+        out.send(remade(a, &wide, a.fmt()));
+        Ok(())
     }
 }
 
@@ -261,7 +315,9 @@ impl Filter for Biquad {
             "s" => sin / 2.0 * ((a + 1.0 / a) * (1.0 / self.width - 1.0) + 2.0).sqrt(),
             _ => sin / (2.0 * self.width),
         };
-        let beta = 2.0 * a.sqrt() * alpha;
+        // `bass` and `treble` are a little softer than the shelves that they are otherwise the same as.
+        let soft = self.kind == "bass" || self.kind == "treble";
+        let beta = if soft { (2.0 * a).sqrt() } else { 2.0 * a.sqrt() } * alpha;
         let (b0, b1, b2, a0, a1, a2) = match self.kind.as_str() {
             "lowpass" if self.poles == 1 => {
                 let k = -(-w0).exp();
@@ -301,6 +357,9 @@ impl Filter for Biquad {
 
     fn push(&mut self, _pad: usize, frame: Frame, out: &mut Output) -> Result<()> {
         if let Frame::Audio(a) = frame {
+            if a.fmt() != SampleFmt::F64 && a.fmt() != SampleFmt::S32 {
+                return self.run_single(&a, out);
+            }
             let mut v = a.samples.to_f64();
             let n = a.channels;
             let c = self.c;
@@ -318,7 +377,7 @@ impl Filter for Biquad {
                     i += n;
                 }
             }
-            out.send(remade(&a, &v, a.fmt()));
+            out.send(remade_cut(&a, &mut v, a.fmt()));
         }
         Ok(())
     }
@@ -733,6 +792,21 @@ impl Filter for Pan {
 
     fn push(&mut self, _pad: usize, frame: Frame, out: &mut Output) -> Result<()> {
         if let Frame::Audio(a) = frame {
+            if let Samples::S16(v) = &a.samples {
+                let mut m = Vec::with_capacity(self.rows.len());
+                for (_, row) in &self.rows {
+                    let mut r = vec![0.0; a.channels];
+                    for (c, g) in row {
+                        r[*c] += *g;
+                    }
+                    m.push(r);
+                }
+                let o = swresample::mix::apply_s16(v, a.channels, &m);
+                let mut f = AudioFrame::new(self.rows.len(), a.sample_rate, Samples::S16(o));
+                f.pts = a.pts;
+                out.send(Frame::Audio(f));
+                return Ok(());
+            }
             let v = a.samples.to_f64();
             let mut o = Vec::with_capacity(a.count() * self.rows.len());
             for part in v.chunks(a.channels) {
@@ -973,6 +1047,17 @@ impl Filter for Delay {
         if let Frame::Audio(a) = frame {
             if self.next == NOPTS {
                 self.next = if a.pts == NOPTS { 0 } else { a.pts };
+                // What all channels wait for comes first, on its own.
+                let mut least = self.longest;
+                for d in &self.delays {
+                    least = if *d < least { *d } else { least };
+                }
+                self.longest -= least;
+                while least > 0 {
+                    let n = if least > 2048 { 2048 } else { least };
+                    self.give(n, out);
+                    least -= n;
+                }
             }
             for part in a.samples.to_f64().chunks(a.channels) {
                 for (k, s) in part.iter().enumerate() {
@@ -985,7 +1070,12 @@ impl Filter for Delay {
     }
 
     fn finish(&mut self, _pad: usize, out: &mut Output) -> Result<()> {
-        self.give(self.longest, out);
+        let mut left = self.longest;
+        while left > 0 {
+            let n = if left > 2048 { 2048 } else { left };
+            self.give(n, out);
+            left -= n;
+        }
         Ok(())
     }
 }
@@ -1010,7 +1100,7 @@ impl Echo {
             let mut v = Vec::new();
             for p in t.split('|') {
                 match p.trim().parse::<f64>() {
-                    Ok(x) if x > 0.0 && x <= 90000.0 => v.push(x),
+                    Ok(x) if x > 0.0 && x <= 90000.0 => v.push(x as f32 as f64),
                     _ => return fail(format!("aecho: invalid number '{}'", p)),
                 }
             }
@@ -1021,8 +1111,9 @@ impl Echo {
         let last = decays[decays.len() - 1];
         decays.resize(delays.len(), last);
         Ok(Echo {
-            gain_in: a.number(&["in_gain"], 0.6)?,
-            gain_out: a.number(&["out_gain"], 0.3)?,
+            // ffmpeg keeps these in single precision, which shows in the last bit.
+            gain_in: a.number(&["in_gain"], 0.6)? as f32 as f64,
+            gain_out: a.number(&["out_gain"], 0.3)? as f32 as f64,
             delays,
             decays,
             history: Vec::new(),
@@ -1036,11 +1127,14 @@ impl Echo {
 
     fn run(&mut self, v: &[f64]) -> Vec<f64> {
         let mut o = Vec::with_capacity(v.len());
+        let single = self.fmt == SampleFmt::S16;
         for s in v {
             let n = self.history.len();
             let mut y = s * self.gain_in;
             for (d, k) in self.delays.iter().zip(self.decays.iter()) {
-                y += self.history[n - *d as usize * self.channels] * k;
+                let past = self.history[n - *d as usize * self.channels];
+                // For 16-bit samples ffmpeg rounds this product to single precision.
+                y += if single { (past as f32 * *k as f32) as f64 } else { past * k };
             }
             self.history.push(*s);
             o.push(y * self.gain_out);
@@ -1072,21 +1166,28 @@ impl Filter for Echo {
 
     fn push(&mut self, _pad: usize, frame: Frame, out: &mut Output) -> Result<()> {
         if let Frame::Audio(a) = frame {
-            let o = self.run(&a.samples.to_f64());
+            let mut o = self.run(&a.samples.to_f64());
             if self.next == NOPTS {
                 self.next = if a.pts == NOPTS { 0 } else { a.pts };
             }
             self.next += a.count() as i64;
-            out.send(remade(&a, &o, a.fmt()));
+            out.send(remade_cut(&a, &mut o, a.fmt()));
         }
         Ok(())
     }
 
     fn finish(&mut self, _pad: usize, out: &mut Output) -> Result<()> {
-        let o = self.run(&vec![0.0; self.longest * self.channels]);
-        let mut f = AudioFrame::new(self.channels, self.rate, Samples::from_f64(&o, self.fmt));
-        f.pts = self.next;
-        out.send(Frame::Audio(f));
+        let mut left = self.longest;
+        while left > 0 {
+            let n = if left > 2048 { 2048 } else { left };
+            let mut o = self.run(&vec![0.0; n * self.channels]);
+            cut(&mut o, self.fmt);
+            let mut f = AudioFrame::new(self.channels, self.rate, Samples::from_f64(&o, self.fmt));
+            f.pts = self.next;
+            self.next += n as i64;
+            left -= n;
+            out.send(Frame::Audio(f));
+        }
         Ok(())
     }
 }

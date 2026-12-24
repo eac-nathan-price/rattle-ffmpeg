@@ -42,20 +42,30 @@ pub fn ulaw_to_linear(code: u8) -> i16 {
     }
 }
 
-/// For each of the 65,536 samples, the code whose value is nearest.
-fn compand_table(expand: fn(u8) -> i16) -> Vec<u8> {
-    let mut pairs: Vec<(i32, u8)> = Vec::new();
-    for c in 0..256 {
-        pairs.push((expand(c as u8) as i32, c as u8));
-    }
-    pairs.sort_by_key(|p| p.0 * 256 + p.1 as i32);
-    let mut out = Vec::with_capacity(65536);
-    let mut at = 0;
-    for s in -32768i32..32768 {
-        while at + 1 < 256 && (pairs[at + 1].0 - s).abs() <= (pairs[at].0 - s).abs() {
+/// For each of the 65,536 samples, its code. Samples lose two bits first, and halfway between two levels lies the
+/// limit from which the larger one is used.
+fn compand_table(expand: fn(u8) -> i16, mask: u8) -> Vec<u8> {
+    let mut size = vec![127u8; 8193];
+    let mut at = 1;
+    for i in 0..127u8 {
+        let low = expand(i ^ mask) as i32;
+        let high = expand((i + 1) ^ mask) as i32;
+        let limit = (low + high + 4) >> 3;
+        while (at as i32) < limit {
+            size[at] = i;
             at += 1;
         }
-        out.push(pairs[at].1);
+    }
+    let mut out = Vec::with_capacity(65536);
+    for s in -32768i32..32768 {
+        let v = s >> 2;
+        out.push(if v == 0 {
+            mask
+        } else if v > 0 {
+            size[v as usize] ^ mask
+        } else {
+            size[-v as usize] ^ mask ^ 0x80
+        });
     }
     out
 }
@@ -179,8 +189,8 @@ impl PcmEncoder {
         info.block_align = info.bits_per_sample as usize / 8 * info.channels;
         info.bit_rate = info.sample_rate as i64 * info.block_align as i64 * 8;
         let table = match info.codec {
-            CodecId::PcmAlaw => compand_table(alaw_to_linear),
-            CodecId::PcmMulaw => compand_table(ulaw_to_linear),
+            CodecId::PcmAlaw => compand_table(alaw_to_linear, 0xd5),
+            CodecId::PcmMulaw => compand_table(ulaw_to_linear, 0xff),
             _ => Vec::new(),
         };
         Ok(PcmEncoder { info, table })

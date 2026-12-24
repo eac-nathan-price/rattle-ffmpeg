@@ -33,6 +33,12 @@ impl Resampler {
             o.pts = f.pts;
             return Some(o);
         }
+        if let (true, SampleFmt::S16, Samples::S16(v)) = (same_rate, self.fmt, &f.samples) {
+            let m = mix::matrix(f.channels, self.channels);
+            let mut o = AudioFrame::new(self.channels, self.sample_rate, Samples::S16(mix::apply_s16(v, f.channels, &m)));
+            o.pts = f.pts;
+            return Some(o);
+        }
         let mut v = f.samples.to_f64();
         if f.channels != self.channels {
             v = mix::remix(&v, f.channels, self.channels);

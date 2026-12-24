@@ -342,9 +342,10 @@ impl Filter for Edges {
                     }
                 }
                 let at = |x: i64, y: i64| {
-                    let x = if x < 0 { 0 } else if x >= w as i64 { w - 1 } else { x as usize };
-                    let y = if y < 0 { 0 } else if y >= h as i64 { h - 1 } else { y as usize };
-                    from.at(x, y) as i32
+                    // The picture is mirrored at its left and top, and its last pixels are repeated.
+                    let x = if x < 0 { 1 } else { x as usize };
+                    let y = if y < 0 { 1 } else { y as usize };
+                    from.at(if x >= w { w - 1 } else { x }, if y >= h { h - 1 } else { y }) as i32
                 };
                 let mut size = vec![0i32; w * h];
                 let mut way = vec![0u8; w * h];

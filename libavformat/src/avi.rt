@@ -77,6 +77,18 @@ impl AviDemuxer {
                     source.seek(next + 8 + size + (size & 1));
                     continue;
                 }
+                b"vprp" => {
+                    let b = source.read_up_to(n as usize)?;
+                    // The whole picture's shape, as two 16-bit numbers, then its size.
+                    if b.len() >= 32 && !tracks.is_empty() {
+                        let last = tracks.len() - 1;
+                        let shape = le32(&b, 20) as i64;
+                        let (w, h) = (le32(&b, 24) as i64, le32(&b, 28) as i64);
+                        if shape >> 16 > 0 && shape & 0xffff > 0 && w > 0 && h > 0 {
+                            tracks[last].info.sar = Rational::new((shape >> 16) * h, (shape & 0xffff) * w).reduced();
+                        }
+                    }
+                }
                 b"idx1" => {
                     let b = source.read_up_to(n as usize)?;
                     let mut i = 0;

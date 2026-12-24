@@ -1,0 +1,436 @@
+//! Writes Matroska and WebM files.
+
+use crate::format::Muxer;
+use crate::mkv::{wants_title, CLUSTER, NAMES, SEGMENT};
+use avcodec::{aacconf, nal};
+use avutil::color::{Matrix, Range};
+use avutil::dict::Dict;
+use avutil::error::{fail, Result};
+use avutil::frame::Packet;
+use avutil::io::Sink;
+use avutil::rational::{rescale, Rational, NOPTS};
+use avutil::stream::{CodecId, MediaType, StreamInfo};
+
+const MILLIS: Rational = Rational::new(1, 1000);
+/// A cluster ends once it holds this much, in bytes or in milliseconds.
+const FULL: usize = 5 << 20;
+const LONG: i64 = 5000;
+
+struct Track {
+    info: StreamInfo,
+    /// Added to every time, since times below 0 can't be written.
+    delay: i64,
+    end: i64,
+}
+
+pub struct MkvMuxer {
+    sink: Sink,
+    webm: bool,
+    tracks: Vec<Track>,
+    metadata: Dict,
+    /// Where the segment's contents start.
+    base: u64,
+    /// Places of the parts that the first element points to.
+    parts: Vec<(u32, u64)>,
+    length_at: u64,
+    tag_places: Vec<u64>,
+    cluster: Vec<u8>,
+    cluster_time: i64,
+    cluster_at: u64,
+    cues: Vec<(i64, usize, u64)>,
+    end: i64,
+}
+
+fn put_id(o: &mut Vec<u8>, id: u32) {
+    let b = id.to_be_bytes();
+    let skip = (id.leading_zeros() / 8) as usize;
+    o.extend_from_slice(&b[skip..]);
+}
+
+/// Writes a size in as few bytes as hold it.
+fn put_size(o: &mut Vec<u8>, n: u64) {
+    let mut len = 1;
+    while len < 8 && n >= (1u64 << (7 * len)) - 1 {
+        len += 1;
+    }
+    let v = n | 1u64 << (7 * len);
+    o.extend_from_slice(&v.to_be_bytes()[8 - len..]);
+}
+
+fn put(o: &mut Vec<u8>, id: u32, body: &[u8]) {
+    put_id(o, id);
+    put_size(o, body.len() as u64);
+    o.extend_from_slice(body);
+}
+
+fn put_number(o: &mut Vec<u8>, id: u32, v: u64) {
+    let b = v.to_be_bytes();
+    let mut skip = (v.leading_zeros() / 8) as usize;
+    if skip > 7 {
+        skip = 7;
+    }
+    put(o, id, &b[skip..]);
+}
+
+fn put_real(o: &mut Vec<u8>, id: u32, v: f64) {
+    put(o, id, &v.to_bits().to_be_bytes());
+}
+
+/// An element of a given length whose contents don't matter.
+fn put_void(o: &mut Vec<u8>, len: usize) {
+    o.push(0xec);
+    if len < 10 {
+        o.push(0x80 | (len - 2) as u8);
+        o.resize(o.len() + len - 2, 0);
+    } else {
+        let v = (len - 9) as u64 | 1u64 << 56;
+        o.extend_from_slice(&v.to_be_bytes());
+        o.resize(o.len() + len - 9, 0);
+    }
+}
+
+fn name_of(s: &StreamInfo) -> Option<&'static str> {
+    for (id, name) in NAMES.iter() {
+        if *id == s.codec {
+            return Some(name);
+        }
+    }
+    None
+}
+
+fn clock(ms: i64) -> String {
+    format!("{:02}:{:02}:{:02}.{:03}000000", ms / 3_600_000, ms / 60_000 % 60, ms / 1000 % 60, ms % 1000)
+}
+
+const SEEK_ROOM: usize = 160;
+
+impl MkvMuxer {
+    pub fn new(sink: Sink, webm: bool) -> MkvMuxer {
+        MkvMuxer {
+            sink,
+            webm,
+            tracks: Vec::new(),
+            metadata: Dict::new(),
+            base: 0,
+            parts: Vec::new(),
+            length_at: 0,
+            tag_places: Vec::new(),
+            cluster: Vec::new(),
+            cluster_time: 0,
+            cluster_at: 0,
+            cues: Vec::new(),
+            end: 0,
+        }
+    }
+
+    fn describe(&self, i: usize) -> Result<Vec<u8>> {
+        let s = &self.tracks[i].info;
+        let name = match name_of(s) {
+            Some(n) => n,
+            None => return fail(format!("{} can't be kept in Matroska", s.codec.name())),
+        };
+        let allowed = match s.codec {
+            CodecId::Vp8 | CodecId::Vp9 | CodecId::Av1 | CodecId::Vorbis | CodecId::Opus => true,
+            _ => false,
+        };
+        if self.webm && !allowed {
+            return fail("Only VP8 or VP9 or AV1 video and Vorbis or Opus audio are supported for WebM.".to_string());
+        }
+        let mut o = Vec::new();
+        put_number(&mut o, 0xd7, i as u64 + 1);
+        put_number(&mut o, 0x73c5, i as u64 + 1);
+        put_number(&mut o, 0x9c, 0);
+        put(&mut o, 0x22_b59c, s.metadata.get("language").unwrap_or("und").as_bytes());
+        if let Some(t) = s.metadata.get("title") {
+            put(&mut o, 0x536e, t.as_bytes());
+        }
+        put_number(&mut o, 0x88, if s.is_default { 1 } else { 0 });
+        put(&mut o, 0x86, name.as_bytes());
+        if self.tracks[i].delay > 0 {
+            let ns = s.priming as i128 * 1_000_000_000 / s.sample_rate as i128;
+            put_number(&mut o, 0x56aa, ns as u64);
+        }
+        put_number(&mut o, 0x83, match s.kind {
+            MediaType::Video => 1,
+            MediaType::Audio => 2,
+            _ => 17,
+        });
+        if s.kind == MediaType::Video {
+            if s.frame_rate.is_valid() {
+                put_number(&mut o, 0x23_e383, (1e9 / s.frame_rate.to_f64()) as u64);
+            }
+            let mut v = Vec::new();
+            put_number(&mut v, 0xb0, s.width as u64);
+            put_number(&mut v, 0xba, s.height as u64);
+            if s.sar.is_valid() && s.sar.num != s.sar.den {
+                let w = (s.width as f64 * s.sar.to_f64()).round() as u64;
+                put_number(&mut v, 0x54b0, w);
+                put_number(&mut v, 0x54ba, s.height as u64);
+            }
+            let mut c = Vec::new();
+            match s.color.matrix {
+                Matrix::Bt709 => put_number(&mut c, 0x55b1, 1),
+                Matrix::Bt601 => put_number(&mut c, 0x55b1, 6),
+                Matrix::Bt2020 => put_number(&mut c, 0x55b1, 9),
+                Matrix::Unknown => {}
+            }
+            match s.color.range {
+                Range::Limited => put_number(&mut c, 0x55b9, 1),
+                Range::Full => put_number(&mut c, 0x55b9, 2),
+                Range::Unknown => {}
+            }
+            if !c.is_empty() {
+                put(&mut v, 0x55b0, &c);
+            }
+            put(&mut o, 0xe0, &v);
+        } else if s.kind == MediaType::Audio {
+            let mut v = Vec::new();
+            put_number(&mut v, 0x9f, s.channels as u64);
+            put_real(&mut v, 0xb5, s.sample_rate as f64);
+            let bits = if s.codec.is_pcm() { s.codec.pcm_bits() } else { s.bits_per_sample };
+            if bits > 0 {
+                put_number(&mut v, 0x6264, bits as u64);
+            }
+            put(&mut o, 0xe1, &v);
+        }
+        let extra = match s.codec {
+            CodecId::H264 => {
+                let c = nal::to_avcc(&s.extradata);
+                if c.is_empty() {
+                    return fail("H.264 in Matroska needs its parameter sets at the start".to_string());
+                }
+                c
+            }
+            CodecId::Flac if s.extradata.len() >= 34 => {
+                let mut b = b"fLaC\x80\0\0\x22".to_vec();
+                b.extend_from_slice(&s.extradata[..34]);
+                b
+            }
+            _ => s.extradata.clone(),
+        };
+        if !extra.is_empty() {
+            put(&mut o, 0x63a2, &extra);
+        }
+        let mut t = Vec::new();
+        put(&mut t, 0xae, &o);
+        Ok(t)
+    }
+
+    fn part(&mut self, id: u32, body: &[u8]) -> Result<()> {
+        self.parts.push((id, self.sink.pos() - self.base));
+        let mut o = Vec::new();
+        put(&mut o, id, body);
+        self.sink.write(&o)
+    }
+
+    fn end_cluster(&mut self) -> Result<()> {
+        if self.cluster.is_empty() {
+            return Ok(());
+        }
+        let b = std::mem::take(&mut self.cluster);
+        let mut o = Vec::new();
+        put(&mut o, CLUSTER, &b);
+        self.sink.write(&o)
+    }
+}
+
+fn simple_tag(k: &str, v: &str) -> Vec<u8> {
+    let mut t = Vec::new();
+    put(&mut t, 0x45a3, k.as_bytes());
+    put(&mut t, 0x4487, v.as_bytes());
+    let mut o = Vec::new();
+    put(&mut o, 0x67c8, &t);
+    o
+}
+
+impl Muxer for MkvMuxer {
+    fn start(&mut self, streams: &mut Vec<StreamInfo>, metadata: &Dict) -> Result<()> {
+        self.metadata = metadata.clone();
+        for s in streams.iter_mut() {
+            s.time_base = MILLIS;
+            let delay = if s.priming > 0 && s.sample_rate > 0 && s.kind == MediaType::Audio {
+                rescale(s.priming as i64, Rational::new(1, s.sample_rate as i64), MILLIS)
+            } else {
+                0
+            };
+            self.tracks.push(Track { info: s.clone(), delay, end: 0 });
+        }
+        let mut list = Vec::new();
+        for i in 0..self.tracks.len() {
+            list.extend_from_slice(&self.describe(i)?);
+        }
+
+        let mut h = Vec::new();
+        for (id, v) in [(0x4286u32, 1u64), (0x42f7, 1), (0x42f2, 4), (0x42f3, 8)] {
+            put_number(&mut h, id, v);
+        }
+        put(&mut h, 0x4282, if self.webm { b"webm" } else { b"matroska" });
+        put_number(&mut h, 0x4287, 4);
+        put_number(&mut h, 0x4285, 2);
+        let mut o = Vec::new();
+        put(&mut o, 0x1a45_dfa3, &h);
+        put_id(&mut o, SEGMENT);
+        // The size isn't known yet, and these bytes say so.
+        o.extend_from_slice(&[1, 255, 255, 255, 255, 255, 255, 255]);
+        self.sink.write(&o)?;
+        self.base = self.sink.pos();
+        let mut o = Vec::new();
+        put_void(&mut o, SEEK_ROOM);
+        self.sink.write(&o)?;
+
+        let mut i = Vec::new();
+        put_number(&mut i, 0x2a_d7b1, 1_000_000);
+        if let Some(t) = wants_title(metadata) {
+            put(&mut i, 0x7ba9, t.as_bytes());
+        }
+        put(&mut i, 0x4d80, b"rattle-ffmpeg");
+        put(&mut i, 0x5741, b"rattle-ffmpeg");
+        put_real(&mut i, 0x4489, 0.0);
+        self.part(0x1549_a966, &i)?;
+        self.length_at = self.sink.pos() - 8;
+        self.part(0x1654_ae6b, &list)?;
+
+        let mut tags = Vec::new();
+        let mut t = Vec::new();
+        put(&mut t, 0x63c0, &[]);
+        let mut any = false;
+        for (k, v) in &self.metadata.items {
+            if !k.eq_ignore_ascii_case("title") {
+                t.extend_from_slice(&simple_tag(&k.to_ascii_uppercase(), v));
+                any = true;
+            }
+        }
+        if any {
+            put(&mut tags, 0x7373, &t);
+        }
+        // The length of each track is filled in at the end.
+        let mut places = Vec::new();
+        for (i, track) in self.tracks.iter().enumerate() {
+            let mut target = Vec::new();
+            put_number(&mut target, 0x63c5, i as u64 + 1);
+            let mut t = Vec::new();
+            put(&mut t, 0x63c0, &target);
+            for (k, v) in &track.info.metadata.items {
+                let known = k.eq_ignore_ascii_case("language") || k.eq_ignore_ascii_case("title") || k.eq_ignore_ascii_case("duration");
+                if !known && !k.eq_ignore_ascii_case("handler_name") && !k.eq_ignore_ascii_case("vendor_id") {
+                    t.extend_from_slice(&simple_tag(&k.to_ascii_uppercase(), v));
+                }
+            }
+            t.extend_from_slice(&simple_tag("DURATION", &clock(0)));
+            put(&mut tags, 0x7373, &t);
+            places.push(tags.len());
+        }
+        self.part(0x1254_c367, &tags)?;
+        let end = self.sink.pos();
+        for p in places {
+            self.tag_places.push(end - (tags.len() - p) as u64 - 18);
+        }
+        Ok(())
+    }
+
+    fn put(&mut self, p: &Packet) -> Result<()> {
+        let i = p.stream;
+        let pts = if p.pts != NOPTS { p.pts } else { p.dts };
+        if pts == NOPTS {
+            return fail("a packet has no time, which Matroska needs".to_string());
+        }
+        let time = pts + self.tracks[i].delay;
+        let video = self.tracks[i].info.kind == MediaType::Video;
+        let mut bytes: Option<Vec<u8>> = None;
+        if self.tracks[i].info.codec == CodecId::H264 && !nal::is_avcc(&self.tracks[i].info.extradata) {
+            bytes = Some(nal::to_lengths(&p.bytes));
+        }
+        let body: &[u8] = match &bytes {
+            Some(b) => b,
+            None if self.tracks[i].info.codec == CodecId::Aac => aacconf::without_adts(&p.bytes),
+            None => &p.bytes,
+        };
+        let has_video = self.tracks.iter().any(|t| t.info.kind == MediaType::Video);
+        let since = time - self.cluster_time;
+        let split = self.cluster.len() > FULL
+            || since > LONG
+            || since < -30000
+            || since > 30000
+            || video && p.key && self.cluster.len() > 1024 && since > 0;
+        if self.cluster.is_empty() || split {
+            self.end_cluster()?;
+            self.cluster_time = if time < 0 { 0 } else { time };
+            self.cluster_at = self.sink.pos() - self.base;
+            let t = self.cluster_time as u64;
+            put_number(&mut self.cluster, 0xe7, t);
+            if !has_video {
+                self.cues.push((self.cluster_time, i, self.cluster_at));
+            }
+        }
+        if video && p.key {
+            self.cues.push((time, i, self.cluster_at));
+        }
+        let relative = (time - self.cluster_time) as i16;
+        let mut head = Vec::new();
+        put_size(&mut head, i as u64 + 1);
+        head.extend_from_slice(&relative.to_be_bytes());
+        let end = time + p.duration;
+        let t = &mut self.tracks[i];
+        t.end = if end > t.end { end } else { t.end };
+        self.end = if end > self.end { end } else { self.end };
+        if self.tracks[i].info.kind == MediaType::Subtitle {
+            // A subtitle needs its length, and only a group can say it.
+            head.push(0);
+            head.extend_from_slice(body);
+            let mut g = Vec::new();
+            put(&mut g, 0xa1, &head);
+            put_number(&mut g, 0x9b, p.duration as u64);
+            put(&mut self.cluster, 0xa0, &g);
+            return Ok(());
+        }
+        head.push(if p.key { 0x80 } else { 0 });
+        put_id(&mut self.cluster, 0xa3);
+        put_size(&mut self.cluster, (head.len() + body.len()) as u64);
+        self.cluster.extend_from_slice(&head);
+        self.cluster.extend_from_slice(body);
+        Ok(())
+    }
+
+    fn end(&mut self, _streams: &[StreamInfo]) -> Result<()> {
+        self.end_cluster()?;
+        let mut c = Vec::new();
+        for (time, track, place) in &self.cues {
+            let mut at = Vec::new();
+            put_number(&mut at, 0xf7, *track as u64 + 1);
+            put_number(&mut at, 0xf1, *place);
+            let mut p = Vec::new();
+            put_number(&mut p, 0xb3, if *time < 0 { 0 } else { *time } as u64);
+            put(&mut p, 0xb7, &at);
+            put(&mut c, 0xbb, &p);
+        }
+        if !c.is_empty() {
+            self.part(0x1c53_bb6b, &c)?;
+        }
+        if self.sink.can_seek() {
+            let size = (self.sink.pos() - self.base) | 1u64 << 56;
+            self.sink.patch(self.base - 8, &size.to_be_bytes())?;
+            let mut s = Vec::new();
+            for (id, place) in &self.parts {
+                let mut e = Vec::new();
+                put(&mut e, 0x53ab, &id.to_be_bytes());
+                put_number(&mut e, 0x53ac, *place);
+                put(&mut s, 0x4dbb, &e);
+            }
+            let mut o = Vec::new();
+            put(&mut o, 0x114d_9b74, &s);
+            let left = SEEK_ROOM - o.len();
+            put_void(&mut o, left);
+            self.sink.patch(self.base, &o)?;
+            self.sink.patch(self.length_at, &(self.end as f64).to_bits().to_be_bytes())?;
+            for (i, at) in self.tag_places.clone().iter().enumerate() {
+                let t = clock(self.tracks[i].end);
+                self.sink.patch(*at, t.as_bytes())?;
+            }
+        }
+        self.sink.finish()
+    }
+
+    fn size(&self) -> u64 {
+        self.sink.pos() + self.cluster.len() as u64
+    }
+}

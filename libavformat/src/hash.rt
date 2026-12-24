@@ -7,7 +7,7 @@ use avutil::error::Result;
 use avutil::frame::Packet;
 use avutil::io::Sink;
 use avutil::md5::{md5_hex, Md5};
-use avutil::rational::{Rational, NOPTS};
+use avutil::rational::NOPTS;
 use avutil::stream::{layout_name, MediaType, StreamInfo};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,13 +51,6 @@ fn time(t: i64) -> String {
 
 impl Muxer for HashMuxer {
     fn start(&mut self, streams: &mut Vec<StreamInfo>, _metadata: &Dict) -> Result<()> {
-        for s in streams.iter_mut() {
-            if s.kind == MediaType::Audio {
-                s.time_base = Rational::new(1, s.sample_rate as i64);
-            } else if s.frame_rate.is_valid() {
-                s.time_base = s.frame_rate.inverse();
-            }
-        }
         if self.kind != HashKind::FrameMd5 && self.kind != HashKind::FrameCrc {
             return Ok(());
         }

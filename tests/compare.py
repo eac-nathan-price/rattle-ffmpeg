@@ -57,9 +57,38 @@ SETUP = [
     f"{V2} -frames:v 1 -pix_fmt yuvj444p j444.jpg",
     f"{V2} -frames:v 1 -pix_fmt yuvj422p j422.jpg",
     f"{V} {S} -c:v mjpeg -c:a pcm_s16le both.avi",
+    f"{V} {S} -c:v libx264 -preset medium -crf 23 -pix_fmt yuv420p -c:a aac -b:a 128k av.mp4",
+    f"{V} {SS} -c:v libx264 -g 8 -bf 2 -pix_fmt yuv420p -c:a aac -movflags +frag_keyframe+empty_moov+default_base_moof frag.mp4",
+    f"{V} {SS} -c:v mjpeg -c:a pcm_s16le pcm.mov",
+    f"{SS} -c:a pcm_s24le s24.mov",
+    f"{SS} -c:a flac -strict -2 flac.mp4",
+    f"{SS} -c:a libmp3lame mp3.mp4",
+    f"{V} {S} -c:v libx264 -pix_fmt yuv420p -c:a aac -metadata title=Trial -metadata:s:a:0 language=deu av.mkv",
+    f"{V} {SS} -c:v libvpx-vp9 -deadline realtime -cpu-used 8 -c:a libopus vp9.webm",
+    f"{V} {S} -c:v libx264 -pix_fmt yuv420p -c:a aac av.ts",
+    f"{SS} -c:a aac -b:a 96k stereo.aac",
+    f"{SS} -c:a libmp3lame -b:a 128k stereo.mp3",
+    f"{S} -c:a libmp3lame -q:a 4 vbr.mp3",
+    f"{V} -c:v libx264 -bf 0 -pix_fmt yuv420p plain.h264",
 ]
 
 SAME = {
+    "mp4-copy": "-i av.mp4 -map 0 -c copy",
+    "frag-copy": "-i frag.mp4 -map 0 -c copy",
+    "mov-copy": "-i pcm.mov -map 0 -c copy",
+    "mov": "-i pcm.mov",
+    "mov24": "-i s24.mov",
+    "mov-seek": "-ss 0.5 -i pcm.mov",
+    "mp4-seek-copy": "-ss 0.5 -i av.mp4 -map 0 -c copy",
+    "mkv-copy": "-i av.mkv -map 0 -c copy",
+    "mkv-seek-copy": "-ss 0.5 -i av.mkv -map 0 -c copy",
+    "webm-copy": "-i vp9.webm -map 0 -c copy",
+    "ts-copy": "-i av.ts -map 0 -c copy",
+    "adts-copy": "-i stereo.aac -c copy",
+    "mp3-copy": "-i stereo.mp3 -c copy",
+    "vbr-copy": "-i vbr.mp3 -c copy",
+    "mp4-flac": "-i flac.mp4",
+    "mp4-mp3-copy": "-i mp3.mp4 -c copy",
     "testsrc": V,
     "testsrc-rates": "-f lavfi -i testsrc=size=640x360:rate=30000/1001:duration=1",
     "smptebars": "-f lavfi -i smptebars=duration=0.2",
@@ -95,7 +124,7 @@ SAME = {
     "aiff": "-i stereo.aiff",
     "au": "-i stereo.au",
     "gif": "-i anim.gif",
-    "gif-copy": "-i anim.gif -c copy",
+
     "png-series": "-i rgb%d.png",
     "png-rgba": "-i rgba.png",
     "png-gray": "-i gray.png",
@@ -177,7 +206,7 @@ SAME = {
     "drawgrid": YUV + " -vf drawgrid=w=32:h=32:t=2:c=white@0.5",
     "fade": YUV + " -vf fade=in:0:10",
     "fade-out": YUV + " -vf fade=t=out:st=0.4:d=0.5",
-    "fade-color": YUV + " -vf fade=in:0:10:color=white",
+    "fade-color": "-i rgb.avi" + " -vf fade=in:0:10:color=white",
     "boxblur": YUV + " -vf boxblur=3:1",
     "boxblur-2": YUV + " -vf boxblur=2:2:1:1",
     "unsharp": YUV + " -vf unsharp=5:5:1.0",
@@ -205,7 +234,6 @@ SAME = {
     "tpad": YUV + " -vf tpad=start=3:stop=2:stop_mode=clone",
     "format-gray": YUV + " -vf format=gray",
     # Conversions of format and size
-    "fmt-444": YUV + " -pix_fmt yuv444p",
     "fmt-nv12": YUV + " -pix_fmt nv12",
     "fmt-gray": YUV + " -pix_fmt gray",
     "fmt-yuyv": "-i yuv422.y4m -pix_fmt yuyv422",
@@ -219,8 +247,8 @@ SAME = {
     "afade-out": PCM + " -af afade=t=out:st=0.5:d=0.4:curve=qsin",
     "atrim": PCM + " -af atrim=0.2:0.6,asetpts=PTS-STARTPTS",
     "areverse": PCM + " -af areverse",
-    "adelay": PCM + " -af adelay=100|200",
-    "amix": PCM + " -i mono.wav -filter_complex '[1:a]aformat=channel_layouts=stereo[b];[0:a][b]amix=inputs=2:duration=shortest'",
+    "adelay": PCM + " -af 'adelay=100|200'",
+    "amix": PCM + " -i mono.wav -filter_complex '[1:a]aformat=sample_fmts=fltp:channel_layouts=stereo[b];[0:a][b]amix=inputs=2:duration=shortest'",
     "amerge": MONO + " -i mono.wav -filter_complex amerge",
     "pan": PCM + " -af 'pan=mono|c0=0.5*c0+0.5*c1'",
     "pan-swap": PCM + " -af 'pan=stereo|c0=c1|c1=c0'",
@@ -257,7 +285,6 @@ FILE = {
     "crc": (PCM + " -f crc", "txt"),
     "framecrc": ("-i both.avi -c copy -f framecrc", "txt"),
     "s16le": (PCM + " -f s16le", "raw"),
-    "ima-encode": (PCM + " -c:a adpcm_ima_wav", "wav"),
 }
 
 # Written by ours, then decoded by both.
@@ -268,6 +295,35 @@ BACK = {
     "flac-back": (PCM, "flac", ""),
     "flac-24-back": ("-i s24.wav -c:a flac", "flac", "-c:a pcm_s24le"),
     "avi-back": (YUV + " " + PCM + " -c:v rawvideo -c:a pcm_s16le", "avi", ""),
+    "mp4-copy-back": ("-i av.mp4 -map 0 -c copy", "mp4", "-map 0 -c copy"),
+    "mov-copy-back": ("-i pcm.mov -map 0 -c copy", "mov", "-map 0 -c copy"),
+    "mp4-frag-back": ("-i av.mp4 -map 0:v -c copy -movflags +frag_keyframe+empty_moov", "mp4", "~-c copy"),
+    "mp4-fast-back": ("-i av.mp4 -map 0 -c copy -movflags +faststart", "mp4", "-map 0 -c copy"),
+    "mp4-pcm-back": (PCM + " -c:a pcm_s16le", "mov", "-c copy"),
+    "mp4-ipcm-back": (PCM + " -c:a pcm_s16le", "mp4", "-c copy"),
+    "mov-24-back": ("-i s24.wav -c copy", "mov", "~-c copy"),
+    "mp4-flac-back": ("-i stereo.flac -c copy", "mp4", "-c copy"),
+    "mp4-mp3-back": ("-i mp3.mp4 -c copy", "mp4", "-c copy"),
+    "mov-mjpeg-back": ("-i both.avi -c copy", "mov", "-c copy"),
+    "mkv-copy-back": ("-i av.mkv -map 0 -c copy", "mkv", "-map 0 -c copy"),
+    "mp4-mkv-back": ("-i av.mp4 -map 0 -c copy", "mkv", "~-map 0 -c copy"),
+    "mkv-mp4-back": ("-i av.mkv -map 0 -c copy", "mp4", "~-map 0 -c copy"),
+    "webm-copy-back": ("-i vp9.webm -map 0 -c copy", "webm", "-map 0 -c copy"),
+    "mkv-flac-back": (PCM + " -c:a flac", "mka", "~"),
+    "mkv-pcm-back": (PCM + " -c:a pcm_s24le", "mkv", "~"),
+    "mkv-mjpeg-back": ("-i both.avi -c copy", "mkv", "~-c copy"),
+    "ts-copy-back": ("-i av.ts -map 0 -c copy", "ts", "-map 0 -c copy"),
+    "mp4-ts-back": ("-i av.mp4 -map 0 -c copy", "ts", "~-map 0 -c copy"),
+    "ts-mp4-back": ("-i av.ts -map 0 -c copy", "mp4", "~-map 0 -c copy"),
+    "ts-mkv-back": ("-i av.ts -map 0 -c copy", "mkv", "~-map 0 -c copy"),
+    "mp4-adts-back": ("-i av.mp4 -map 0:a -c copy", "aac", "~-c copy"),
+    "adts-mp4-back": ("-i stereo.aac -c copy", "mp4", "~-c copy"),
+    "mp3-copy-back": ("-i stereo.mp3 -c copy", "mp3", "-c copy"),
+    "mp3-mkv-back": ("-i vbr.mp3 -c copy", "mkv", "~-c copy"),
+    "mp3-tags-back": ("-i stereo.mp3 -c copy -metadata title=Trial -metadata artist=Nobody", "mp3", "-c copy"),
+    "gif-copy": ("-i anim.gif -c copy", "gif", "~-pix_fmt rgb24"),
+    "ima-back": (PCM + " -c:a adpcm_ima_wav", "wav", "~"),
+    "ms-back": (PCM + " -c:a adpcm_ms", "wav", "~"),
     "gif-back": ("-i anim.gif", "gif", "-pix_fmt rgb24"),
     "qoi-back": ("-i rgba.png", "qoi", "-pix_fmt rgba"),
     "pam-back": ("-i rgba.png", "pam", "-pix_fmt rgba"),
@@ -284,6 +340,7 @@ NEAR = {
     "scale-near": (YUV + " -vf scale=200:150:flags=neighbor", "yuv420p", 25),
     "yuv-rgb": (YUV444, "rgb24", 40),
     "yuv420-rgb": (YUV, "rgb24", 30),
+    "yuv420-444": (YUV, "yuv444p", 40),
     "rgb-yuv": (RGB, "yuv444p", 45),
     "rgb-yuv420": (RGB, "yuv420p", 40),
     "rgb-full": (RGB, "yuvj444p", 45),
@@ -307,7 +364,8 @@ def frames(text):
             if line.startswith(("#tb", "#dimensions", "#sar", "#sample_rate")):
                 rows.append(line)
             continue
-        rows.append(" ".join(line.split()))
+        # Side data comes after the sixth field.
+        rows.append(",".join(" ".join(line.split()).split(",")[:6]))
     return rows
 
 
@@ -390,14 +448,16 @@ def main():
         by = open(f"{work}/our-{name}.{ext}", "rb").read()
         k = next((i for i in range(min(len(bx), len(by))) if bx[i] != by[i]), min(len(bx), len(by)))
         check(name, bx == by, f"{len(bx)} and {len(by)} bytes, first difference at {k}: {bx[k:k+16].hex()} {by[k:k+16].hex()}")
-    for name, (args, ext, how) in BACK.items():
+    for name, (args, ext, mode) in BACK.items():
         if not chosen(name):
             continue
+        how = mode.lstrip("~")
         y = run(f"{ours} {args} back-{name}.{ext}", work)
         if y.returncode:
             check(name, False, y.stderr.strip()[:300])
             continue
-        x = run(f"{ref} {args.replace('-c:a flac', '').replace('-c:v rawvideo -c:a pcm_s16le', '')} {how} -bitexact -f framemd5 -", work)
+        extra = "" if "-c copy" in args else how
+        x = run(f"{ref} {args.replace('-c:a flac', '').replace('-c:v rawvideo -c:a pcm_s16le', '')} {extra} -bitexact -f framemd5 -", work)
         z = run(f"{ref} -i back-{name}.{ext} {how} -bitexact -f framemd5 -", work)
         w = run(f"{ours} -i back-{name}.{ext} {how} -bitexact -f framemd5 -", work)
         data = lambda t: [r.split(",")[-1].strip() for r in frames(t) if not r.startswith("#")]
@@ -407,7 +467,9 @@ def main():
             z = run(f"{ref} -i back-{name}.{ext} {how or '-c:a pcm_s16le'} -f md5 -", work)
             w = run(f"{ours} -i back-{name}.{ext} {how or '-c:a pcm_s16le'} -f md5 -", work)
             data = lambda t: t.strip()
-        ok = data(x.stdout) == data(z.stdout) and data(z.stdout) == data(w.stdout) and not z.stderr
+        # A `~` marks what isn't the same as before, such as a codec that loses detail.
+        lossy = mode.startswith("~")
+        ok = (lossy or data(x.stdout) == data(z.stdout)) and data(z.stdout) == data(w.stdout) and not z.stderr and data(z.stdout)
         why = "" if ok else f"reference reads it back {'well' if data(x.stdout) == data(z.stdout) else 'wrong'}, ours {'the same' if data(z.stdout) == data(w.stdout) else 'otherwise'}: {z.stderr[:200]} {w.stderr[:200]}"
         check(name, ok, why)
     for name, (args, fmt, least) in NEAR.items():

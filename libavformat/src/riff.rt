@@ -148,7 +148,7 @@ pub fn write_wave_format(s: &StreamInfo) -> Result<Vec<u8>> {
         put_le32(&mut o, channel_mask(s.channels));
         put_le32(&mut o, tag);
         o.extend_from_slice(&SUBFORMAT);
-    } else if !pcm {
+    } else if !pcm || tag == 6 || tag == 7 {
         put_le16(&mut o, s.extradata.len() as u32);
         o.extend_from_slice(&s.extradata);
     }

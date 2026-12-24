@@ -73,6 +73,30 @@ fn paint(f: &mut VideoFrame, x: i64, y: i64, w: usize, h: usize, rgba: [u8; 4], 
     }
 }
 
+/// Mixes a color into the pixels of an area for which `on` holds. A chroma pixel is mixed once for each pixel that
+/// it covers, as ffmpeg does, so a clear color is stronger there than in the luma.
+fn blend(f: &mut VideoFrame, area: (i64, i64, i64, i64), rgba: [u8; 4], on: &dyn Fn(i64, i64) -> bool) {
+    let alpha = rgba[3] as f64 / 255.0;
+    for p in 0..f.planes.len() {
+        let (sx, sy, step) = plane_shape(f.fmt, p);
+        let color = plane_bytes(f.fmt, p, rgba);
+        for y in area.1..area.3 {
+            let row = f.planes[p].row_mut((y >> sy) as usize);
+            for x in area.0..area.2 {
+                if !on(x, y) {
+                    continue;
+                }
+                for k in 0..step {
+                    if let Some(c) = color[k] {
+                        let at = (x >> sx) as usize * step + k;
+                        row[at] = ((1.0 - alpha) * row[at] as f64 + alpha * c as f64) as u8;
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub struct DrawBox {
     x: String,
     y: String,
@@ -149,20 +173,15 @@ impl Filter for DrawBox {
             let w = if r[2] <= 0 { iw as i64 } else { r[2] };
             let h = if r[3] <= 0 { ih as i64 } else { r[3] };
             let (x, y, t) = (r[0], r[1], r[4]);
+            let (fw, fh) = (v.width as i64, v.height as i64);
             if self.grid {
-                let cover = |cx: usize, cy: usize| {
-                    let gx = (cx as i64 - x).rem_euclid(w);
-                    let gy = (cy as i64 - y).rem_euclid(h);
-                    if gx < t || gy < t { 255 } else { 0 }
-                };
-                let (fw, fh) = (v.width, v.height);
-                paint(&mut v, 0, 0, fw, fh, self.color, &cover);
+                let on = |cx: i64, cy: i64| (cx - x).rem_euclid(w) < t || (cy - y).rem_euclid(h) < t;
+                blend(&mut v, (0, 0, fw, fh), self.color, &on);
             } else {
-                let cover = |cx: usize, cy: usize| {
-                    let (cx, cy) = (cx as i64, cy as i64);
-                    if cx < t || cy < t || cx >= w - t || cy >= h - t { 255 } else { 0 }
-                };
-                paint(&mut v, x, y, w as usize, h as usize, self.color, &cover);
+                let on = |cx: i64, cy: i64| cx - x < t || cy - y < t || x + w - 1 - cx < t || y + h - 1 - cy < t;
+                let right = if x + w < fw { x + w } else { fw };
+                let low = if y + h < fh { y + h } else { fh };
+                blend(&mut v, (if x < 0 { 0 } else { x }, if y < 0 { 0 } else { y }, right, low), self.color, &on);
             }
             out.send(Frame::Video(v));
         }
@@ -571,8 +590,12 @@ impl Filter for Fade {
     fn accept(&self, _pad: usize, _input: &StreamInfo) -> Accept {
         if self.alpha {
             Accept::pixels(&[PixFmt::Yuva420p, PixFmt::Rgba, PixFmt::Bgra, PixFmt::Argb, PixFmt::Abgr])
-        } else {
+        } else if self.is_black() {
             drawable()
+        } else {
+            let mut a = drawable();
+            a.pixels.retain(|f| f.is_rgb());
+            a
         }
     }
 
@@ -587,30 +610,29 @@ impl Filter for Fade {
     fn push(&mut self, _pad: usize, frame: Frame, out: &mut Output) -> Result<()> {
         if let Frame::Video(mut v) = frame {
             const MICROS: Rational = Rational::new(1, 1_000_000);
-            // How far the fade is, in 65536ths.
+            const FULL: i32 = 65535;
+            // How far the fade is, from 0 to `FULL`.
             let part = if self.start.is_some() || self.length.is_some() {
-                let start = self.start.unwrap_or(0);
+                let start = self.start.unwrap_or(0) as f64 / 1e6;
                 let length = match self.length {
-                    Some(l) => l,
+                    // Whole pictures only.
+                    Some(l) => rescale(rescale(l, MICROS, self.rate.inverse()), self.rate.inverse(), MICROS),
                     None => rescale(self.count, self.rate.inverse(), MICROS),
                 };
-                let t = if v.pts == NOPTS { 0 } else { rescale(v.pts, self.tb, MICROS) } - start;
-                if t <= 0 {
-                    0
-                } else if t >= length {
-                    65536
+                let t = if v.pts == NOPTS { -1.0 } else { v.pts as f64 * self.tb.to_f64() };
+                if t < start {
+                    0.0
                 } else {
-                    (t as i128 * 65535 / length as i128) as i64
+                    (t - start) * FULL as f64 / (length as f64 / 1e6)
                 }
             } else {
                 let per = 65536 / if self.count > 0 { self.count } else { 1 };
-                let d = self.n - self.start_n;
-                let f = if d < 0 { 0 } else { (d + if self.away { 1 } else { 0 }) * per };
-                if f > 65536 { 65536 } else { f }
+                ((self.n - self.start_n) * per) as f64
             };
+            let part = if part < 0.0 { 0 } else if part > FULL as f64 { FULL } else { part as i32 };
             self.n += 1;
-            let factor = if self.away { 65536 - part } else { part } as i32;
-            if factor < 65536 {
+            let factor = if self.away { FULL - part } else { part };
+            if factor < FULL {
                 self.shade(&mut v, factor);
             }
             out.send(Frame::Video(v));
@@ -620,8 +642,12 @@ impl Filter for Fade {
 }
 
 impl Fade {
+    fn is_black(&self) -> bool {
+        self.color[0] == 0 && self.color[1] == 0 && self.color[2] == 0
+    }
+
     fn shade(&self, v: &mut VideoFrame, factor: i32) {
-        let black = self.color[0] == 0 && self.color[1] == 0 && self.color[2] == 0;
+        let black = self.is_black();
         for p in 0..v.planes.len() {
             let (_, _, step) = plane_shape(v.fmt, p);
             let color = plane_bytes(v.fmt, p, self.color);
