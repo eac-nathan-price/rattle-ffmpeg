@@ -1,0 +1,287 @@
+//! Pixel formats, and how each lays out its planes.
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PixFmt {
+    None,
+    Gray8,
+    Yuv420p,
+    Yuv422p,
+    Yuv444p,
+    Yuv440p,
+    Yuv411p,
+    Yuvj420p,
+    Yuvj422p,
+    Yuvj444p,
+    Yuvj440p,
+    Yuva420p,
+    Nv12,
+    Nv21,
+    Yuyv422,
+    Uyvy422,
+    Rgb24,
+    Bgr24,
+    Rgba,
+    Bgra,
+    Argb,
+    Abgr,
+    Rgb0,
+    Bgr0,
+    Gbrp,
+    Pal8,
+    Ya8,
+    Monow,
+    Monob,
+}
+
+pub const ALL: [PixFmt; 28] = [
+    PixFmt::Yuv420p,
+    PixFmt::Yuyv422,
+    PixFmt::Rgb24,
+    PixFmt::Bgr24,
+    PixFmt::Yuv422p,
+    PixFmt::Yuv444p,
+    PixFmt::Yuv411p,
+    PixFmt::Gray8,
+    PixFmt::Monow,
+    PixFmt::Monob,
+    PixFmt::Pal8,
+    PixFmt::Yuvj420p,
+    PixFmt::Yuvj422p,
+    PixFmt::Yuvj444p,
+    PixFmt::Uyvy422,
+    PixFmt::Nv12,
+    PixFmt::Nv21,
+    PixFmt::Argb,
+    PixFmt::Rgba,
+    PixFmt::Abgr,
+    PixFmt::Bgra,
+    PixFmt::Yuv440p,
+    PixFmt::Yuvj440p,
+    PixFmt::Yuva420p,
+    PixFmt::Rgb0,
+    PixFmt::Bgr0,
+    PixFmt::Gbrp,
+    PixFmt::Ya8,
+];
+
+impl PixFmt {
+    pub fn name(self) -> &'static str {
+        match self {
+            PixFmt::None => "none",
+            PixFmt::Gray8 => "gray",
+            PixFmt::Yuv420p => "yuv420p",
+            PixFmt::Yuv422p => "yuv422p",
+            PixFmt::Yuv444p => "yuv444p",
+            PixFmt::Yuv440p => "yuv440p",
+            PixFmt::Yuv411p => "yuv411p",
+            PixFmt::Yuvj420p => "yuvj420p",
+            PixFmt::Yuvj422p => "yuvj422p",
+            PixFmt::Yuvj444p => "yuvj444p",
+            PixFmt::Yuvj440p => "yuvj440p",
+            PixFmt::Yuva420p => "yuva420p",
+            PixFmt::Nv12 => "nv12",
+            PixFmt::Nv21 => "nv21",
+            PixFmt::Yuyv422 => "yuyv422",
+            PixFmt::Uyvy422 => "uyvy422",
+            PixFmt::Rgb24 => "rgb24",
+            PixFmt::Bgr24 => "bgr24",
+            PixFmt::Rgba => "rgba",
+            PixFmt::Bgra => "bgra",
+            PixFmt::Argb => "argb",
+            PixFmt::Abgr => "abgr",
+            PixFmt::Rgb0 => "rgb0",
+            PixFmt::Bgr0 => "bgr0",
+            PixFmt::Gbrp => "gbrp",
+            PixFmt::Pal8 => "pal8",
+            PixFmt::Ya8 => "ya8",
+            PixFmt::Monow => "monow",
+            PixFmt::Monob => "monob",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<PixFmt> {
+        let wanted = match name {
+            "gray8" => "gray",
+            "gray8a" => "ya8",
+            other => other,
+        };
+        for f in ALL {
+            if f.name() == wanted {
+                return Some(f);
+            }
+        }
+        None
+    }
+
+    pub fn is_yuv(self) -> bool {
+        match self {
+            PixFmt::Yuv420p
+            | PixFmt::Yuv422p
+            | PixFmt::Yuv444p
+            | PixFmt::Yuv440p
+            | PixFmt::Yuv411p
+            | PixFmt::Yuvj420p
+            | PixFmt::Yuvj422p
+            | PixFmt::Yuvj444p
+            | PixFmt::Yuvj440p
+            | PixFmt::Yuva420p
+            | PixFmt::Nv12
+            | PixFmt::Nv21
+            | PixFmt::Yuyv422
+            | PixFmt::Uyvy422 => true,
+            _ => false,
+        }
+    }
+
+    /// The `yuvj` formats, whose samples use all of 0 to 255.
+    pub fn is_full_range(self) -> bool {
+        match self {
+            PixFmt::Yuvj420p | PixFmt::Yuvj422p | PixFmt::Yuvj444p | PixFmt::Yuvj440p => true,
+            _ => false,
+        }
+    }
+
+    pub fn is_rgb(self) -> bool {
+        match self {
+            PixFmt::Rgb24
+            | PixFmt::Bgr24
+            | PixFmt::Rgba
+            | PixFmt::Bgra
+            | PixFmt::Argb
+            | PixFmt::Abgr
+            | PixFmt::Rgb0
+            | PixFmt::Bgr0
+            | PixFmt::Gbrp
+            | PixFmt::Pal8 => true,
+            _ => false,
+        }
+    }
+
+    pub fn has_alpha(self) -> bool {
+        match self {
+            PixFmt::Rgba
+            | PixFmt::Bgra
+            | PixFmt::Argb
+            | PixFmt::Abgr
+            | PixFmt::Yuva420p
+            | PixFmt::Pal8
+            | PixFmt::Ya8 => true,
+            _ => false,
+        }
+    }
+
+    pub fn planes(self) -> usize {
+        match self {
+            PixFmt::None => 0,
+            PixFmt::Yuva420p => 4,
+            PixFmt::Yuv420p
+            | PixFmt::Yuv422p
+            | PixFmt::Yuv444p
+            | PixFmt::Yuv440p
+            | PixFmt::Yuv411p
+            | PixFmt::Yuvj420p
+            | PixFmt::Yuvj422p
+            | PixFmt::Yuvj444p
+            | PixFmt::Yuvj440p
+            | PixFmt::Gbrp => 3,
+            PixFmt::Nv12 | PixFmt::Nv21 => 2,
+            _ => 1,
+        }
+    }
+
+    /// How many times each side of a chroma plane is halved, across and down.
+    pub fn chroma_shift(self) -> (u32, u32) {
+        match self {
+            PixFmt::Yuv420p | PixFmt::Yuvj420p | PixFmt::Yuva420p | PixFmt::Nv12 | PixFmt::Nv21 => (1, 1),
+            PixFmt::Yuv422p | PixFmt::Yuvj422p | PixFmt::Yuyv422 | PixFmt::Uyvy422 => (1, 0),
+            PixFmt::Yuv440p | PixFmt::Yuvj440p => (0, 1),
+            PixFmt::Yuv411p => (2, 0),
+            _ => (0, 0),
+        }
+    }
+
+    /// Bytes from one pixel to the next in the first plane. The one-bit formats give 0.
+    pub fn pixel_bytes(self) -> usize {
+        match self {
+            PixFmt::Rgb24 | PixFmt::Bgr24 => 3,
+            PixFmt::Rgba
+            | PixFmt::Bgra
+            | PixFmt::Argb
+            | PixFmt::Abgr
+            | PixFmt::Rgb0
+            | PixFmt::Bgr0 => 4,
+            PixFmt::Ya8 | PixFmt::Yuyv422 | PixFmt::Uyvy422 => 2,
+            PixFmt::Monow | PixFmt::Monob | PixFmt::None => 0,
+            _ => 1,
+        }
+    }
+
+    /// The bytes in a row of a plane, and its number of rows.
+    pub fn plane_size(self, plane: usize, width: usize, height: usize) -> (usize, usize) {
+        let (sx, sy) = self.chroma_shift();
+        let cw = (width + (1 << sx) - 1) >> sx;
+        let ch = (height + (1 << sy) - 1) >> sy;
+        match self {
+            PixFmt::Monow | PixFmt::Monob => ((width + 7) / 8, height),
+            PixFmt::Yuyv422 | PixFmt::Uyvy422 => (cw * 4, height),
+            PixFmt::Nv12 | PixFmt::Nv21 => {
+                if plane == 0 {
+                    (width, height)
+                } else {
+                    (cw * 2, ch)
+                }
+            }
+            _ => {
+                if self.is_yuv() && (plane == 1 || plane == 2) {
+                    (cw, ch)
+                } else {
+                    (width * self.pixel_bytes(), height)
+                }
+            }
+        }
+    }
+
+    pub fn image_size(self, width: usize, height: usize) -> usize {
+        let mut n = 0;
+        for p in 0..self.planes() {
+            let (w, h) = self.plane_size(p, width, height);
+            n += w * h;
+        }
+        n
+    }
+
+    pub fn bits_per_pixel(self) -> u32 {
+        match self {
+            PixFmt::Yuv420p | PixFmt::Yuvj420p | PixFmt::Nv12 | PixFmt::Nv21 | PixFmt::Yuv411p => 12,
+            PixFmt::Yuv422p
+            | PixFmt::Yuvj422p
+            | PixFmt::Yuv440p
+            | PixFmt::Yuvj440p
+            | PixFmt::Yuyv422
+            | PixFmt::Uyvy422
+            | PixFmt::Ya8 => 16,
+            PixFmt::Yuva420p => 20,
+            PixFmt::Yuv444p
+            | PixFmt::Yuvj444p
+            | PixFmt::Rgb24
+            | PixFmt::Bgr24
+            | PixFmt::Gbrp
+            | PixFmt::Rgb0
+            | PixFmt::Bgr0 => 24,
+            PixFmt::Rgba | PixFmt::Bgra | PixFmt::Argb | PixFmt::Abgr => 32,
+            PixFmt::Monow | PixFmt::Monob => 1,
+            PixFmt::None => 0,
+            _ => 8,
+        }
+    }
+
+    pub fn components(self) -> u32 {
+        match self {
+            PixFmt::None => 0,
+            PixFmt::Gray8 | PixFmt::Pal8 | PixFmt::Monow | PixFmt::Monob => 1,
+            PixFmt::Ya8 => 2,
+            PixFmt::Yuva420p | PixFmt::Rgba | PixFmt::Bgra | PixFmt::Argb | PixFmt::Abgr => 4,
+            _ => 3,
+        }
+    }
+}

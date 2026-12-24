@@ -1,0 +1,316 @@
+//! Sample formats, and buffers of samples.
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SampleFmt {
+    None,
+    U8,
+    S16,
+    S32,
+    F32,
+    F64,
+}
+
+impl SampleFmt {
+    pub fn name(self) -> &'static str {
+        match self {
+            SampleFmt::None => "none",
+            SampleFmt::U8 => "u8",
+            SampleFmt::S16 => "s16",
+            SampleFmt::S32 => "s32",
+            SampleFmt::F32 => "flt",
+            SampleFmt::F64 => "dbl",
+        }
+    }
+
+    /// Reads a name. The planar ones, such as `fltp`, mean the same here, since each codec picks its own layout.
+    pub fn parse(name: &str) -> Option<SampleFmt> {
+        match name {
+            "u8" | "u8p" => Some(SampleFmt::U8),
+            "s16" | "s16p" => Some(SampleFmt::S16),
+            "s32" | "s32p" => Some(SampleFmt::S32),
+            "flt" | "fltp" => Some(SampleFmt::F32),
+            "dbl" | "dblp" => Some(SampleFmt::F64),
+            _ => None,
+        }
+    }
+
+    pub fn bytes(self) -> usize {
+        match self {
+            SampleFmt::None => 0,
+            SampleFmt::U8 => 1,
+            SampleFmt::S16 => 2,
+            SampleFmt::S32 | SampleFmt::F32 => 4,
+            SampleFmt::F64 => 8,
+        }
+    }
+}
+
+/// Samples of one format. The channels take turns.
+#[derive(Debug, Clone)]
+pub enum Samples {
+    U8(Vec<u8>),
+    S16(Vec<i16>),
+    S32(Vec<i32>),
+    F32(Vec<f32>),
+    F64(Vec<f64>),
+}
+
+#[inline]
+pub fn round_even(x: f64) -> f64 {
+    let f = x.floor();
+    let d = x - f;
+    if d > 0.5 {
+        f + 1.0
+    } else if d < 0.5 {
+        f
+    } else if (f * 0.5).floor() * 2.0 == f {
+        f
+    } else {
+        f + 1.0
+    }
+}
+
+#[inline]
+fn clamp_round(x: f64, low: f64, high: f64) -> i64 {
+    if x != x {
+        return 0;
+    }
+    let r = round_even(x);
+    if r < low {
+        low as i64
+    } else if r > high {
+        high as i64
+    } else {
+        r as i64
+    }
+}
+
+impl Samples {
+    pub fn empty(fmt: SampleFmt) -> Samples {
+        match fmt {
+            SampleFmt::U8 => Samples::U8(Vec::new()),
+            SampleFmt::S32 => Samples::S32(Vec::new()),
+            SampleFmt::F32 => Samples::F32(Vec::new()),
+            SampleFmt::F64 => Samples::F64(Vec::new()),
+            _ => Samples::S16(Vec::new()),
+        }
+    }
+
+    pub fn silence(fmt: SampleFmt, n: usize) -> Samples {
+        match fmt {
+            SampleFmt::U8 => Samples::U8(vec![128u8; n]),
+            SampleFmt::S32 => Samples::S32(vec![0i32; n]),
+            SampleFmt::F32 => Samples::F32(vec![0f32; n]),
+            SampleFmt::F64 => Samples::F64(vec![0f64; n]),
+            _ => Samples::S16(vec![0i16; n]),
+        }
+    }
+
+    pub fn fmt(&self) -> SampleFmt {
+        match self {
+            Samples::U8(_) => SampleFmt::U8,
+            Samples::S16(_) => SampleFmt::S16,
+            Samples::S32(_) => SampleFmt::S32,
+            Samples::F32(_) => SampleFmt::F32,
+            Samples::F64(_) => SampleFmt::F64,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        match self {
+            Samples::U8(v) => v.len(),
+            Samples::S16(v) => v.len(),
+            Samples::S32(v) => v.len(),
+            Samples::F32(v) => v.len(),
+            Samples::F64(v) => v.len(),
+        }
+    }
+
+    /// Copies out the samples from `start` up to `end`.
+    pub fn slice(&self, start: usize, end: usize) -> Samples {
+        match self {
+            Samples::U8(v) => Samples::U8(v[start..end].to_vec()),
+            Samples::S16(v) => Samples::S16(v[start..end].to_vec()),
+            Samples::S32(v) => Samples::S32(v[start..end].to_vec()),
+            Samples::F32(v) => Samples::F32(v[start..end].to_vec()),
+            Samples::F64(v) => Samples::F64(v[start..end].to_vec()),
+        }
+    }
+
+    /// Appends samples, converting them if their format differs.
+    pub fn append(&mut self, other: &Samples) {
+        if self.fmt() != other.fmt() {
+            let same = other.convert(self.fmt());
+            self.append(&same);
+            return;
+        }
+        match (self, other) {
+            (Samples::U8(a), Samples::U8(b)) => a.extend_from_slice(b),
+            (Samples::S16(a), Samples::S16(b)) => a.extend_from_slice(b),
+            (Samples::S32(a), Samples::S32(b)) => a.extend_from_slice(b),
+            (Samples::F32(a), Samples::F32(b)) => a.extend_from_slice(b),
+            (Samples::F64(a), Samples::F64(b)) => a.extend_from_slice(b),
+            _ => {}
+        }
+    }
+
+    pub fn drop_front(&mut self, n: usize) {
+        let len = self.len();
+        *self = self.slice(n, len);
+    }
+
+    /// The samples as numbers from -1 to 1.
+    pub fn to_f64(&self) -> Vec<f64> {
+        let mut o = Vec::with_capacity(self.len());
+        match self {
+            Samples::U8(v) => {
+                for &x in v {
+                    o.push((x as f64 - 128.0) / 128.0);
+                }
+            }
+            Samples::S16(v) => {
+                for &x in v {
+                    o.push(x as f64 / 32768.0);
+                }
+            }
+            Samples::S32(v) => {
+                for &x in v {
+                    o.push(x as f64 / 2147483648.0);
+                }
+            }
+            Samples::F32(v) => {
+                for &x in v {
+                    o.push(x as f64);
+                }
+            }
+            Samples::F64(v) => o.extend_from_slice(v),
+        }
+        o
+    }
+
+    pub fn to_f32(&self) -> Vec<f32> {
+        if let Samples::F32(v) = self {
+            return v.clone();
+        }
+        let mut o = Vec::with_capacity(self.len());
+        for x in self.to_f64() {
+            o.push(x as f32);
+        }
+        o
+    }
+
+    pub fn from_f64(v: &[f64], fmt: SampleFmt) -> Samples {
+        match fmt {
+            SampleFmt::U8 => {
+                let mut o = Vec::with_capacity(v.len());
+                for &x in v {
+                    o.push(clamp_round(x * 128.0 + 128.0, 0.0, 255.0) as u8);
+                }
+                Samples::U8(o)
+            }
+            SampleFmt::S32 => {
+                let mut o = Vec::with_capacity(v.len());
+                for &x in v {
+                    o.push(clamp_round(x * 2147483648.0, -2147483648.0, 2147483647.0) as i32);
+                }
+                Samples::S32(o)
+            }
+            SampleFmt::F32 => {
+                let mut o = Vec::with_capacity(v.len());
+                for &x in v {
+                    o.push(x as f32);
+                }
+                Samples::F32(o)
+            }
+            SampleFmt::F64 => Samples::F64(v.to_vec()),
+            _ => {
+                let mut o = Vec::with_capacity(v.len());
+                for &x in v {
+                    o.push(clamp_round(x * 32768.0, -32768.0, 32767.0) as i16);
+                }
+                Samples::S16(o)
+            }
+        }
+    }
+
+    /// Changes the format. Between integers this shifts, so that a wider format keeps every bit.
+    pub fn convert(&self, fmt: SampleFmt) -> Samples {
+        if self.fmt() == fmt {
+            return self.clone();
+        }
+        match (self, fmt) {
+            (Samples::U8(v), SampleFmt::S16) => {
+                let mut o = Vec::with_capacity(v.len());
+                for &x in v {
+                    o.push(((x as i32 - 128) << 8) as i16);
+                }
+                Samples::S16(o)
+            }
+            (Samples::U8(v), SampleFmt::S32) => {
+                let mut o = Vec::with_capacity(v.len());
+                for &x in v {
+                    o.push((x as i32 - 128) << 24);
+                }
+                Samples::S32(o)
+            }
+            (Samples::S16(v), SampleFmt::U8) => {
+                let mut o = Vec::with_capacity(v.len());
+                for &x in v {
+                    o.push(((x as i32 >> 8) + 128) as u8);
+                }
+                Samples::U8(o)
+            }
+            (Samples::S16(v), SampleFmt::S32) => {
+                let mut o = Vec::with_capacity(v.len());
+                for &x in v {
+                    o.push((x as i32) << 16);
+                }
+                Samples::S32(o)
+            }
+            (Samples::S32(v), SampleFmt::U8) => {
+                let mut o = Vec::with_capacity(v.len());
+                for &x in v {
+                    o.push(((x >> 24) + 128) as u8);
+                }
+                Samples::U8(o)
+            }
+            (Samples::S32(v), SampleFmt::S16) => {
+                let mut o = Vec::with_capacity(v.len());
+                for &x in v {
+                    o.push((x >> 16) as i16);
+                }
+                Samples::S16(o)
+            }
+            _ => Samples::from_f64(&self.to_f64(), fmt),
+        }
+    }
+
+    /// The samples as little-endian bytes.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut o = Vec::with_capacity(self.len() * self.fmt().bytes());
+        match self {
+            Samples::U8(v) => o.extend_from_slice(v),
+            Samples::S16(v) => {
+                for &x in v {
+                    o.extend_from_slice(&x.to_le_bytes());
+                }
+            }
+            Samples::S32(v) => {
+                for &x in v {
+                    o.extend_from_slice(&x.to_le_bytes());
+                }
+            }
+            Samples::F32(v) => {
+                for &x in v {
+                    o.extend_from_slice(&x.to_le_bytes());
+                }
+            }
+            Samples::F64(v) => {
+                for &x in v {
+                    o.extend_from_slice(&x.to_le_bytes());
+                }
+            }
+        }
+        o
+    }
+}

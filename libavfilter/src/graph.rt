@@ -1,0 +1,703 @@
+//! Reads a description such as `[0:v]scale=320:-2,hflip[a];[a][1:v]overlay`, and runs it.
+
+use crate::filter::{Accept, Filter, Output};
+use crate::registry;
+use avcodec::registry::{closest_format, closest_sample_format};
+use avutil::error::{fail, Result};
+use avutil::eval::Expr;
+use avutil::frame::Frame;
+use avutil::rational::NOPTS;
+use avutil::stream::{MediaType, StreamInfo};
+use avutil::text::unquote;
+use std::collections::VecDeque;
+use swresample::Resampler;
+use swscale::convert::{convert, Scaler};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Target {
+    Nowhere,
+    Node(usize, usize),
+    Sink(usize),
+}
+
+enum Event {
+    Frame(Frame),
+    End,
+}
+
+struct Pad {
+    given: Option<StreamInfo>,
+    want: Option<StreamInfo>,
+    resampler: Option<Resampler>,
+    ended: bool,
+}
+
+struct Node {
+    name: String,
+    filter: Box<dyn Filter>,
+    pads: Vec<Pad>,
+    outs: Vec<Target>,
+    out_formats: Vec<StreamInfo>,
+    out_ended: Vec<bool>,
+    ready: bool,
+    done: bool,
+    enable: Option<Expr>,
+    count: u64,
+    /// For sources: the time of the last frame, in seconds.
+    time: f64,
+}
+
+pub struct Port {
+    pub label: String,
+    pub format: Option<StreamInfo>,
+    target: Target,
+    pub ended: bool,
+}
+
+pub struct SinkPort {
+    pub label: String,
+    pub kind: MediaType,
+    pub accept: Accept,
+    pub format: Option<StreamInfo>,
+    pub frames: VecDeque<Frame>,
+    pub ended: bool,
+    pad: Pad,
+    from: (usize, usize),
+}
+
+pub struct Graph {
+    nodes: Vec<Node>,
+    pub inputs: Vec<Port>,
+    pub sinks: Vec<SinkPort>,
+    pub ready: bool,
+    early: Vec<(usize, Frame)>,
+    pub scaler: Scaler,
+}
+
+fn new_pad() -> Pad {
+    Pad { given: None, want: None, resampler: None, ended: false }
+}
+
+struct Parsed {
+    ins: Vec<String>,
+    name: String,
+    args: String,
+    outs: Vec<String>,
+    /// Whether a comma came before, so that its inputs are the last filter's outputs.
+    chained: bool,
+}
+
+fn parse(text: &str) -> Result<Vec<Parsed>> {
+    let c: Vec<char> = text.chars().collect();
+    let mut found = Vec::new();
+    let mut i = 0;
+    let mut chained = false;
+    loop {
+        let mut p = Parsed { ins: Vec::new(), name: String::new(), args: String::new(), outs: Vec::new(), chained };
+        i = skip_space(&c, i);
+        while i < c.len() && c[i] == '[' {
+            i = read_label(&c, i, &mut p.ins)?;
+        }
+        let start = i;
+        while i < c.len() && !(c[i] == '=' || c[i] == ',' || c[i] == ';' || c[i] == '[') {
+            i += 1;
+        }
+        p.name = c[start..i].iter().collect::<String>().trim().to_string();
+        if i < c.len() && c[i] == '=' {
+            i += 1;
+            let start = i;
+            let mut quoted = false;
+            while i < c.len() {
+                if c[i] == '\\' && !quoted {
+                    i += 2;
+                    continue;
+                }
+                if c[i] == '\'' {
+                    quoted = !quoted;
+                } else if !quoted && (c[i] == ',' || c[i] == ';' || c[i] == '[') {
+                    break;
+                }
+                i += 1;
+            }
+            if i > c.len() {
+                i = c.len();
+            }
+            let raw: String = c[start..i].iter().collect();
+            p.args = unquote(raw.trim());
+        }
+        if p.name.is_empty() {
+            return fail(format!("a filter's name is missing in '{}'", text));
+        }
+        i = skip_space(&c, i);
+        while i < c.len() && c[i] == '[' {
+            i = read_label(&c, i, &mut p.outs)?;
+        }
+        found.push(p);
+        i = skip_space(&c, i);
+        if i >= c.len() {
+            break;
+        }
+        match c[i] {
+            ',' => chained = true,
+            ';' => chained = false,
+            other => return fail(format!("unexpected '{}' in the filters '{}'", other, text)),
+        }
+        i += 1;
+        if !chained && skip_space(&c, i) >= c.len() {
+            break;
+        }
+    }
+    Ok(found)
+}
+
+fn skip_space(c: &[char], mut i: usize) -> usize {
+    while i < c.len() && c[i].is_whitespace() {
+        i += 1;
+    }
+    i
+}
+
+fn read_label(c: &[char], i: usize, labels: &mut Vec<String>) -> Result<usize> {
+    let mut k = i + 1;
+    while k < c.len() && c[k] != ']' {
+        k += 1;
+    }
+    if k >= c.len() {
+        return fail("a label has no ']'".to_string());
+    }
+    labels.push(c[i + 1..k].iter().collect::<String>().trim().to_string());
+    Ok(skip_space(c, k + 1))
+}
+
+impl Graph {
+    /// Builds the filters. Ends that aren't joined become the graph's inputs and sinks.
+    pub fn new(text: &str) -> Result<Graph> {
+        let mut g = Graph {
+            nodes: Vec::new(),
+            inputs: Vec::new(),
+            sinks: Vec::new(),
+            ready: false,
+            early: Vec::new(),
+            scaler: Scaler::new(),
+        };
+        let mut text = text;
+        if text.starts_with("sws_flags=") {
+            match text.find(';') {
+                Some(at) => text = &text[at + 1..],
+                None => return fail("there are no filters after sws_flags".to_string()),
+            }
+        }
+        let parsed = parse(text)?;
+        // The labels that wait for the other end.
+        let mut from: Vec<(String, usize, usize)> = Vec::new();
+        let mut to: Vec<(String, usize, usize)> = Vec::new();
+        let mut open: Vec<(usize, usize)> = Vec::new();
+        for (n, p) in parsed.iter().enumerate() {
+            let made = registry::create(&p.name, &p.args, p.ins.len(), p.outs.len())?;
+            let ins = made.filter.inputs();
+            let outs = made.filter.outputs();
+            let mut node = Node {
+                name: p.name.clone(),
+                filter: made.filter,
+                pads: Vec::new(),
+                outs: vec![Target::Nowhere; outs],
+                out_formats: Vec::new(),
+                out_ended: vec![false; outs],
+                ready: false,
+                done: false,
+                enable: made.enable,
+                count: 0,
+                time: 0.0,
+            };
+            for _ in 0..ins {
+                node.pads.push(new_pad());
+            }
+            g.nodes.push(node);
+            if p.ins.len() > ins {
+                return fail(format!("{} has only {} inputs", p.name, ins));
+            }
+            if p.outs.len() > outs {
+                return fail(format!("{} has only {} outputs", p.name, outs));
+            }
+            for (k, l) in p.ins.iter().enumerate() {
+                to.push((l.clone(), n, k));
+            }
+            let mut k = p.ins.len();
+            if p.chained {
+                for &(fn_, fp) in &open {
+                    if k < ins {
+                        g.nodes[fn_].outs[fp] = Target::Node(n, k);
+                        k += 1;
+                    } else {
+                        from.push((String::new(), fn_, fp));
+                    }
+                }
+            } else {
+                for &(fn_, fp) in &open {
+                    from.push((String::new(), fn_, fp));
+                }
+            }
+            open.clear();
+            for k in k..ins {
+                to.push((String::new(), n, k));
+            }
+            for (k, l) in p.outs.iter().enumerate() {
+                from.push((l.clone(), n, k));
+            }
+            for k in p.outs.len()..outs {
+                open.push((n, k));
+            }
+        }
+        for &(fn_, fp) in &open {
+            from.push((String::new(), fn_, fp));
+        }
+        for (label, n, k) in from {
+            let mut joined = false;
+            if !label.is_empty() {
+                for i in 0..to.len() {
+                    if to[i].0 == label {
+                        g.nodes[n].outs[k] = Target::Node(to[i].1, to[i].2);
+                        to.remove(i);
+                        joined = true;
+                        break;
+                    }
+                }
+            }
+            if !joined {
+                g.nodes[n].outs[k] = Target::Sink(g.sinks.len());
+                let kind = match g.nodes[n].filter.kinds() {
+                    Some((_, outs)) => outs[k],
+                    None => registry::kind_of(&g.nodes[n].name, k),
+                };
+                g.sinks.push(SinkPort {
+                    label,
+                    kind,
+                    accept: Accept::any(),
+                    format: None,
+                    frames: VecDeque::new(),
+                    ended: false,
+                    pad: new_pad(),
+                    from: (n, k),
+                });
+            }
+        }
+        for (label, n, k) in to {
+            g.inputs.push(Port { label, format: None, target: Target::Node(n, k), ended: false });
+        }
+        Ok(g)
+    }
+
+    /// The kind of stream that an input needs.
+    pub fn input_kind(&self, i: usize) -> MediaType {
+        match self.inputs[i].target {
+            Target::Node(n, k) => match self.nodes[n].filter.kinds() {
+                Some((ins, _)) => ins[k],
+                None => registry::input_kind(&self.nodes[n].name, k),
+            },
+            _ => MediaType::Other,
+        }
+    }
+
+    pub fn set_input(&mut self, i: usize, format: StreamInfo) {
+        self.inputs[i].format = Some(format);
+    }
+
+    /// Whether every input's format is known, so that `configure` can run.
+    pub fn can_configure(&self) -> bool {
+        for p in &self.inputs {
+            if p.format.is_none() {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Works out the format of every link, and adds conversions where they are needed.
+    pub fn configure(&mut self) -> Result<()> {
+        for i in 0..self.inputs.len() {
+            if let (Some(f), Target::Node(n, k)) = (self.inputs[i].format.clone(), self.inputs[i].target) {
+                self.nodes[n].pads[k].given = Some(f);
+            }
+        }
+        let mut left = self.nodes.len();
+        while left > 0 {
+            let mut moved = false;
+            for n in 0..self.nodes.len() {
+                if self.nodes[n].ready || self.nodes[n].pads.iter().any(|p| p.given.is_none()) {
+                    continue;
+                }
+                self.setup_node(n)?;
+                left -= 1;
+                moved = true;
+            }
+            if !moved {
+                return fail("the filters are joined in a circle".to_string());
+            }
+        }
+        for i in 0..self.sinks.len() {
+            let given = match &self.sinks[i].pad.given {
+                Some(g) => g.clone(),
+                None => return fail("a filter's output has no format".to_string()),
+            };
+            let accept = self.sinks[i].accept.clone();
+            let mut want = settle(&given, &accept);
+            if want.kind == MediaType::Video && want.pix_fmt != given.pix_fmt {
+                let (n, k) = self.sinks[i].from;
+                if let Some(f) = self.retarget(n, k, want.pix_fmt)? {
+                    want = f;
+                }
+            }
+            self.sinks[i].pad.resampler = resampler(&given, &want);
+            self.sinks[i].pad.want = Some(want.clone());
+            self.sinks[i].format = Some(want);
+        }
+        self.ready = true;
+        for (i, f) in std::mem::take(&mut self.early) {
+            self.push(i, f)?;
+        }
+        for i in 0..self.inputs.len() {
+            if self.inputs[i].ended {
+                self.run(self.inputs[i].target, Event::End)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn retarget(&mut self, n: usize, k: usize, fmt: avutil::pixfmt::PixFmt) -> Result<Option<StreamInfo>> {
+        if self.nodes[n].filter.outputs() != 1 || !self.nodes[n].filter.retarget(fmt) {
+            return Ok(None);
+        }
+        let mut formats = Vec::new();
+        for p in &self.nodes[n].pads {
+            if let Some(w) = &p.want {
+                formats.push(w.clone());
+            }
+        }
+        let made = self.nodes[n].filter.setup(&formats)?;
+        self.nodes[n].out_formats = made.clone();
+        Ok(Some(made[k].clone()))
+    }
+
+    fn setup_node(&mut self, n: usize) -> Result<()> {
+        let mut formats = Vec::new();
+        for k in 0..self.nodes[n].pads.len() {
+            let given = match &self.nodes[n].pads[k].given {
+                Some(g) => g.clone(),
+                None => return Ok(()),
+            };
+            let accept = self.nodes[n].filter.accept(k, &given);
+            let mut want = settle(&given, &accept);
+            if want.kind == MediaType::Video && want.pix_fmt != given.pix_fmt {
+                let mut before: Option<(usize, usize)> = None;
+                for m in 0..self.nodes.len() {
+                    for j in 0..self.nodes[m].outs.len() {
+                        if self.nodes[m].outs[j] == Target::Node(n, k) {
+                            before = Some((m, j));
+                        }
+                    }
+                }
+                if let Some((m, j)) = before {
+                    if let Some(f) = self.retarget(m, j, want.pix_fmt)? {
+                        want = f;
+                    }
+                }
+            }
+            self.nodes[n].pads[k].resampler = resampler(&given, &want);
+            self.nodes[n].pads[k].want = Some(want.clone());
+            formats.push(want);
+        }
+        let made = match self.nodes[n].filter.setup(&formats) {
+            Ok(m) => m,
+            Err(e) => return Err(e.context(&self.nodes[n].name)),
+        };
+        for k in 0..made.len() {
+            match self.nodes[n].outs[k] {
+                Target::Node(m, j) => self.nodes[m].pads[j].given = Some(made[k].clone()),
+                Target::Sink(s) => {
+                    self.sinks[s].kind = made[k].kind;
+                    self.sinks[s].pad.given = Some(made[k].clone());
+                }
+                Target::Nowhere => {}
+            }
+        }
+        self.nodes[n].out_formats = made;
+        self.nodes[n].ready = true;
+        Ok(())
+    }
+
+    pub fn push(&mut self, i: usize, frame: Frame) -> Result<()> {
+        if !self.ready {
+            self.early.push((i, frame));
+            return Ok(());
+        }
+        self.run(self.inputs[i].target, Event::Frame(frame))
+    }
+
+    pub fn end_input(&mut self, i: usize) -> Result<()> {
+        if self.inputs[i].ended {
+            return Ok(());
+        }
+        self.inputs[i].ended = true;
+        if self.ready {
+            self.run(self.inputs[i].target, Event::End)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Whether anything still comes of what an input is given.
+    pub fn wants(&self, i: usize) -> bool {
+        if self.inputs[i].ended {
+            return false;
+        }
+        match self.inputs[i].target {
+            Target::Node(n, k) => !self.nodes[n].done && !self.nodes[n].pads[k].ended,
+            _ => true,
+        }
+    }
+
+    pub fn finished(&self) -> bool {
+        for s in &self.sinks {
+            if !s.ended {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// The time in seconds of the source that is furthest behind, if there are any left.
+    pub fn source_time(&self) -> Option<f64> {
+        let mut best: Option<f64> = None;
+        for n in &self.nodes {
+            if n.pads.is_empty() && !n.done {
+                best = match best {
+                    Some(t) if t <= n.time => Some(t),
+                    _ => Some(n.time),
+                };
+            }
+        }
+        best
+    }
+
+    /// Makes the source that is furthest behind give a frame.
+    pub fn pull(&mut self) -> Result<()> {
+        let mut best = usize::MAX;
+        for n in 0..self.nodes.len() {
+            if self.nodes[n].pads.is_empty() && !self.nodes[n].done && (best == usize::MAX || self.nodes[n].time < self.nodes[best].time) {
+                best = n;
+            }
+        }
+        if best == usize::MAX {
+            return Ok(());
+        }
+        let mut out = Output::new();
+        let more = self.nodes[best].filter.pull(&mut out)?;
+        if !more {
+            for k in 0..self.nodes[best].outs.len() {
+                out.end(k);
+            }
+        }
+        if let Some((k, f)) = out.frames.last() {
+            if f.pts() != NOPTS {
+                self.nodes[best].time = f.pts() as f64 * self.nodes[best].out_formats[*k].time_base.to_f64();
+            }
+        }
+        let mut work: VecDeque<(Target, Event)> = VecDeque::new();
+        self.collect(best, out, &mut work);
+        self.work(work)
+    }
+
+    fn collect(&mut self, n: usize, out: Output, work: &mut VecDeque<(Target, Event)>) {
+        for (k, f) in out.frames {
+            if !self.nodes[n].out_ended[k] {
+                work.push_back((self.nodes[n].outs[k], Event::Frame(f)));
+            }
+        }
+        for k in out.ended {
+            if !self.nodes[n].out_ended[k] {
+                self.nodes[n].out_ended[k] = true;
+                work.push_back((self.nodes[n].outs[k], Event::End));
+            }
+        }
+        let node = &mut self.nodes[n];
+        if !node.outs.is_empty() && node.out_ended.iter().all(|e| *e) {
+            node.done = true;
+        }
+    }
+
+    fn run(&mut self, target: Target, event: Event) -> Result<()> {
+        let mut work: VecDeque<(Target, Event)> = VecDeque::new();
+        work.push_back((target, event));
+        self.work(work)
+    }
+
+    fn work(&mut self, mut work: VecDeque<(Target, Event)>) -> Result<()> {
+        while let Some((target, event)) = work.pop_front() {
+            match target {
+                Target::Nowhere => {}
+                Target::Sink(s) => {
+                    let how = self.scaler;
+                    let sink = &mut self.sinks[s];
+                    if sink.ended {
+                        continue;
+                    }
+                    match event {
+                        Event::Frame(f) => {
+                            if let Some(f) = adapt(&mut sink.pad, f, how) {
+                                sink.frames.push_back(f);
+                            }
+                        }
+                        Event::End => {
+                            if let Some(r) = &mut sink.pad.resampler {
+                                if let Some(f) = r.flush() {
+                                    sink.frames.push_back(Frame::Audio(f));
+                                }
+                            }
+                            sink.ended = true;
+                        }
+                    }
+                }
+                Target::Node(n, k) => {
+                    if self.nodes[n].done || self.nodes[n].pads[k].ended {
+                        continue;
+                    }
+                    let mut out = Output::new();
+                    match event {
+                        Event::Frame(f) => {
+                            let how = self.scaler;
+                            if let Some(f) = adapt(&mut self.nodes[n].pads[k], f, how) {
+                                self.feed(n, k, f, &mut out)?;
+                            }
+                        }
+                        Event::End => {
+                            let rest = match &mut self.nodes[n].pads[k].resampler {
+                                Some(r) => r.flush(),
+                                None => None,
+                            };
+                            if let Some(f) = rest {
+                                self.feed(n, k, Frame::Audio(f), &mut out)?;
+                            }
+                            self.nodes[n].pads[k].ended = true;
+                            if let Err(e) = self.nodes[n].filter.finish(k, &mut out) {
+                                return Err(e.context(&self.nodes[n].name));
+                            }
+                            if self.nodes[n].pads.iter().all(|p| p.ended) {
+                                for k in 0..self.nodes[n].outs.len() {
+                                    out.end(k);
+                                }
+                                if self.nodes[n].outs.is_empty() {
+                                    self.nodes[n].done = true;
+                                }
+                            }
+                        }
+                    }
+                    self.collect(n, out, &mut work);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn feed(&mut self, n: usize, k: usize, f: Frame, out: &mut Output) -> Result<()> {
+        let node = &mut self.nodes[n];
+        if let Some(e) = &mut node.enable {
+            let tb = match &node.pads[k].want {
+                Some(w) => w.time_base.to_f64(),
+                None => 1.0,
+            };
+            let pts = f.pts();
+            let t = if pts == NOPTS { f64::NAN } else { pts as f64 * tb };
+            let (w, h) = match &f {
+                Frame::Video(v) => (v.width as f64, v.height as f64),
+                Frame::Audio(_) => (0.0, 0.0),
+            };
+            let on = e.eval(&[t, node.count as f64, f64::NAN, w, h]);
+            node.count += 1;
+            if on == 0.0 || on.is_nan() {
+                out.send(f);
+                return Ok(());
+            }
+        }
+        match node.filter.push(k, f, out) {
+            Ok(()) => Ok(()),
+            Err(e) => Err(e.context(&node.name)),
+        }
+    }
+}
+
+/// The names that `enable` can use.
+pub const ENABLE_NAMES: [&str; 5] = ["t", "n", "pos", "w", "h"];
+
+/// The format closest to what's given that an input takes.
+fn settle(given: &StreamInfo, accept: &Accept) -> StreamInfo {
+    let mut want = given.clone();
+    if given.kind == MediaType::Video {
+        if !accept.pixels.is_empty() && !accept.pixels.contains(&given.pix_fmt) {
+            want.pix_fmt = closest_format(given.pix_fmt, &accept.pixels);
+        }
+        return want;
+    }
+    if !accept.samples.is_empty() {
+        want.sample_fmt = closest_sample_format(given.sample_fmt, &accept.samples);
+    }
+    if !accept.rates.is_empty() && !accept.rates.contains(&given.sample_rate) {
+        // The lowest rate that keeps everything, or else the highest.
+        let mut best = 0;
+        for &r in &accept.rates {
+            let better = if best == 0 {
+                true
+            } else if best < given.sample_rate {
+                r > best
+            } else {
+                r >= given.sample_rate && r < best
+            };
+            if better {
+                best = r;
+            }
+        }
+        want.sample_rate = best;
+        want.time_base = avutil::rational::Rational::new(1, best as i64);
+    }
+    if !accept.channels.is_empty() && !accept.channels.contains(&given.channels) {
+        let mut best = accept.channels[0];
+        for &c in &accept.channels {
+            if c <= given.channels && (c > best || best > given.channels) {
+                best = c;
+            }
+        }
+        want.channels = best;
+    }
+    want
+}
+
+fn resampler(given: &StreamInfo, want: &StreamInfo) -> Option<Resampler> {
+    if given.kind == MediaType::Audio {
+        Some(Resampler::new(want.sample_rate, want.channels, want.sample_fmt))
+    } else {
+        None
+    }
+}
+
+fn adapt(pad: &mut Pad, f: Frame, how: Scaler) -> Option<Frame> {
+    let want = match &pad.want {
+        Some(w) => w,
+        None => return Some(f),
+    };
+    match f {
+        Frame::Video(v) => {
+            if v.fmt != want.pix_fmt || v.width != want.width || v.height != want.height {
+                return Some(Frame::Video(convert(&v, want.width, want.height, want.pix_fmt, how)));
+            }
+            Some(Frame::Video(v))
+        }
+        Frame::Audio(a) => {
+            if a.fmt() == want.sample_fmt && a.channels == want.channels && a.sample_rate == want.sample_rate {
+                return Some(Frame::Audio(a));
+            }
+            match &mut pad.resampler {
+                Some(r) => r.convert(&a).map(Frame::Audio),
+                None => Some(Frame::Audio(a)),
+            }
+        }
+    }
+}

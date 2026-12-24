@@ -1,0 +1,617 @@
+//! Filters that change each pixel by itself: lut, negate, eq, hue, curves, color mixing and keys.
+
+use crate::filter::{single_planes, Accept, Args, Filter, Output};
+use crate::geometry::seconds;
+use avutil::error::{fail, Result};
+use avutil::eval::Expr;
+use avutil::frame::{Frame, VideoFrame};
+use avutil::pixfmt::PixFmt;
+use avutil::rational::Rational;
+use avutil::stream::StreamInfo;
+
+fn byte(v: f64) -> u8 {
+    if v.is_nan() || v < 0.0 {
+        0
+    } else if v > 255.0 {
+        255
+    } else {
+        v as u8
+    }
+}
+
+/// The formats with a byte for each component of a pixel, in some order.
+pub const PACKED: [PixFmt; 8] = [
+    PixFmt::Rgb24,
+    PixFmt::Bgr24,
+    PixFmt::Rgba,
+    PixFmt::Bgra,
+    PixFmt::Argb,
+    PixFmt::Abgr,
+    PixFmt::Rgb0,
+    PixFmt::Bgr0,
+];
+
+/// Maps each component by a table.
+fn apply(v: &mut VideoFrame, tables: &[Option<[u8; 256]>; 4]) {
+    if let Some(order) = swscale::pack::rgb_order(v.fmt) {
+        let step = v.fmt.pixel_bytes();
+        let count = if v.fmt.has_alpha() { 4 } else { 3 };
+        for y in 0..v.height {
+            let row = v.planes[0].row_mut(y);
+            for c in 0..count {
+                if let Some(t) = &tables[c] {
+                    let mut x = order[c];
+                    while x < row.len() {
+                        row[x] = t[row[x] as usize];
+                        x += step;
+                    }
+                }
+            }
+        }
+        return;
+    }
+    for p in 0..v.planes.len() {
+        // The planes of Gbrp are green, blue and red.
+        let c = if v.fmt == PixFmt::Gbrp { [1, 2, 0][p] } else { p };
+        if let Some(t) = &tables[c] {
+            for y in 0..v.planes[p].height {
+                for b in v.planes[p].row_mut(y) {
+                    *b = t[*b as usize];
+                }
+            }
+        }
+    }
+}
+
+const LUT_NAMES: [&str; 7] = ["w", "h", "val", "maxval", "minval", "negval", "clipval"];
+
+/// Each component goes through an expression of its own.
+pub struct Lut {
+    texts: [String; 4],
+    rgb: Option<bool>,
+    tables: [Option<[u8; 256]>; 4],
+}
+
+impl Lut {
+    /// `rgb` tells `lutrgb` from `lutyuv`. `lut` takes both.
+    pub fn new(a: &Args, rgb: Option<bool>) -> Result<Lut> {
+        let names: [[&str; 3]; 4] = [["c0", "y", "r"], ["c1", "u", "g"], ["c2", "v", "b"], ["c3", "a", "a"]];
+        let mut texts = [String::new(), String::new(), String::new(), String::new()];
+        for i in 0..4 {
+            texts[i] = a.text(&names[i], if i == 3 { "val" } else { "clipval" });
+        }
+        Ok(Lut { texts, rgb, tables: [None; 4] })
+    }
+
+    pub fn negate(a: &Args) -> Result<Lut> {
+        let mut t = [None; 4];
+        let mut n = [0u8; 256];
+        for i in 0..256 {
+            n[i] = 255 - i as u8;
+        }
+        for k in 0..3 {
+            t[k] = Some(n);
+        }
+        if a.flag(&["negate_alpha"], false)? {
+            t[3] = Some(n);
+        }
+        Ok(Lut { texts: [String::new(), String::new(), String::new(), String::new()], rgb: None, tables: t })
+    }
+}
+
+impl Filter for Lut {
+    fn accept(&self, _pad: usize, _input: &StreamInfo) -> Accept {
+        let mut list = Vec::new();
+        if self.rgb != Some(true) {
+            list = single_planes().pixels;
+            list.retain(|f| *f != PixFmt::Gbrp);
+        }
+        if self.rgb != Some(false) {
+            list.extend_from_slice(&PACKED);
+            list.push(PixFmt::Gbrp);
+        }
+        Accept::pixels(&list)
+    }
+
+    fn setup(&mut self, inputs: &[StreamInfo]) -> Result<Vec<StreamInfo>> {
+        let i = &inputs[0];
+        if !self.texts[0].is_empty() {
+            for c in 0..4 {
+                let mut e = Expr::parse(&self.texts[c], &LUT_NAMES)?;
+                let limited = i.pix_fmt.is_yuv() && !i.pix_fmt.is_full_range() && c < 3;
+                let (low, high) = if limited { (16.0, if c == 0 { 235.0 } else { 240.0 }) } else { (0.0, 255.0) };
+                let mut t = [0u8; 256];
+                for x in 0..256 {
+                    let v = x as f64;
+                    let inside = |v: f64| if v < low { low } else if v > high { high } else { v };
+                    let r = e.eval(&[i.width as f64, i.height as f64, v, high, low, inside(low + high - v), inside(v)]);
+                    t[x] = byte(r);
+                }
+                self.tables[c] = Some(t);
+            }
+        }
+        Ok(vec![i.clone()])
+    }
+
+    fn push(&mut self, _pad: usize, frame: Frame, out: &mut Output) -> Result<()> {
+        if let Frame::Video(mut v) = frame {
+            apply(&mut v, &self.tables);
+            out.send(Frame::Video(v));
+        }
+        Ok(())
+    }
+}
+
+/// Contrast, brightness, saturation and gamma.
+pub struct Eq {
+    exprs: Vec<Expr>,
+    each: bool,
+    last: Vec<f64>,
+    tables: [Option<[u8; 256]>; 4],
+    tb: Rational,
+    n: f64,
+}
+
+const EQ_NAMES: [&str; 3] = ["n", "r", "t"];
+
+fn eq_table(contrast: f64, brightness: f64, gamma: f64, weight: f64) -> Option<[u8; 256]> {
+    if contrast == 1.0 && brightness == 0.0 && gamma == 1.0 {
+        return None;
+    }
+    let mut t = [0u8; 256];
+    if gamma == 1.0 && contrast.abs() < 7.9 {
+        let c = (contrast * 256.0 * 16.0) as i32;
+        let b = (100.0 * brightness + 100.0) as i32 * 511 / 200 - 128 - c / 32;
+        for i in 0..256 {
+            let v = ((i as i32 * c) >> 12) + b;
+            t[i] = if v < 0 { 0 } else if v > 255 { 255 } else { v as u8 };
+        }
+        return Some(t);
+    }
+    let g = 1.0 / gamma;
+    for i in 0..256 {
+        let mut v = i as f64 / 255.0;
+        v = contrast * (v - 0.5) + 0.5 + brightness;
+        if v <= 0.0 {
+            t[i] = 0;
+        } else {
+            v = v * (1.0 - weight) + v.powf(g) * weight;
+            t[i] = if v >= 1.0 { 255 } else { (256.0 * v) as u8 };
+        }
+    }
+    Some(t)
+}
+
+impl Eq {
+    pub fn new(a: &Args) -> Result<Eq> {
+        let mut exprs = Vec::new();
+        for (name, default) in [
+            ("contrast", "1"),
+            ("brightness", "0"),
+            ("saturation", "1"),
+            ("gamma", "1"),
+            ("gamma_r", "1"),
+            ("gamma_g", "1"),
+            ("gamma_b", "1"),
+            ("gamma_weight", "1"),
+        ] {
+            exprs.push(Expr::parse(&a.text(&[name], default), &EQ_NAMES)?);
+        }
+        Ok(Eq {
+            exprs,
+            each: a.text(&["eval"], "init") == "frame",
+            last: Vec::new(),
+            tables: [None; 4],
+            tb: Rational::new(1, 1),
+            n: 0.0,
+        })
+    }
+
+    fn update(&mut self, t: f64) {
+        let mut v = Vec::new();
+        for e in &mut self.exprs {
+            v.push(e.eval(&[self.n, f64::NAN, t]));
+        }
+        if v == self.last {
+            return;
+        }
+        let w = v[7];
+        self.tables[0] = eq_table(v[0], v[1], v[3] * v[5], w);
+        self.tables[1] = eq_table(v[2], 0.0, (v[6] / v[5]).sqrt(), w);
+        self.tables[2] = eq_table(v[2], 0.0, (v[4] / v[5]).sqrt(), w);
+        self.last = v;
+    }
+}
+
+impl Filter for Eq {
+    fn accept(&self, _pad: usize, _input: &StreamInfo) -> Accept {
+        let mut a = single_planes();
+        a.pixels.retain(|f| *f != PixFmt::Gbrp && !f.is_full_range() || *f == PixFmt::Gray8);
+        a
+    }
+
+    fn setup(&mut self, inputs: &[StreamInfo]) -> Result<Vec<StreamInfo>> {
+        self.tb = inputs[0].time_base;
+        self.update(f64::NAN);
+        Ok(vec![inputs[0].clone()])
+    }
+
+    fn push(&mut self, _pad: usize, frame: Frame, out: &mut Output) -> Result<()> {
+        if let Frame::Video(mut v) = frame {
+            if self.each {
+                self.update(seconds(v.pts, self.tb));
+            }
+            self.n += 1.0;
+            apply(&mut v, &self.tables);
+            out.send(Frame::Video(v));
+        }
+        Ok(())
+    }
+}
+
+/// Turns the hue, and scales the saturation.
+pub struct Hue {
+    degrees: Expr,
+    radians: Option<Expr>,
+    saturation: Expr,
+    brightness: Expr,
+    tb: Rational,
+    n: f64,
+}
+
+const HUE_NAMES: [&str; 5] = ["n", "pts", "r", "t", "tb"];
+
+impl Hue {
+    pub fn new(a: &Args) -> Result<Hue> {
+        Ok(Hue {
+            degrees: Expr::parse(&a.text(&["h"], "0"), &HUE_NAMES)?,
+            radians: match a.get(&["H"]) {
+                Some(t) => Some(Expr::parse(t, &HUE_NAMES)?),
+                None => None,
+            },
+            saturation: Expr::parse(&a.text(&["s"], "1"), &HUE_NAMES)?,
+            brightness: Expr::parse(&a.text(&["b"], "0"), &HUE_NAMES)?,
+            tb: Rational::new(1, 1),
+            n: 0.0,
+        })
+    }
+}
+
+impl Filter for Hue {
+    fn accept(&self, _pad: usize, _input: &StreamInfo) -> Accept {
+        let mut a = single_planes();
+        a.pixels.retain(|f| *f != PixFmt::Gbrp && *f != PixFmt::Gray8);
+        a
+    }
+
+    fn setup(&mut self, inputs: &[StreamInfo]) -> Result<Vec<StreamInfo>> {
+        self.tb = inputs[0].time_base;
+        Ok(vec![inputs[0].clone()])
+    }
+
+    fn push(&mut self, _pad: usize, frame: Frame, out: &mut Output) -> Result<()> {
+        if let Frame::Video(mut v) = frame {
+            let vars = [self.n, v.pts as f64, f64::NAN, seconds(v.pts, self.tb), self.tb.to_f64()];
+            self.n += 1.0;
+            let angle = match &mut self.radians {
+                Some(e) => e.eval(&vars),
+                None => self.degrees.eval(&vars) * std::f64::consts::PI / 180.0,
+            };
+            let s = self.saturation.eval(&vars);
+            let b = self.brightness.eval(&vars);
+            let sin = (angle.sin() * 65536.0 * s).round() as i32;
+            let cos = (angle.cos() * 65536.0 * s).round() as i32;
+            let mut t = [0u8; 256];
+            for i in 0..256 {
+                t[i] = byte(i as f64 + b * 25.5);
+            }
+            if b != 0.0 {
+                apply(&mut v, &[Some(t), None, None, None]);
+            }
+            let clip = |v: i32| if v < 0 { 0 } else if v > 255 { 255 } else { v as u8 };
+            for y in 0..v.planes[1].height {
+                for x in 0..v.planes[1].width {
+                    let cu = v.planes[1].at(x, y) as i32 - 128;
+                    let cv = v.planes[2].at(x, y) as i32 - 128;
+                    let nu = (cos * cu - sin * cv + (1 << 15) + (128 << 16)) >> 16;
+                    let nv = (sin * cu + cos * cv + (1 << 15) + (128 << 16)) >> 16;
+                    v.planes[1].set(x, y, clip(nu));
+                    v.planes[2].set(x, y, clip(nv));
+                }
+            }
+            out.send(Frame::Video(v));
+        }
+        Ok(())
+    }
+}
+
+/// Maps red, green and blue by curves through given points.
+pub struct Curves {
+    tables: [Option<[u8; 256]>; 4],
+}
+
+/// A natural cubic spline through points in 0 to 1, as a table.
+fn spline(text: &str) -> Result<[u8; 256]> {
+    let mut p: Vec<(f64, f64)> = Vec::new();
+    for part in text.split_whitespace() {
+        let at = match part.find('/') {
+            Some(at) => at,
+            None => return fail(format!("curves: '{}' isn't a point", part)),
+        };
+        match (part[..at].parse::<f64>(), part[at + 1..].parse::<f64>()) {
+            (Ok(x), Ok(y)) if x >= 0.0 && x <= 1.0 && y >= 0.0 && y <= 1.0 => p.push((x, y)),
+            _ => return fail(format!("curves: '{}' isn't a point", part)),
+        }
+    }
+    let mut t = [0u8; 256];
+    if p.is_empty() {
+        for i in 0..256 {
+            t[i] = i as u8;
+        }
+        return Ok(t);
+    }
+    for i in 1..p.len() {
+        if p[i].0 <= p[i - 1].0 {
+            return fail("curves: the points must go from left to right".to_string());
+        }
+    }
+    let n = p.len();
+    // Second derivatives, from the usual tridiagonal system.
+    let mut m = vec![0.0f64; n];
+    if n > 2 {
+        let mut c = vec![0.0f64; n];
+        let mut d = vec![0.0f64; n];
+        for i in 1..n - 1 {
+            let (h0, h1) = (p[i].0 - p[i - 1].0, p[i + 1].0 - p[i].0);
+            let r = 6.0 * ((p[i + 1].1 - p[i].1) / h1 - (p[i].1 - p[i - 1].1) / h0);
+            let k = 2.0 * (h0 + h1) - h0 * c[i - 1];
+            c[i] = h1 / k;
+            d[i] = (r - h0 * d[i - 1]) / k;
+        }
+        for i in (1..n - 1).rev() {
+            m[i] = d[i] - c[i] * m[i + 1];
+        }
+    }
+    for i in 0..256 {
+        let x = i as f64 / 255.0;
+        let v = if x <= p[0].0 {
+            p[0].1
+        } else if x >= p[n - 1].0 {
+            p[n - 1].1
+        } else {
+            let mut k = 0;
+            while p[k + 1].0 < x {
+                k += 1;
+            }
+            let h = p[k + 1].0 - p[k].0;
+            let (a, b) = ((p[k + 1].0 - x) / h, (x - p[k].0) / h);
+            a * p[k].1 + b * p[k + 1].1 + ((a * a * a - a) * m[k] + (b * b * b - b) * m[k + 1]) * h * h / 6.0
+        };
+        t[i] = byte(v * 255.0 + 0.5);
+    }
+    Ok(t)
+}
+
+impl Curves {
+    pub fn new(a: &Args) -> Result<Curves> {
+        let (mut r, mut g, mut b, mut m) = ("", "", "", "");
+        match a.text(&["preset"], "none").as_str() {
+            "none" | "0" => {}
+            "color_negative" => {
+                r = "0.129/1 0.466/0.498 0.725/0";
+                g = "0.109/1 0.301/0.498 0.517/0";
+                b = "0.098/1 0.235/0.498 0.423/0";
+            }
+            "cross_process" => {
+                r = "0/0 0.25/0.156 0.501/0.501 0.686/0.745 1/1";
+                g = "0/0 0.25/0.188 0.38/0.501 0.745/0.815 1/0.815";
+                b = "0/0 0.231/0.094 0.709/0.874 1/1";
+            }
+            "darker" => m = "0/0 0.5/0.4 1/1",
+            "increase_contrast" => m = "0/0 0.149/0.066 0.831/0.905 0.905/0.98 1/1",
+            "lighter" => m = "0/0 0.4/0.5 1/1",
+            "linear_contrast" => m = "0/0 0.305/0.286 0.694/0.713 1/1",
+            "medium_contrast" => m = "0/0 0.286/0.219 0.639/0.643 1/1",
+            "negative" => m = "0/1 1/0",
+            "strong_contrast" => m = "0/0 0.301/0.196 0.592/0.6 0.686/0.737 1/1",
+            "vintage" => {
+                r = "0/0.11 0.42/0.51 1/0.95";
+                g = "0/0 0.50/0.48 1/1";
+                b = "0/0.22 0.49/0.44 1/0.8";
+            }
+            other => return fail(format!("curves: unknown preset '{}'", other)),
+        }
+        let all = a.text(&["all"], "");
+        let pick = |names: &[&str], default: &str| {
+            let v = a.text(names, default);
+            if v.is_empty() { all.clone() } else { v }
+        };
+        let mut tables = [
+            Some(spline(&pick(&["red", "r"], r))?),
+            Some(spline(&pick(&["green", "g"], g))?),
+            Some(spline(&pick(&["blue", "b"], b))?),
+            None,
+        ];
+        let master = spline(&a.text(&["master", "m"], m))?;
+        for k in 0..3 {
+            if let Some(t) = &mut tables[k] {
+                for v in t.iter_mut() {
+                    *v = master[*v as usize];
+                }
+            }
+        }
+        Ok(Curves { tables })
+    }
+}
+
+impl Filter for Curves {
+    fn accept(&self, _pad: usize, _input: &StreamInfo) -> Accept {
+        Accept::pixels(&PACKED)
+    }
+
+    fn setup(&mut self, inputs: &[StreamInfo]) -> Result<Vec<StreamInfo>> {
+        Ok(vec![inputs[0].clone()])
+    }
+
+    fn push(&mut self, _pad: usize, frame: Frame, out: &mut Output) -> Result<()> {
+        if let Frame::Video(mut v) = frame {
+            apply(&mut v, &self.tables);
+            out.send(Frame::Video(v));
+        }
+        Ok(())
+    }
+}
+
+/// Makes each color from a mix of all of them.
+pub struct Mixer {
+    m: [[i32; 256]; 16],
+}
+
+impl Mixer {
+    pub fn new(a: &Args) -> Result<Mixer> {
+        let names = ["r", "g", "b", "a"];
+        let mut w = [0.0; 16];
+        for i in 0..4 {
+            for j in 0..4 {
+                let n = format!("{}{}", names[i], names[j]);
+                w[i * 4 + j] = a.number(&[&n], if i == j { 1.0 } else { 0.0 })?;
+            }
+        }
+        Ok(Mixer::of(&w))
+    }
+
+    fn of(w: &[f64; 16]) -> Mixer {
+        let mut m = [[0i32; 256]; 16];
+        for k in 0..16 {
+            for v in 0..256 {
+                m[k][v] = (v as f64 * w[k]).round() as i32;
+            }
+        }
+        Mixer { m }
+    }
+
+    pub fn sepia() -> Mixer {
+        Mixer::of(&[
+            0.393, 0.769, 0.189, 0.0, 0.349, 0.686, 0.168, 0.0, 0.272, 0.534, 0.131, 0.0, 0.0, 0.0, 0.0, 1.0,
+        ])
+    }
+}
+
+impl Filter for Mixer {
+    fn accept(&self, _pad: usize, _input: &StreamInfo) -> Accept {
+        Accept::pixels(&PACKED)
+    }
+
+    fn setup(&mut self, inputs: &[StreamInfo]) -> Result<Vec<StreamInfo>> {
+        Ok(vec![inputs[0].clone()])
+    }
+
+    fn push(&mut self, _pad: usize, frame: Frame, out: &mut Output) -> Result<()> {
+        if let Frame::Video(mut v) = frame {
+            if let Some(order) = swscale::pack::rgb_order(v.fmt) {
+                let step = v.fmt.pixel_bytes();
+                let count = if v.fmt.has_alpha() { 4 } else { 3 };
+                for y in 0..v.height {
+                    for px in v.planes[0].row_mut(y).chunks_mut(step) {
+                        let mut from = [0usize; 4];
+                        for k in 0..count {
+                            from[k] = px[order[k]] as usize;
+                        }
+                        for i in 0..count {
+                            let mut s = 0;
+                            for j in 0..count {
+                                s += self.m[i * 4 + j][from[j]];
+                            }
+                            px[order[i]] = if s < 0 { 0 } else if s > 255 { 255 } else { s as u8 };
+                        }
+                    }
+                }
+            }
+            out.send(Frame::Video(v));
+        }
+        Ok(())
+    }
+}
+
+/// Makes a color clear, by how close each pixel is to it.
+pub struct Key {
+    color: [u8; 4],
+    similarity: f64,
+    blend: f64,
+    /// Compares only the chroma, over a small area.
+    chroma: bool,
+}
+
+impl Key {
+    pub fn new(a: &Args, chroma: bool) -> Result<Key> {
+        Ok(Key {
+            color: a.color(&["color"], "black")?,
+            similarity: a.number(&["similarity"], 0.01)?,
+            blend: a.number(&["blend"], 0.0)?,
+            chroma,
+        })
+    }
+
+    fn alpha(&self, diff: f64) -> u8 {
+        if self.blend > 0.0001 {
+            byte((diff - self.similarity) / self.blend * 255.0)
+        } else if diff > self.similarity {
+            255
+        } else {
+            0
+        }
+    }
+}
+
+impl Filter for Key {
+    fn accept(&self, _pad: usize, _input: &StreamInfo) -> Accept {
+        if self.chroma {
+            Accept::pixels(&[PixFmt::Yuva420p])
+        } else {
+            Accept::pixels(&[PixFmt::Rgba, PixFmt::Bgra, PixFmt::Argb, PixFmt::Abgr])
+        }
+    }
+
+    fn setup(&mut self, inputs: &[StreamInfo]) -> Result<Vec<StreamInfo>> {
+        Ok(vec![inputs[0].clone()])
+    }
+
+    fn push(&mut self, _pad: usize, frame: Frame, out: &mut Output) -> Result<()> {
+        if let Frame::Video(mut v) = frame {
+            if self.chroma {
+                let c = crate::filter::to_components(self.color, v.fmt);
+                let (w, h) = (v.planes[1].width as i64, v.planes[1].height as i64);
+                for y in 0..v.height {
+                    for x in 0..v.width {
+                        let mut diff = 0.0;
+                        for dy in -1..2i64 {
+                            for dx in -1..2i64 {
+                                let inside = |p: i64, n: i64| if p < 0 { 0 } else if p >= n { n - 1 } else { p } as usize;
+                                let cx = inside((x as i64 + dx) >> 1, w);
+                                let cy = inside((y as i64 + dy) >> 1, h);
+                                let du = v.planes[1].at(cx, cy) as f64 - c[1] as f64;
+                                let dv = v.planes[2].at(cx, cy) as f64 - c[2] as f64;
+                                diff += ((du * du + dv * dv) / (255.0 * 255.0 * 2.0)).sqrt();
+                            }
+                        }
+                        let a = self.alpha(diff / 9.0);
+                        v.planes[3].set(x, y, a);
+                    }
+                }
+            } else if let Some(o) = swscale::pack::rgb_order(v.fmt) {
+                for y in 0..v.height {
+                    for px in v.planes[0].row_mut(y).chunks_mut(4) {
+                        let mut s = 0.0;
+                        for k in 0..3 {
+                            let d = px[o[k]] as f64 - self.color[k] as f64;
+                            s += d * d;
+                        }
+                        px[o[3]] = self.alpha((s / (255.0 * 255.0 * 3.0)).sqrt());
+                    }
+                }
+            }
+            out.send(Frame::Video(v));
+        }
+        Ok(())
+    }
+}

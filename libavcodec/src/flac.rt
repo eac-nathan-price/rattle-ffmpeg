@@ -1,0 +1,944 @@
+//! FLAC, both ways.
+
+use crate::codec::{Decoder, Encoder, EncoderConfig};
+use avutil::bits::{BitReader, BitWriter};
+use avutil::bytes::be16;
+use avutil::checksum::ForwardCrc;
+use avutil::error::{err, Result};
+use avutil::frame::{AudioFrame, Frame, Packet};
+use avutil::md5::Md5;
+use avutil::rational::NOPTS;
+use avutil::samplefmt::{SampleFmt, Samples};
+use avutil::stream::{CodecId, StreamInfo};
+
+/// What a frame's header says.
+#[derive(Debug, Clone, Copy)]
+pub struct FrameHeader {
+    pub block: usize,
+    /// 0 means that the stream's header has it.
+    pub rate: u32,
+    pub channels: usize,
+    /// 0 for independent channels, then left and side, side and right, and middle and side.
+    pub joint: u32,
+    pub bits: u32,
+    /// The first sample's number, or the frame's if blocks have one size.
+    pub number: u64,
+    pub variable: bool,
+    pub size: usize,
+}
+
+/// Reads a frame's header, or gives nothing if there is none here.
+pub fn read_header(b: &[u8], crc8: &ForwardCrc) -> Option<FrameHeader> {
+    if b.len() < 6 || b[0] != 0xff || b[1] & 0xfe != 0xf8 {
+        return None;
+    }
+    let block_code = b[2] >> 4;
+    let rate_code = b[2] & 15;
+    let ch_code = (b[3] >> 4) as usize;
+    let bits_code = b[3] >> 1 & 7;
+    if block_code == 0 || rate_code == 15 || ch_code > 10 || bits_code == 3 || b[3] & 1 != 0 {
+        return None;
+    }
+    let first = b[4];
+    let more = if first < 0x80 {
+        0
+    } else {
+        let ones = (!first).leading_zeros() as usize;
+        if ones < 2 || ones > 7 {
+            return None;
+        }
+        ones - 1
+    };
+    let mut number = if more == 0 { first as u64 } else { first as u64 & ((1u64 << (6 - more)) - 1) };
+    let mut at = 5;
+    if b.len() < at + more + 5 {
+        return None;
+    }
+    for _ in 0..more {
+        if b[at] & 0xc0 != 0x80 {
+            return None;
+        }
+        number = number << 6 | (b[at] & 0x3f) as u64;
+        at += 1;
+    }
+    let block = match block_code {
+        1 => 192,
+        2..=5 => 576 << (block_code - 2),
+        6 => {
+            at += 1;
+            b[at - 1] as usize + 1
+        }
+        7 => {
+            at += 2;
+            be16(b, at - 2) as usize + 1
+        }
+        _ => 256 << (block_code - 8),
+    };
+    let rate = match rate_code {
+        0 => 0,
+        1 => 88200,
+        2 => 176400,
+        3 => 192000,
+        4 => 8000,
+        5 => 16000,
+        6 => 22050,
+        7 => 24000,
+        8 => 32000,
+        9 => 44100,
+        10 => 48000,
+        11 => 96000,
+        12 => {
+            at += 1;
+            b[at - 1] as u32 * 1000
+        }
+        13 => {
+            at += 2;
+            be16(b, at - 2)
+        }
+        _ => {
+            at += 2;
+            be16(b, at - 2) * 10
+        }
+    };
+    if at >= b.len() || crc8.run(0, &b[..at]) != b[at] as u32 {
+        return None;
+    }
+    let bits = match bits_code {
+        0 => 0,
+        1 => 8,
+        2 => 12,
+        4 => 16,
+        5 => 20,
+        6 => 24,
+        _ => 32,
+    };
+    Some(FrameHeader {
+        block,
+        rate,
+        channels: if ch_code < 8 { ch_code + 1 } else { 2 },
+        joint: if ch_code < 8 { 0 } else { ch_code as u32 - 7 },
+        bits,
+        number,
+        variable: b[1] & 1 != 0,
+        size: at + 1,
+    })
+}
+
+#[derive(Debug, Clone)]
+pub struct Info {
+    pub min_block: usize,
+    pub max_block: usize,
+    pub rate: u32,
+    pub channels: usize,
+    pub bits: u32,
+    pub total: u64,
+}
+
+pub fn read_info(b: &[u8]) -> Result<Info> {
+    // The block may come with the stream's marker and its own header.
+    let b = if b.len() >= 42 && &b[..4] == b"fLaC" { &b[8..] } else { b };
+    if b.len() < 34 {
+        return err("flac: no stream header");
+    }
+    let mut r = BitReader::new(b);
+    let min_block = r.get(16) as usize;
+    let max_block = r.get(16) as usize;
+    r.skip(48);
+    let rate = r.get(20);
+    let channels = r.get(3) as usize + 1;
+    let bits = r.get(5) + 1;
+    let total = r.get64(36);
+    if rate == 0 {
+        return err("flac: bad sample rate");
+    }
+    Ok(Info { min_block, max_block, rate, channels, bits, total })
+}
+
+pub struct FlacDecoder {
+    info: Info,
+    crc8: ForwardCrc,
+    crc16: ForwardCrc,
+}
+
+impl FlacDecoder {
+    pub fn new(info: &StreamInfo) -> Result<FlacDecoder> {
+        let parsed = if info.extradata.len() >= 34 {
+            read_info(&info.extradata)?
+        } else {
+            Info {
+                min_block: 0,
+                max_block: 0,
+                rate: info.sample_rate,
+                channels: info.channels,
+                bits: info.bits_per_sample,
+                total: 0,
+            }
+        };
+        Ok(FlacDecoder { info: parsed, crc8: ForwardCrc::flac8(), crc16: ForwardCrc::crc16() })
+    }
+}
+
+fn residual(r: &mut BitReader, order: usize, out: &mut [i64]) -> Result<()> {
+    let n = out.len();
+    let method = r.get(2);
+    if method > 1 {
+        return err("flac: unknown residual coding");
+    }
+    let width = if method == 0 { 4 } else { 5 };
+    let escape = (1u32 << width) - 1;
+    let parts = r.get(4);
+    let size = n >> parts;
+    if size << parts != n || size < order {
+        return err("flac: bad partition");
+    }
+    let mut at = order;
+    for p in 0..1usize << parts {
+        let end = (p + 1) * size;
+        let k = r.get(width);
+        if k == escape {
+            let bits = r.get(5);
+            while at < end {
+                out[at] = r.signed(bits) as i64;
+                at += 1;
+            }
+        } else {
+            while at < end {
+                let q = r.unary()? as u64;
+                let v = q << k | r.get(k) as u64;
+                out[at] = (v >> 1) as i64 ^ -((v & 1) as i64);
+                at += 1;
+            }
+        }
+        if r.overread() {
+            return err("flac: unexpected end of a frame");
+        }
+    }
+    Ok(())
+}
+
+fn wide(r: &mut BitReader, bits: u32) -> i64 {
+    if bits <= 32 {
+        r.signed(bits) as i64
+    } else {
+        let high = r.signed(bits - 32) as i64;
+        high << 32 | r.get(32) as i64
+    }
+}
+
+fn subframe(r: &mut BitReader, bits: u32, out: &mut [i64]) -> Result<()> {
+    if r.bit() != 0 {
+        return err("flac: bad subframe");
+    }
+    let kind = r.get(6) as usize;
+    let mut wasted = 0;
+    if r.flag() {
+        wasted = r.unary()? + 1;
+    }
+    if wasted >= bits {
+        return err("flac: bad subframe");
+    }
+    let bits = bits - wasted;
+    let n = out.len();
+    if kind == 0 {
+        let v = wide(r, bits);
+        for x in out.iter_mut() {
+            *x = v;
+        }
+    } else if kind == 1 {
+        for x in out.iter_mut() {
+            *x = wide(r, bits);
+        }
+    } else if kind >= 8 && kind <= 12 {
+        let order = kind - 8;
+        if order > n {
+            return err("flac: bad order");
+        }
+        for i in 0..order {
+            out[i] = wide(r, bits);
+        }
+        residual(r, order, out)?;
+        for i in order..n {
+            let guess = match order {
+                0 => 0,
+                1 => out[i - 1],
+                2 => 2 * out[i - 1] - out[i - 2],
+                3 => 3 * (out[i - 1] - out[i - 2]) + out[i - 3],
+                _ => 4 * (out[i - 1] + out[i - 3]) - 6 * out[i - 2] - out[i - 4],
+            };
+            out[i] = out[i].wrapping_add(guess);
+        }
+    } else if kind >= 32 {
+        let order = kind - 31;
+        if order > n {
+            return err("flac: bad order");
+        }
+        for i in 0..order {
+            out[i] = wide(r, bits);
+        }
+        let precision = r.get(4) + 1;
+        let shift = r.signed(5);
+        if precision == 16 || shift < 0 {
+            return err("flac: bad predictor");
+        }
+        let mut c = vec![0i64; order];
+        for k in 0..order {
+            // The first one is for the sample just before, so this keeps them oldest first.
+            c[order - 1 - k] = r.signed(precision) as i64;
+        }
+        residual(r, order, out)?;
+        for i in order..n {
+            let mut sum = 0i64;
+            let before = &out[i - order..i];
+            for k in 0..order {
+                sum = sum.wrapping_add(c[k].wrapping_mul(before[k]));
+            }
+            out[i] = out[i].wrapping_add(sum >> shift);
+        }
+    } else {
+        return err("flac: unknown subframe");
+    }
+    if wasted > 0 {
+        for x in out.iter_mut() {
+            *x = x.wrapping_shl(wasted);
+        }
+    }
+    Ok(())
+}
+
+impl Decoder for FlacDecoder {
+    fn decode(&mut self, packet: &Packet, out: &mut Vec<Frame>) -> Result<()> {
+        let b = &packet.bytes;
+        let h = match read_header(b, &self.crc8) {
+            Some(h) => h,
+            None => return err("flac: invalid frame header"),
+        };
+        if self.crc16.run(0, b) != 0 {
+            return err("flac: frame checksum mismatch");
+        }
+        let bits = if h.bits == 0 { self.info.bits } else { h.bits };
+        let rate = if h.rate == 0 { self.info.rate } else { h.rate };
+        let mut r = BitReader::new(b);
+        r.skip(h.size * 8);
+        let mut ch: Vec<Vec<i64>> = Vec::new();
+        for c in 0..h.channels {
+            // A difference of two channels needs one more bit.
+            let side = (h.joint == 1 && c == 1) || (h.joint == 2 && c == 0) || (h.joint == 3 && c == 1);
+            let mut v = vec![0i64; h.block];
+            subframe(&mut r, bits + side as u32, &mut v)?;
+            ch.push(v);
+        }
+        if h.joint > 0 {
+            for i in 0..h.block {
+                let a = ch[0][i];
+                let s = ch[1][i];
+                match h.joint {
+                    1 => ch[1][i] = a - s,
+                    2 => ch[0][i] = a + s,
+                    _ => {
+                        let m = a << 1 | s & 1;
+                        ch[0][i] = (m + s) >> 1;
+                        ch[1][i] = (m - s) >> 1;
+                    }
+                }
+            }
+        }
+        let n = h.block * h.channels;
+        let samples = if bits <= 16 {
+            let shift = 16 - bits;
+            let mut o: Vec<i16> = Vec::with_capacity(n);
+            for i in 0..h.block {
+                for c in &ch {
+                    o.push((c[i] << shift) as i16);
+                }
+            }
+            Samples::S16(o)
+        } else {
+            let shift = 32 - bits;
+            let mut o: Vec<i32> = Vec::with_capacity(n);
+            for i in 0..h.block {
+                for c in &ch {
+                    o.push((c[i] << shift) as i32);
+                }
+            }
+            Samples::S32(o)
+        };
+        let mut f = AudioFrame::new(h.channels, rate, samples);
+        f.pts = packet.pts;
+        out.push(Frame::Audio(f));
+        Ok(())
+    }
+
+    fn flush(&mut self, _out: &mut Vec<Frame>) -> Result<()> {
+        Ok(())
+    }
+}
+
+const BLOCK: usize = 4096;
+
+pub struct FlacEncoder {
+    info: StreamInfo,
+    bits: u32,
+    max_order: usize,
+    held: Vec<i32>,
+    frame: u64,
+    next: i64,
+    md5: Md5,
+    smallest: usize,
+    largest: usize,
+    total: u64,
+    crc8: ForwardCrc,
+    crc16: ForwardCrc,
+    window: Vec<f64>,
+}
+
+impl FlacEncoder {
+    pub fn new(config: &EncoderConfig) -> Result<FlacEncoder> {
+        let i = &config.input;
+        if i.channels == 0 || i.channels > 8 {
+            return err("flac needs 1 to 8 channels");
+        }
+        if i.sample_rate == 0 || i.sample_rate >= 1 << 20 {
+            return err("flac: unsupported sample rate");
+        }
+        let mut info = StreamInfo::audio(CodecId::Flac, i.sample_rate, i.channels);
+        let bits = if i.sample_fmt == SampleFmt::S16 || i.sample_fmt == SampleFmt::U8 { 16 } else { 24 };
+        info.sample_fmt = if bits == 16 { SampleFmt::S16 } else { SampleFmt::S32 };
+        info.bits_per_sample = bits;
+        info.frame_size = BLOCK;
+        let level = match config.options.get("compression_level") {
+            Some(v) => v.parse::<usize>().unwrap_or(5),
+            None => 5,
+        };
+        let max_order = match level {
+            0..=2 => 0,
+            3 => 6,
+            4..=6 => 8,
+            _ => 12,
+        };
+        let mut e = FlacEncoder {
+            info,
+            bits,
+            max_order,
+            held: Vec::new(),
+            frame: 0,
+            next: NOPTS,
+            md5: Md5::new(),
+            smallest: 0,
+            largest: 0,
+            total: 0,
+            crc8: ForwardCrc::flac8(),
+            crc16: ForwardCrc::crc16(),
+            window: Vec::new(),
+        };
+        e.info.extradata = e.stream_info([0; 16]);
+        Ok(e)
+    }
+
+    fn stream_info(&self, sum: [u8; 16]) -> Vec<u8> {
+        let mut w = BitWriter::new();
+        w.put(16, BLOCK as u32);
+        w.put(16, BLOCK as u32);
+        w.put(24, self.smallest as u32);
+        w.put(24, self.largest as u32);
+        w.put(20, self.info.sample_rate);
+        w.put(3, self.info.channels as u32 - 1);
+        w.put(5, self.bits - 1);
+        w.put64(36, self.total);
+        let mut o = w.finish();
+        o.extend_from_slice(&sum);
+        o
+    }
+
+    fn block(&mut self, v: &[i32], out: &mut Vec<Packet>) {
+        let ch = self.info.channels;
+        let n = v.len() / ch;
+        let mut bytes = Vec::with_capacity(v.len() * 3);
+        for &x in v {
+            let b = x.to_le_bytes();
+            bytes.extend_from_slice(&b[..self.bits as usize / 8]);
+        }
+        self.md5.update(&bytes);
+
+        let mut sides: Vec<Vec<i64>> = Vec::new();
+        for c in 0..ch {
+            let mut s = Vec::with_capacity(n);
+            for i in 0..n {
+                s.push(v[i * ch + c] as i64);
+            }
+            sides.push(s);
+        }
+        let mut coded: Vec<Coded> = Vec::new();
+        let mut joint = ch as u32 - 1;
+        if ch == 2 {
+            let mut mid = Vec::with_capacity(n);
+            let mut side = Vec::with_capacity(n);
+            for i in 0..n {
+                mid.push((sides[0][i] + sides[1][i]) >> 1);
+                side.push(sides[0][i] - sides[1][i]);
+            }
+            let l = self.choose(&sides[0], self.bits);
+            let r = self.choose(&sides[1], self.bits);
+            let m = self.choose(&mid, self.bits);
+            let s = self.choose(&side, self.bits + 1);
+            let (lb, rb, mb, sb) = (l.cost, r.cost, m.cost, s.cost);
+            let best = (lb + rb).min(lb + sb).min(sb + rb).min(mb + sb);
+            if best == lb + rb {
+                coded.push(l);
+                coded.push(r);
+            } else if best == mb + sb {
+                joint = 10;
+                coded.push(m);
+                coded.push(s);
+            } else if best == lb + sb {
+                joint = 8;
+                coded.push(l);
+                coded.push(s);
+            } else {
+                joint = 9;
+                coded.push(s);
+                coded.push(r);
+            }
+        } else {
+            for s in &sides {
+                coded.push(self.choose(s, self.bits));
+            }
+        }
+
+        let mut w = BitWriter::new();
+        w.put(16, 0xfff8);
+        let block_code = if n == 4096 { 12 } else { 7 };
+        let rate_code = match self.info.sample_rate {
+            88200 => 1,
+            176400 => 2,
+            192000 => 3,
+            8000 => 4,
+            16000 => 5,
+            22050 => 6,
+            24000 => 7,
+            32000 => 8,
+            44100 => 9,
+            48000 => 10,
+            96000 => 11,
+            _ => 0,
+        };
+        w.put(4, block_code);
+        w.put(4, rate_code);
+        w.put(4, joint);
+        w.put(3, if self.bits == 16 { 4 } else { 6 });
+        w.put(1, 0);
+        put_number(&mut w, self.frame);
+        if block_code == 7 {
+            w.put(16, n as u32 - 1);
+        }
+        let sum = self.crc8.run(0, &w.out);
+        w.put(8, sum);
+        for c in &coded {
+            c.write(&mut w);
+        }
+        w.align_zero();
+        let sum = self.crc16.run(0, &w.out);
+        w.put(16, sum);
+        let bytes = w.finish();
+        if self.smallest == 0 || bytes.len() < self.smallest {
+            self.smallest = bytes.len();
+        }
+        if bytes.len() > self.largest {
+            self.largest = bytes.len();
+        }
+        self.total += n as u64;
+        self.frame += 1;
+        let mut p = Packet::new(bytes);
+        p.pts = self.next;
+        p.dts = self.next;
+        p.duration = n as i64;
+        if self.next != NOPTS {
+            self.next += n as i64;
+        }
+        out.push(p);
+    }
+
+    /// Picks the cheapest way to code one channel.
+    fn choose(&mut self, v: &[i64], bits: u32) -> Coded {
+        let n = v.len();
+        let mut flat = true;
+        for &x in v {
+            if x != v[0] {
+                flat = false;
+                break;
+            }
+        }
+        if flat {
+            return Coded::plain(0, bits, vec![v[0]], 8 + bits as u64);
+        }
+        let mut best = Coded::plain(1, bits, v.to_vec(), 8 + bits as u64 * n as u64);
+        if n < 8 {
+            return best;
+        }
+        // The fixed predictor whose errors add up to the least.
+        let mut order = 0;
+        let mut least = u64::MAX;
+        let mut d = v.to_vec();
+        for o in 0..5 {
+            let mut sum = 0u64;
+            for i in 4..n {
+                sum += d[i].unsigned_abs();
+            }
+            if sum < least {
+                least = sum;
+                order = o;
+            }
+            for i in (1..n).rev() {
+                d[i] -= d[i - 1];
+            }
+        }
+        let mut e = v.to_vec();
+        for o in 0..order {
+            for i in (o + 1..n).rev() {
+                e[i] -= e[i - 1];
+            }
+        }
+        let rice = Rice::plan(&e, order);
+        let cost = 8 + bits as u64 * order as u64 + rice.cost;
+        if cost < best.cost {
+            best = Coded { kind: 8 + order as u32, bits, start: v[..order].to_vec(), lpc: Vec::new(), shift: 0, e, rice, cost };
+        }
+        if self.max_order == 0 || n <= self.max_order * 2 {
+            return best;
+        }
+        for (coefs, shift) in self.predictors(v) {
+            let order = coefs.len();
+            let mut e = vec![0i64; n];
+            let mut fits = true;
+            for i in order..n {
+                let mut sum = 0i64;
+                for k in 0..order {
+                    sum += coefs[k] * v[i - 1 - k];
+                }
+                e[i] = v[i] - (sum >> shift);
+                if e[i].unsigned_abs() >= 1 << 30 {
+                    fits = false;
+                    break;
+                }
+            }
+            if !fits {
+                continue;
+            }
+            let rice = Rice::plan(&e, order);
+            let cost = 8 + bits as u64 * order as u64 + 9 + PRECISION as u64 * order as u64 + rice.cost;
+            if cost < best.cost {
+                best = Coded {
+                    kind: 31 + order as u32,
+                    bits,
+                    start: v[..order].to_vec(),
+                    lpc: coefs,
+                    shift,
+                    e,
+                    rice,
+                    cost,
+                };
+            }
+        }
+        best
+    }
+
+    /// Linear predictors of a few orders, by Levinson and Durbin's method.
+    fn predictors(&mut self, v: &[i64]) -> Vec<(Vec<i64>, u32)> {
+        let n = v.len();
+        if self.window.len() != n {
+            self.window.clear();
+            // A Tukey window that tapers half of the block.
+            let taper = n as f64 * 0.25;
+            for i in 0..n {
+                let edge = if i < n - 1 - i { i } else { n - 1 - i } as f64;
+                self.window.push(if edge < taper {
+                    0.5 - 0.5 * (std::f64::consts::PI * edge / taper).cos()
+                } else {
+                    1.0
+                });
+            }
+        }
+        let mut x = Vec::with_capacity(n);
+        for i in 0..n {
+            x.push(v[i] as f64 * self.window[i]);
+        }
+        let top = self.max_order;
+        let mut r = vec![0f64; top + 1];
+        for lag in 0..top + 1 {
+            let mut s = 0.0;
+            for i in lag..n {
+                s += x[i] * x[i - lag];
+            }
+            r[lag] = s;
+        }
+        let mut out = Vec::new();
+        if r[0] <= 0.0 {
+            return out;
+        }
+        let mut a = vec![0f64; top];
+        let mut error = r[0];
+        let mut guesses: Vec<(f64, usize, Vec<f64>)> = Vec::new();
+        for m in 0..top {
+            let mut acc = r[m + 1];
+            for k in 0..m {
+                acc -= a[k] * r[m - k];
+            }
+            let g = acc / error;
+            let old = a.clone();
+            a[m] = g;
+            for k in 0..m {
+                a[k] = old[k] - g * old[m - 1 - k];
+            }
+            error *= 1.0 - g * g;
+            if error <= 0.0 {
+                break;
+            }
+            // The size that this order would likely lead to.
+            let bits = 0.5 * (error / n as f64 * 0.35).log2();
+            let bits = if bits > 0.0 { bits } else { 0.0 };
+            guesses.push((bits * n as f64 + (m + 1) as f64 * (self.bits + PRECISION) as f64, m + 1, a[..m + 1].to_vec()));
+        }
+        guesses.sort_by(|p, q| p.0.total_cmp(&q.0));
+        let keep = if self.max_order > 8 { 4 } else { 2 };
+        for i in 0..guesses.len() {
+            if i >= keep {
+                break;
+            }
+            let a = &guesses[i].2;
+            let mut top = 0f64;
+            for &c in a {
+                if c.abs() > top {
+                    top = c.abs();
+                }
+            }
+            if top <= 0.0 {
+                continue;
+            }
+            let limit = ((1 << (PRECISION - 1)) - 1) as f64;
+            let mut shift = (limit / top).log2().floor() as i32;
+            if shift < 0 {
+                continue;
+            }
+            if shift > 15 {
+                shift = 15;
+            }
+            let mut c = Vec::with_capacity(a.len());
+            let mut carry = 0.0;
+            for &x in a {
+                let want = x * (1 << shift) as f64 + carry;
+                let mut q = want.round();
+                if q > limit {
+                    q = limit;
+                }
+                if q < -limit {
+                    q = -limit;
+                }
+                carry = want - q;
+                c.push(q as i64);
+            }
+            out.push((c, shift as u32));
+        }
+        out
+    }
+}
+
+const PRECISION: u32 = 14;
+
+struct Coded {
+    kind: u32,
+    bits: u32,
+    start: Vec<i64>,
+    lpc: Vec<i64>,
+    shift: u32,
+    e: Vec<i64>,
+    rice: Rice,
+    cost: u64,
+}
+
+impl Coded {
+    fn plain(kind: u32, bits: u32, start: Vec<i64>, cost: u64) -> Coded {
+        let rice = Rice { parts: 0, params: Vec::new(), cost: 0 };
+        Coded { kind, bits, start, lpc: Vec::new(), shift: 0, e: Vec::new(), rice, cost }
+    }
+
+    fn write(&self, w: &mut BitWriter) {
+        w.put(1, 0);
+        w.put(6, self.kind);
+        w.put(1, 0);
+        for &x in &self.start {
+            w.put(self.bits, x as u32);
+        }
+        if self.kind >= 32 {
+            w.put(4, PRECISION - 1);
+            w.put(5, self.shift);
+            for &c in &self.lpc {
+                w.put(PRECISION, c as u32);
+            }
+        }
+        if self.kind >= 8 {
+            self.rice.write(&self.e, self.start.len(), w);
+        }
+    }
+}
+
+struct Rice {
+    parts: u32,
+    params: Vec<u32>,
+    cost: u64,
+}
+
+fn fold(e: i64) -> u64 {
+    ((e << 1) ^ (e >> 63)) as u64
+}
+
+impl Rice {
+    fn plan(e: &[i64], order: usize) -> Rice {
+        let n = e.len();
+        let mut top = 0;
+        while top < 8 && n >> (top + 1) << (top + 1) == n && n >> (top + 1) > order {
+            top += 1;
+        }
+        let mut sums: Vec<u64> = Vec::new();
+        let size = n >> top;
+        for p in 0..1usize << top {
+            let mut s = 0u64;
+            let from = if p == 0 { order } else { p * size };
+            for &x in &e[from..(p + 1) * size] {
+                s += fold(x);
+            }
+            sums.push(s);
+        }
+        let mut best = Rice { parts: 0, params: Vec::new(), cost: u64::MAX };
+        let mut parts = top;
+        loop {
+            let size = n >> parts;
+            let mut cost = 6u64;
+            let mut params = Vec::with_capacity(sums.len());
+            let mut most = 0;
+            for p in 0..sums.len() {
+                let count = (if p == 0 { size - order } else { size }) as u64;
+                let mut least = u64::MAX;
+                let mut pick = 0;
+                let mean = if count > 0 { sums[p] / count } else { 0 };
+                let guess = 63 - (mean | 1).leading_zeros();
+                let low = if guess > 0 { guess - 1 } else { 0 };
+                for k in low..guess + 2 {
+                    // Rounding loses half of the last bit on average.
+                    let half = if k > 0 { count << (k - 1) >> 1 } else { 0 };
+                    let q = if sums[p] > half { (sums[p] - half) >> k } else { 0 };
+                    let c = count * (1 + k as u64) + q;
+                    if c < least {
+                        least = c;
+                        pick = k;
+                    }
+                }
+                let pick = if pick > 30 { 30 } else { pick };
+                if pick > most {
+                    most = pick;
+                }
+                cost += least;
+                params.push(pick);
+            }
+            cost += params.len() as u64 * if most > 14 { 5 } else { 4 };
+            if cost < best.cost {
+                best = Rice { parts, params, cost };
+            }
+            if parts == 0 {
+                break;
+            }
+            parts -= 1;
+            let mut half = Vec::with_capacity(sums.len() / 2);
+            for p in sums.chunks(2) {
+                half.push(p[0] + p[1]);
+            }
+            sums = half;
+        }
+        best
+    }
+
+    fn write(&self, e: &[i64], order: usize, w: &mut BitWriter) {
+        let mut wide = false;
+        for &k in &self.params {
+            wide |= k > 14;
+        }
+        w.put(2, wide as u32);
+        w.put(4, self.parts);
+        let size = e.len() >> self.parts;
+        for p in 0..self.params.len() {
+            let k = self.params[p];
+            w.put(if wide { 5 } else { 4 }, k);
+            let from = if p == 0 { order } else { p * size };
+            for &x in &e[from..(p + 1) * size] {
+                let v = fold(x);
+                let mut q = v >> k;
+                while q >= 32 {
+                    w.put(32, 0);
+                    q -= 32;
+                }
+                w.put(q as u32 + 1, 1);
+                w.put(k, (v & ((1 << k) - 1)) as u32);
+            }
+        }
+    }
+}
+
+/// Writes a number as UTF-8 would, with up to 36 bits.
+fn put_number(w: &mut BitWriter, v: u64) {
+    if v < 0x80 {
+        w.put(8, v as u32);
+        return;
+    }
+    let mut more = 1;
+    while v >= 1u64 << (6 * more + 6 - more) {
+        more += 1;
+    }
+    let lead = 0xffu32 << (7 - more) & 0xff;
+    w.put(8, lead | (v >> (6 * more)) as u32);
+    while more > 0 {
+        more -= 1;
+        w.put(8, 0x80 | (v >> (6 * more) & 63) as u32);
+    }
+}
+
+impl Encoder for FlacEncoder {
+    fn info(&self) -> StreamInfo {
+        self.info.clone()
+    }
+
+    fn encode(&mut self, frame: &Frame, out: &mut Vec<Packet>) -> Result<()> {
+        if let Frame::Audio(a) = frame {
+            if self.next == NOPTS {
+                self.next = a.pts;
+            }
+            match a.samples.convert(self.info.sample_fmt) {
+                Samples::S16(v) => {
+                    for x in v {
+                        self.held.push(x as i32);
+                    }
+                }
+                Samples::S32(v) => {
+                    for x in v {
+                        self.held.push(x >> 8);
+                    }
+                }
+                _ => {}
+            }
+            let n = BLOCK * self.info.channels;
+            while self.held.len() >= n {
+                let rest = self.held.split_off(n);
+                let v = std::mem::replace(&mut self.held, rest);
+                self.block(&v, out);
+            }
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self, out: &mut Vec<Packet>) -> Result<()> {
+        if !self.held.is_empty() {
+            let v = std::mem::take(&mut self.held);
+            self.block(&v, out);
+        }
+        let md5 = std::mem::replace(&mut self.md5, Md5::new());
+        self.info.extradata = self.stream_info(md5.finish());
+        Ok(())
+    }
+}

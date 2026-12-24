@@ -1,0 +1,261 @@
+//! FLAC files. A frame has no length, so the end of each is found by its checksum.
+
+use crate::format::{Container, Demuxer, Muxer};
+use avcodec::flac::{read_header, read_info};
+use avutil::bytes::{be24, le32, put_be24, put_le32};
+use avutil::checksum::ForwardCrc;
+use avutil::dict::Dict;
+use avutil::error::{err, Result};
+use avutil::frame::Packet;
+use avutil::io::{Sink, Source};
+use avutil::rational::{rescale, Rational, NOPTS};
+use avutil::stream::{CodecId, StreamInfo};
+
+pub fn read_comments(b: &[u8], meta: &mut Dict) {
+    if b.len() < 8 {
+        return;
+    }
+    let mut at = 4 + le32(b, 0) as usize;
+    if at + 4 > b.len() {
+        return;
+    }
+    let n = le32(b, at);
+    at += 4;
+    for _ in 0..n {
+        if at + 4 > b.len() {
+            return;
+        }
+        let size = le32(b, at) as usize;
+        at += 4;
+        if size > b.len() - at {
+            return;
+        }
+        let line = String::from_utf8_lossy(&b[at..at + size]).to_string();
+        at += size;
+        if let Some(eq) = line.find('=') {
+            let key = line[..eq].to_ascii_lowercase();
+            let key = match key.as_str() {
+                "tracknumber" => "track",
+                "discnumber" => "disc",
+                "albumartist" => "album_artist",
+                "description" => "comment",
+                other => other,
+            };
+            meta.set(key, &line[eq + 1..]);
+        }
+    }
+}
+
+pub fn write_comments(meta: &Dict) -> Vec<u8> {
+    let vendor = b"rattle-ffmpeg";
+    let mut o = Vec::new();
+    put_le32(&mut o, vendor.len() as u32);
+    o.extend_from_slice(vendor);
+    put_le32(&mut o, meta.len() as u32);
+    for (k, v) in &meta.items {
+        let key = match k.as_str() {
+            "track" => "TRACKNUMBER",
+            "disc" => "DISCNUMBER",
+            "album_artist" => "ALBUMARTIST",
+            "comment" => "DESCRIPTION",
+            other => other,
+        };
+        let line = format!("{}={}", key, v);
+        put_le32(&mut o, line.len() as u32);
+        o.extend_from_slice(line.as_bytes());
+    }
+    o
+}
+
+pub struct FlacDemuxer {
+    source: Source,
+    container: Container,
+    start: u64,
+    crc8: ForwardCrc,
+    crc16: ForwardCrc,
+    largest: usize,
+    next_pts: i64,
+}
+
+impl FlacDemuxer {
+    pub fn new(mut source: Source) -> Result<FlacDemuxer> {
+        // An ID3 tag may come first.
+        let h = source.peek(10)?;
+        if h.len() == 10 && &h[..3] == b"ID3" {
+            let n = (h[6] as u64) << 21 | (h[7] as u64) << 14 | (h[8] as u64) << 7 | h[9] as u64;
+            source.seek(10 + n);
+        }
+        if source.read(4)? != b"fLaC" {
+            return err("not a FLAC file");
+        }
+        let mut c = Container::new("flac");
+        let mut s = StreamInfo::audio(CodecId::Flac, 0, 0);
+        let mut largest = 0;
+        let mut found = false;
+        loop {
+            let h = source.read(4)?;
+            let n = be24(&h, 1) as usize;
+            let body = source.read(n)?;
+            match h[0] & 127 {
+                0 => {
+                    let i = read_info(&body)?;
+                    s = StreamInfo::audio(CodecId::Flac, i.rate, i.channels);
+                    s.extradata = body[..34].to_vec();
+                    s.bits_per_sample = i.bits;
+                    s.frame_size = i.max_block;
+                    s.duration = if i.total > 0 { i.total as i64 } else { NOPTS };
+                    largest = be24(&body, 7) as usize;
+                    found = true;
+                }
+                4 => read_comments(&body, &mut c.metadata),
+                _ => {}
+            }
+            if h[0] & 128 != 0 {
+                break;
+            }
+        }
+        if !found {
+            return err("the FLAC file has no STREAMINFO");
+        }
+        s.start_time = 0;
+        c.start_time = 0;
+        c.duration = rescale(s.duration, s.time_base, Rational::new(1, 1_000_000));
+        if c.duration > 0 {
+            c.bit_rate = (source.len() as i128 * 8_000_000 / c.duration as i128) as i64;
+        }
+        c.streams.push(s);
+        let start = source.pos();
+        Ok(FlacDemuxer {
+            source,
+            container: c,
+            start,
+            crc8: ForwardCrc::flac8(),
+            crc16: ForwardCrc::crc16(),
+            largest,
+            next_pts: 0,
+        })
+    }
+
+    /// Finds the length of the frame at the start of `b`.
+    fn frame_length(&self, b: &[u8], last: bool) -> Option<usize> {
+        let mut crc = 0;
+        let mut done = 0;
+        let mut i = 9;
+        while i + 1 < b.len() {
+            if b[i] == 0xff && b[i + 1] & 0xfc == 0xf8 && read_header(&b[i..], &self.crc8).is_some() {
+                // Over a whole frame, with its checksum at the end, the CRC comes out as zero.
+                crc = self.crc16.run(crc, &b[done..i]);
+                done = i;
+                if crc == 0 {
+                    return Some(i);
+                }
+            }
+            i += 1;
+        }
+        if last {
+            Some(b.len())
+        } else {
+            None
+        }
+    }
+}
+
+impl Demuxer for FlacDemuxer {
+    fn container(&self) -> &Container {
+        &self.container
+    }
+
+    fn next_packet(&mut self) -> Result<Option<Packet>> {
+        loop {
+            let left = self.source.left();
+            if left < 10 {
+                return Ok(None);
+            }
+            let h = self.source.peek(16)?;
+            let head = match read_header(&h, &self.crc8) {
+                Some(h) => h,
+                None => {
+                    self.source.skip(1);
+                    continue;
+                }
+            };
+            let mut want = if self.largest > 0 { self.largest + 32 } else { 1 << 16 };
+            let pos = self.source.pos();
+            loop {
+                let b = self.source.peek(want)?;
+                let last = b.len() as u64 == left;
+                if let Some(n) = self.frame_length(&b, last) {
+                    let mut p = Packet::new(b[..n].to_vec());
+                    p.pts = self.next_pts;
+                    p.dts = p.pts;
+                    p.duration = head.block as i64;
+                    p.pos = pos as i64;
+                    self.next_pts += p.duration;
+                    self.source.seek(pos + n as u64);
+                    return Ok(Some(p));
+                }
+                want *= 2;
+            }
+        }
+    }
+
+    fn seek_to(&mut self, us: i64) -> Result<bool> {
+        let tb = self.container.streams[0].time_base;
+        let at = rescale(us, Rational::new(1, 1_000_000), tb);
+        self.source.seek(self.start);
+        self.next_pts = 0;
+        let mut pos = self.start;
+        while let Some(p) = self.next_packet()? {
+            if p.pts + p.duration > at {
+                self.next_pts = p.pts;
+                break;
+            }
+            pos = self.source.pos();
+        }
+        self.source.seek(pos);
+        Ok(true)
+    }
+}
+
+pub struct FlacMuxer {
+    sink: Sink,
+}
+
+impl FlacMuxer {
+    pub fn new(sink: Sink) -> FlacMuxer {
+        FlacMuxer { sink }
+    }
+}
+
+impl Muxer for FlacMuxer {
+    fn start(&mut self, streams: &mut Vec<StreamInfo>, metadata: &Dict) -> Result<()> {
+        if streams.len() != 1 || streams[0].codec != CodecId::Flac || streams[0].extradata.len() < 34 {
+            return err("a FLAC file holds exactly one FLAC stream");
+        }
+        streams[0].time_base = Rational::new(1, streams[0].sample_rate as i64);
+        let mut o = b"fLaC".to_vec();
+        o.push(0);
+        put_be24(&mut o, 34);
+        o.extend_from_slice(&streams[0].extradata[..34]);
+        let c = write_comments(metadata);
+        o.push(0x84);
+        put_be24(&mut o, c.len() as u32);
+        o.extend_from_slice(&c);
+        self.sink.write(&o)
+    }
+
+    fn put(&mut self, p: &Packet) -> Result<()> {
+        self.sink.write(&p.bytes)
+    }
+
+    fn end(&mut self, streams: &[StreamInfo]) -> Result<()> {
+        if self.sink.can_seek() && streams[0].extradata.len() >= 34 {
+            self.sink.patch(8, &streams[0].extradata[..34])?;
+        }
+        self.sink.finish()
+    }
+
+    fn size(&self) -> u64 {
+        self.sink.pos()
+    }
+}

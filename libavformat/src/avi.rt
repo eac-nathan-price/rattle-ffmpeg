@@ -1,0 +1,572 @@
+//! AVI files.
+
+use crate::format::{Container, Demuxer, Muxer};
+use crate::index::{Entry, Index};
+use crate::riff;
+use avcodec::nal;
+use avutil::bytes::{le16, le32, put_le16, put_le32};
+use avutil::dict::Dict;
+use avutil::error::{err, fail, Result};
+use avutil::frame::Packet;
+use avutil::io::{Sink, Source};
+use avutil::rational::{rescale, Rational, NOPTS};
+use avutil::stream::{CodecId, MediaType, StreamInfo};
+
+struct Track {
+    info: StreamInfo,
+    bitmap: bool,
+    bottom_up: bool,
+    /// Bytes in a block, when chunks hold any number of blocks. Otherwise 0.
+    block: usize,
+    /// Samples in a block or a chunk.
+    samples: i64,
+    /// What was read until now: blocks or chunks.
+    count: i64,
+    entries: Vec<Entry>,
+}
+
+pub struct AviDemuxer {
+    source: Source,
+    container: Container,
+    index: Index,
+    tracks: Vec<Track>,
+}
+
+const MICROS: Rational = Rational::new(1, 1_000_000);
+
+impl AviDemuxer {
+    pub fn new(mut source: Source) -> Result<AviDemuxer> {
+        let h = source.read(12)?;
+        if &h[..4] != b"RIFF" || &h[8..11] != b"AVI" {
+            return err("not an AVI file");
+        }
+        let mut c = Container::new("avi");
+        let mut tracks: Vec<Track> = Vec::new();
+        let mut keys: Vec<(usize, u64, bool)> = Vec::new();
+        let mut movi = 0u64;
+        source.seek(0);
+        // Lists are walked in the order of the file, with no need for a stack.
+        while source.left() >= 8 {
+            let at = source.pos();
+            let h = source.read(8)?;
+            let n = le32(&h, 4) as u64;
+            let tag = [h[0], h[1], h[2], h[3]];
+            if &tag == b"RIFF" || &tag == b"LIST" {
+                let kind = source.read_up_to(4)?;
+                if kind == b"INFO" && n >= 4 && n < 1 << 24 {
+                    let b = source.read_up_to(n as usize - 4)?;
+                    riff::read_info(&b, &mut c.metadata);
+                    source.seek(at + 8 + n + (n & 1));
+                } else if kind == b"movi" && movi == 0 {
+                    movi = at + 8;
+                }
+                continue;
+            }
+            let next = at + 8 + n + (n & 1);
+            match &tag {
+                b"strh" => {
+                    let strh = source.read(n as usize)?;
+                    source.seek(next);
+                    let f = source.read(8)?;
+                    if &f[..4] != b"strf" {
+                        return err("bad AVI header");
+                    }
+                    let size = le32(&f, 4) as u64;
+                    let strf = source.read(size as usize)?;
+                    tracks.push(read_stream(&strh, &strf)?);
+                    source.seek(next + 8 + size + (size & 1));
+                    continue;
+                }
+                b"idx1" => {
+                    let b = source.read_up_to(n as usize)?;
+                    let mut i = 0;
+                    while i + 16 <= b.len() {
+                        if let Some(s) = stream_number(&b[i..i + 4]) {
+                            keys.push((s, le32(&b, i + 8) as u64, le32(&b, i + 4) & 16 != 0));
+                        }
+                        i += 16;
+                    }
+                }
+                _ => {
+                    if let Some(s) = stream_number(&tag) {
+                        if s < tracks.len() && movi > 0 && &tag[2..] != b"pc" && &tag[2..] != b"tx" {
+                            let left = source.left();
+                            let size = if n > left { left } else { n };
+                            add_chunk(&mut tracks[s], source.pos(), size as u32);
+                        }
+                    }
+                }
+            }
+            source.seek(next);
+        }
+        if tracks.is_empty() {
+            return err("the AVI file has no streams");
+        }
+        mark_keys(&mut tracks, &keys, movi);
+        let mut longest = 0;
+        for t in &mut tracks {
+            let n = t.entries.len();
+            if n > 0 {
+                let e = t.entries[n - 1];
+                t.info.duration = e.dts + e.duration;
+                t.info.start_time = 0;
+                let us = rescale(t.info.duration, t.info.time_base, MICROS);
+                if us > longest {
+                    longest = us;
+                }
+                if t.info.kind == MediaType::Video {
+                    t.info.frames = n as i64;
+                }
+                if t.info.bit_rate == 0 && us > 0 {
+                    let mut total = 0i128;
+                    for e in &t.entries {
+                        total += e.size as i128;
+                    }
+                    t.info.bit_rate = (total * 8_000_000 / us as i128) as i64;
+                }
+            }
+            probe_stream(&mut source, t)?;
+        }
+        c.start_time = 0;
+        c.duration = longest;
+        if longest > 0 {
+            c.bit_rate = (source.len() as i128 * 8_000_000 / longest as i128) as i64;
+        }
+        let mut lists = Vec::new();
+        for t in &mut tracks {
+            c.streams.push(t.info.clone());
+            lists.push(std::mem::take(&mut t.entries));
+        }
+        Ok(AviDemuxer { source, container: c, index: Index::new(lists), tracks })
+    }
+}
+
+fn stream_number(tag: &[u8]) -> Option<usize> {
+    if tag[0].is_ascii_digit() && tag[1].is_ascii_digit() {
+        Some((tag[0] - b'0') as usize * 10 + (tag[1] - b'0') as usize)
+    } else {
+        None
+    }
+}
+
+fn read_stream(strh: &[u8], strf: &[u8]) -> Result<Track> {
+    if strh.len() < 48 {
+        return err("bad AVI stream header");
+    }
+    let scale = le32(strh, 20) as i64;
+    let rate = le32(strh, 24) as i64;
+    let sample_size = le32(strh, 44) as usize;
+    let r = Rational::new(rate, scale);
+    let r = if r.is_valid() { r.reduced() } else { Rational::new(25, 1) };
+    let mut t = Track {
+        info: StreamInfo::new(MediaType::Other, CodecId::None),
+        bitmap: false,
+        bottom_up: false,
+        block: 0,
+        samples: 1,
+        count: 0,
+        entries: Vec::new(),
+    };
+    if &strh[..4] == b"vids" {
+        let h = riff::read_bitmap_header(strf, r)?;
+        t.info = h.info;
+        t.bitmap = h.bitmap;
+        t.bottom_up = h.bottom_up;
+        if t.info.codec == CodecId::None {
+            t.info.codec = riff::video_codec(&strh[4..8]);
+        }
+    } else if &strh[..4] == b"auds" {
+        t.info = riff::read_wave_format(strf)?;
+        if sample_size > 0 && t.info.block_align > 0 {
+            t.block = t.info.block_align;
+            if t.info.codec.is_pcm() {
+                t.samples = 1;
+            } else if t.info.frame_size > 0 {
+                t.samples = t.info.frame_size as i64;
+            } else if t.info.bit_rate > 0 {
+                // A constant bit rate gives the time of each byte.
+                t.samples = 0;
+            }
+        } else {
+            t.samples = rescale(1, r.inverse(), t.info.time_base);
+        }
+    } else {
+        t.info.time_base = r.inverse();
+    }
+    Ok(t)
+}
+
+fn add_chunk(t: &mut Track, offset: u64, size: u32) {
+    let (start, length) = if t.block > 0 {
+        let n = (size as usize / t.block) as i64;
+        if t.samples > 0 {
+            (t.count * t.samples, n * t.samples)
+        } else {
+            let k = t.info.block_align as i64 * 8 * t.info.sample_rate as i64;
+            (t.count * k / t.info.bit_rate, n * k / t.info.bit_rate)
+        }
+    } else {
+        (t.count * t.samples, t.samples)
+    };
+    t.count += if t.block > 0 { (size as usize / t.block) as i64 } else { 1 };
+    if size == 0 {
+        // The last picture stays for longer.
+        if let Some(e) = t.entries.last_mut() {
+            e.duration += length;
+        }
+        return;
+    }
+    let intra = t.info.kind != MediaType::Video || t.info.codec != CodecId::H264 && t.info.codec != CodecId::Mpeg4;
+    t.entries.push(Entry { offset, size, key: intra, pts: start, dts: start, duration: length });
+}
+
+/// Takes the key flags from the index, whose offsets count from the file's start or from `movi`.
+fn mark_keys(tracks: &mut Vec<Track>, keys: &[(usize, u64, bool)], movi: u64) {
+    if keys.is_empty() {
+        return;
+    }
+    let mut base = 0;
+    for &(s, at, _) in keys {
+        if s < tracks.len() && !tracks[s].entries.is_empty() {
+            let first = tracks[s].entries[0].offset;
+            base = if at + 8 == first { 0 } else { movi };
+            break;
+        }
+    }
+    let mut next = vec![0usize; tracks.len()];
+    for &(s, at, key) in keys {
+        if s >= tracks.len() || !key {
+            continue;
+        }
+        let list = &mut tracks[s].entries;
+        while next[s] < list.len() && list[next[s]].offset < at + base + 8 {
+            next[s] += 1;
+        }
+        if next[s] < list.len() && list[next[s]].offset == at + base + 8 {
+            list[next[s]].key = true;
+        }
+    }
+}
+
+/// Looks at the first packet for what the header doesn't say.
+fn probe_stream(source: &mut Source, t: &mut Track) -> Result<()> {
+    if t.entries.is_empty() || t.info.kind != MediaType::Video {
+        return Ok(());
+    }
+    let e = t.entries[0];
+    source.seek(e.offset);
+    let b = source.read_up_to(e.size as usize)?;
+    match t.info.codec {
+        CodecId::H264 => {
+            if !nal::describe(&t.info.extradata, &mut t.info.clone()) {
+                t.info.extradata = Vec::new();
+                let c = nal::config_of(&b);
+                for u in c.sps.iter().chain(c.pps.iter()) {
+                    t.info.extradata.extend_from_slice(&[0, 0, 0, 1]);
+                    t.info.extradata.extend_from_slice(u);
+                }
+            }
+            let extra = t.info.extradata.clone();
+            nal::describe(&extra, &mut t.info);
+            // Without B-frames the times are right. With them only the decoding order is known.
+            if t.info.has_b_frames > 0 {
+                for e in &mut t.entries {
+                    e.pts = NOPTS;
+                }
+            }
+        }
+        CodecId::Mjpeg | CodecId::Png => {
+            let codec = t.info.codec;
+            crate::image2::describe_picture(&b, codec, &mut t.info).unwrap_or(());
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+impl Demuxer for AviDemuxer {
+    fn container(&self) -> &Container {
+        &self.container
+    }
+
+    fn next_packet(&mut self) -> Result<Option<Packet>> {
+        let mut p = match self.index.read(&mut self.source, &self.container.streams)? {
+            Some(p) => p,
+            None => return Ok(None),
+        };
+        let t = &self.tracks[p.stream];
+        if t.bitmap {
+            let row = t.info.width * t.info.pix_fmt.pixel_bytes();
+            let stride = (row + 3) & !3;
+            let h = t.info.height;
+            if p.bytes.len() < stride * h {
+                return err("a raw picture is too short");
+            }
+            let mut o = Vec::with_capacity(row * h);
+            for y in 0..h {
+                let at = if t.bottom_up { h - 1 - y } else { y } * stride;
+                o.extend_from_slice(&p.bytes[at..at + row]);
+            }
+            p.bytes = o;
+        }
+        Ok(Some(p))
+    }
+
+    fn seek_to(&mut self, us: i64) -> Result<bool> {
+        self.index.seek(us, &self.container.streams);
+        Ok(true)
+    }
+}
+
+struct Written {
+    stream: usize,
+    offset: u32,
+    size: u32,
+    key: bool,
+}
+
+pub struct AviMuxer {
+    sink: Sink,
+    streams: Vec<StreamInfo>,
+    /// Where each stream's length is, to be filled in at the end.
+    length_at: Vec<u64>,
+    counts: Vec<i64>,
+    bytes: Vec<u64>,
+    largest: Vec<usize>,
+    movi: u64,
+    index: Vec<Written>,
+}
+
+impl AviMuxer {
+    pub fn new(sink: Sink) -> AviMuxer {
+        AviMuxer {
+            sink,
+            streams: Vec::new(),
+            length_at: Vec::new(),
+            counts: Vec::new(),
+            bytes: Vec::new(),
+            largest: Vec::new(),
+            movi: 0,
+            index: Vec::new(),
+        }
+    }
+
+    fn chunk(&mut self, stream: usize, bytes: &[u8], key: bool) -> Result<()> {
+        if self.sink.pos() + bytes.len() as u64 > 0xf000_0000 {
+            return err("AVI files over 4 GB aren't supported");
+        }
+        let s = &self.streams[stream];
+        let kind: &[u8; 2] = if s.kind == MediaType::Audio {
+            b"wb"
+        } else if s.codec == CodecId::RawVideo {
+            b"db"
+        } else {
+            b"dc"
+        };
+        let mut h = vec![b'0' + (stream / 10) as u8, b'0' + (stream % 10) as u8, kind[0], kind[1]];
+        put_le32(&mut h, bytes.len() as u32);
+        self.index.push(Written {
+            stream,
+            offset: (self.sink.pos() - self.movi) as u32,
+            size: bytes.len() as u32,
+            key,
+        });
+        self.sink.write(&h)?;
+        self.sink.write(bytes)?;
+        if bytes.len() & 1 == 1 {
+            self.sink.write(&[0])?;
+        }
+        self.bytes[stream] += bytes.len() as u64;
+        if bytes.len() > self.largest[stream] {
+            self.largest[stream] = bytes.len();
+        }
+        Ok(())
+    }
+}
+
+fn close(o: &mut Vec<u8>, at: usize) {
+    let n = o.len() - at - 4;
+    avutil::bytes::set_le32(o, at, n as u32);
+}
+
+impl Muxer for AviMuxer {
+    fn start(&mut self, streams: &mut Vec<StreamInfo>, metadata: &Dict) -> Result<()> {
+        if streams.len() > 99 {
+            return err("AVI holds up to 99 streams");
+        }
+        let mut width = 0;
+        let mut height = 0;
+        let mut frame_us = 40000;
+        for s in streams.iter_mut() {
+            if s.kind == MediaType::Video {
+                width = s.width;
+                height = s.height;
+                if !s.frame_rate.is_valid() {
+                    s.frame_rate = Rational::new(25, 1);
+                }
+                s.time_base = s.frame_rate.inverse();
+                frame_us = rescale(1, s.time_base, MICROS);
+            } else {
+                s.time_base = Rational::new(1, s.sample_rate as i64);
+            }
+        }
+        let mut o = b"RIFF\0\0\0\0AVI LIST".to_vec();
+        let hdrl = o.len();
+        put_le32(&mut o, 0);
+        o.extend_from_slice(b"hdrlavih");
+        put_le32(&mut o, 56);
+        put_le32(&mut o, frame_us as u32);
+        put_le32(&mut o, 0);
+        put_le32(&mut o, 0);
+        put_le32(&mut o, 0x910);
+        self.length_at.push(o.len() as u64);
+        put_le32(&mut o, 0);
+        put_le32(&mut o, 0);
+        put_le32(&mut o, streams.len() as u32);
+        put_le32(&mut o, 1 << 20);
+        put_le32(&mut o, width as u32);
+        put_le32(&mut o, height as u32);
+        for _ in 0..4 {
+            put_le32(&mut o, 0);
+        }
+        for s in streams.iter() {
+            o.extend_from_slice(b"LIST");
+            let strl = o.len();
+            put_le32(&mut o, 0);
+            o.extend_from_slice(b"strlstrh");
+            put_le32(&mut o, 56);
+            let video = s.kind == MediaType::Video;
+            let format = if video { riff::write_bitmap_header(s)? } else { riff::write_wave_format(s)? };
+            o.extend_from_slice(if video { b"vids" } else { b"auds" });
+            if video {
+                o.extend_from_slice(&format[16..20]);
+            } else {
+                put_le32(&mut o, 1);
+            }
+            put_le32(&mut o, 0);
+            put_le32(&mut o, 0);
+            put_le32(&mut o, 0);
+            let mut sample_size = 0;
+            if video {
+                put_le32(&mut o, s.frame_rate.den as u32);
+                put_le32(&mut o, s.frame_rate.num as u32);
+            } else if s.frame_size > 0 && !s.codec.is_pcm() && s.codec != CodecId::AdpcmImaWav && s.codec != CodecId::AdpcmMs
+            {
+                let r = Rational::new(s.frame_size as i64, s.sample_rate as i64).reduced();
+                put_le32(&mut o, r.num as u32);
+                put_le32(&mut o, r.den as u32);
+            } else {
+                let align = le16(&format, 12);
+                sample_size = align;
+                put_le32(&mut o, align);
+                put_le32(&mut o, le32(&format, 8));
+            }
+            put_le32(&mut o, 0);
+            self.length_at.push(o.len() as u64);
+            put_le32(&mut o, 0);
+            put_le32(&mut o, 0);
+            put_le32(&mut o, 0xffff_ffff);
+            put_le32(&mut o, sample_size);
+            put_le16(&mut o, 0);
+            put_le16(&mut o, 0);
+            put_le16(&mut o, s.width as u32);
+            put_le16(&mut o, s.height as u32);
+            o.extend_from_slice(b"strf");
+            put_le32(&mut o, format.len() as u32);
+            o.extend_from_slice(&format);
+            if format.len() & 1 == 1 {
+                o.push(0);
+            }
+            close(&mut o, strl);
+        }
+        close(&mut o, hdrl);
+        o.extend_from_slice(&riff::write_info(metadata));
+        o.extend_from_slice(b"LIST\0\0\0\0movi");
+        self.movi = o.len() as u64 - 4;
+        self.streams = streams.clone();
+        self.counts = vec![0; streams.len()];
+        self.bytes = vec![0; streams.len()];
+        self.largest = vec![0; streams.len()];
+        self.sink.write(&o)
+    }
+
+    fn put(&mut self, p: &Packet) -> Result<()> {
+        let i = p.stream;
+        let s = &self.streams[i];
+        if s.kind == MediaType::Video {
+            // A gap is filled with empty chunks, which repeat the picture.
+            while self.counts[i] < p.dts && self.counts[i] > 0 {
+                self.chunk(i, &[], false)?;
+                self.counts[i] += 1;
+            }
+            self.counts[i] += 1;
+            let s = &self.streams[i];
+            if s.codec == CodecId::RawVideo && riff::is_bitmap(s.pix_fmt) {
+                let row = s.width * s.pix_fmt.pixel_bytes();
+                if row & 3 != 0 {
+                    let mut o = Vec::new();
+                    for part in p.bytes.chunks(row) {
+                        o.extend_from_slice(part);
+                        o.resize((o.len() + 3) & !3, 0);
+                    }
+                    return self.chunk(i, &o, true);
+                }
+            }
+            if s.codec == CodecId::H264 {
+                if let Some(c) = nal::read_avcc(&s.extradata) {
+                    let b = nal::to_start_codes(&p.bytes, &c);
+                    return self.chunk(i, &b, p.key);
+                }
+            }
+            return self.chunk(i, &p.bytes, p.key);
+        }
+        if s.codec == CodecId::Aac && s.extradata.is_empty() {
+            return fail("AAC needs its configuration in AVI".to_string());
+        }
+        self.counts[i] += 1;
+        self.chunk(i, &p.bytes, true)
+    }
+
+    fn end(&mut self, _streams: &[StreamInfo]) -> Result<()> {
+        let movi_size = self.sink.pos() - self.movi;
+        let mut o = b"idx1".to_vec();
+        put_le32(&mut o, self.index.len() as u32 * 16);
+        for w in &self.index {
+            let s = &self.streams[w.stream];
+            o.push(b'0' + (w.stream / 10) as u8);
+            o.push(b'0' + (w.stream % 10) as u8);
+            o.extend_from_slice(if s.kind == MediaType::Audio {
+                b"wb"
+            } else if s.codec == CodecId::RawVideo {
+                b"db"
+            } else {
+                b"dc"
+            });
+            put_le32(&mut o, if w.key { 16 } else { 0 });
+            put_le32(&mut o, w.offset);
+            put_le32(&mut o, w.size);
+        }
+        self.sink.write(&o)?;
+        if self.sink.can_seek() {
+            let total = self.sink.pos() - 8;
+            self.sink.patch(4, &(total as u32).to_le_bytes())?;
+            self.sink.patch(self.movi - 4, &(movi_size as u32).to_le_bytes())?;
+            for i in 0..self.streams.len() {
+                let s = &self.streams[i];
+                let mut n = self.counts[i];
+                if s.kind == MediaType::Video {
+                    self.sink.patch(self.length_at[0], &(n as u32).to_le_bytes())?;
+                } else if s.block_align > 0 && s.codec.is_pcm() {
+                    n = (self.bytes[i] / s.block_align as u64) as i64;
+                }
+                self.sink.patch(self.length_at[i + 1], &(n as u32).to_le_bytes())?;
+                self.sink.patch(self.length_at[i + 1] + 4, &(self.largest[i] as u32).to_le_bytes())?;
+            }
+        }
+        self.sink.finish()
+    }
+
+    fn size(&self) -> u64 {
+        self.sink.pos()
+    }
+}

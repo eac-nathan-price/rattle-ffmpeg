@@ -1,0 +1,131 @@
+//! The 8 by 8 transforms of JPEG.
+
+/// 2^14 * sqrt(2) * cos(k * pi / 16), rounded. The one for k = 4 is a little low, as is usual for this transform.
+const W: [i32; 8] = [16383, 22725, 21407, 19266, 16383, 12873, 8867, 4520];
+
+#[inline]
+fn halves(x: [i32; 8], bias: i32) -> ([i32; 4], [i32; 4]) {
+    let base = x[0] * W[4] + bias;
+    let mid = x[4] * W[4];
+    let a = x[2] * W[2] + x[6] * W[6];
+    let b = x[2] * W[6] - x[6] * W[2];
+    let even = [base + mid + a, base - mid + b, base - mid - b, base + mid - a];
+    let odd = [
+        x[1] * W[1] + x[3] * W[3] + x[5] * W[5] + x[7] * W[7],
+        x[1] * W[3] - x[3] * W[7] - x[5] * W[1] - x[7] * W[5],
+        x[1] * W[5] - x[3] * W[1] + x[5] * W[7] + x[7] * W[3],
+        x[1] * W[7] - x[3] * W[5] + x[5] * W[3] - x[7] * W[1],
+    ];
+    (even, odd)
+}
+
+#[inline]
+fn clip(v: i32) -> u8 {
+    if v < 0 {
+        0
+    } else if v > 255 {
+        255
+    } else {
+        v as u8
+    }
+}
+
+/// No real picture has values outside this, and within it the second pass can't overflow.
+#[inline]
+fn bound(v: i32) -> i32 {
+    if v < -16383 {
+        -16383
+    } else if v > 16383 {
+        16383
+    } else {
+        v
+    }
+}
+
+/// The largest coefficient that `inverse` takes.
+pub const LIMIT: i32 = 2047;
+
+/// Turns coefficients in reading order into samples from 0 to 255, at `out[at..]`.
+pub fn inverse(c: &mut [i32; 64], out: &mut [u8], at: usize, stride: usize) {
+    for y in 0..8 {
+        let i = y * 8;
+        if c[i + 1] | c[i + 2] | c[i + 3] | c[i + 4] | c[i + 5] | c[i + 6] | c[i + 7] == 0 {
+            let v = c[i] * 8;
+            for k in 0..8 {
+                c[i + k] = v;
+            }
+            continue;
+        }
+        let row = [c[i], c[i + 1], c[i + 2], c[i + 3], c[i + 4], c[i + 5], c[i + 6], c[i + 7]];
+        let (e, o) = halves(row, 1 << 10);
+        for k in 0..4 {
+            c[i + k] = bound((e[k] + o[k]) >> 11);
+            c[i + 7 - k] = bound((e[k] - o[k]) >> 11);
+        }
+    }
+    for x in 0..8 {
+        let col = [c[x], c[x + 8], c[x + 16], c[x + 24], c[x + 32], c[x + 40], c[x + 48], c[x + 56]];
+        // The rounding goes in before the scaling, so that both share one multiplication.
+        let mut col = col;
+        col[0] += (1 << 19) / W[4];
+        let (e, o) = halves(col, 0);
+        for k in 0..4 {
+            out[at + k * stride + x] = clip((e[k] + o[k]) >> 20);
+            out[at + (7 - k) * stride + x] = clip((e[k] - o[k]) >> 20);
+        }
+    }
+}
+
+/// The forward transform's matrix, scaled as JPEG has it.
+pub struct Forward {
+    m: [[f32; 8]; 8],
+}
+
+impl Forward {
+    pub fn new() -> Forward {
+        let mut m = [[0f32; 8]; 8];
+        for k in 0..8 {
+            for n in 0..8 {
+                let scale = if k == 0 { std::f64::consts::FRAC_1_SQRT_2 } else { 1.0 };
+                let angle = (2 * n + 1) as f64 * k as f64 * std::f64::consts::PI / 16.0;
+                m[k][n] = (0.5 * scale * angle.cos()) as f32;
+            }
+        }
+        Forward { m }
+    }
+
+    pub fn run(&self, s: &[f32; 64]) -> [f32; 64] {
+        let mut mid = [0f32; 64];
+        let mut out = [0f32; 64];
+        for y in 0..8 {
+            let r = &s[y * 8..y * 8 + 8];
+            let mut sum = [0f32; 4];
+            let mut dif = [0f32; 4];
+            for n in 0..4 {
+                sum[n] = r[n] + r[7 - n];
+                dif[n] = r[n] - r[7 - n];
+            }
+            for k in 0..8 {
+                let v = if k % 2 == 0 { &sum } else { &dif };
+                let m = &self.m[k];
+                mid[y * 8 + k] = m[0] * v[0] + m[1] * v[1] + m[2] * v[2] + m[3] * v[3];
+            }
+        }
+        for x in 0..8 {
+            let mut sum = [0f32; 4];
+            let mut dif = [0f32; 4];
+            for n in 0..4 {
+                let a = mid[n * 8 + x];
+                let b = mid[(7 - n) * 8 + x];
+                sum[n] = a + b;
+                dif[n] = a - b;
+            }
+            for k in 0..8 {
+                let v = if k % 2 == 0 { &sum } else { &dif };
+                let m = &self.m[k];
+                out[k * 8 + x] = m[0] * v[0] + m[1] * v[1] + m[2] * v[2] + m[3] * v[3];
+            }
+        }
+        out
+    }
+}

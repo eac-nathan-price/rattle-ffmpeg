@@ -1,0 +1,570 @@
+//! Deflate and zlib, both ways.
+
+use crate::huffman;
+use avutil::bits::{LsbReader, LsbWriter};
+use avutil::checksum::adler32;
+use avutil::error::{err, Result};
+
+const LENGTH_BASE: [u32; 29] = [
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258,
+];
+const LENGTH_BITS: [u32; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
+const DIST_BASE: [u32; 30] = [
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145,
+    8193, 12289, 16385, 24577,
+];
+const DIST_BITS: [u32; 30] =
+    [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13];
+const CODE_ORDER: [usize; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+
+const FAST: u32 = 10;
+
+/// A decoding table for codes of up to 10 bits, and the canonical form for longer ones.
+struct Table {
+    fast: Vec<u16>,
+    count: [u32; 16],
+    symbols: Vec<u16>,
+}
+
+impl Table {
+    fn new(lengths: &[u8]) -> Result<Table> {
+        let mut count = [0u32; 16];
+        for &l in lengths {
+            count[l as usize] += 1;
+        }
+        count[0] = 0;
+        let mut left = 1i32;
+        for l in 1..16 {
+            left = (left << 1) - count[l] as i32;
+            if left < 0 {
+                return err("deflate: too many codes");
+            }
+        }
+        let mut offsets = [0u32; 16];
+        for l in 1..15 {
+            offsets[l + 1] = offsets[l] + count[l];
+        }
+        let mut symbols = vec![0u16; lengths.len()];
+        for s in 0..lengths.len() {
+            let l = lengths[s] as usize;
+            if l > 0 {
+                symbols[offsets[l] as usize] = s as u16;
+                offsets[l] += 1;
+            }
+        }
+        let codes = huffman::canonical(lengths);
+        let mut fast = vec![0u16; 1 << FAST];
+        for s in 0..lengths.len() {
+            let l = lengths[s] as u32;
+            if l == 0 || l > FAST {
+                continue;
+            }
+            let mut at = huffman::reverse_bits(codes[s], l) as usize;
+            while at < fast.len() {
+                fast[at] = (s as u16) << 4 | l as u16;
+                at += 1 << l;
+            }
+        }
+        Ok(Table { fast, count, symbols })
+    }
+
+    #[inline]
+    fn read(&self, r: &mut LsbReader) -> Result<usize> {
+        let window = r.peek(15);
+        let hit = self.fast[(window & ((1 << FAST) - 1)) as usize];
+        if hit != 0 {
+            r.pos += (hit & 15) as usize;
+            return Ok((hit >> 4) as usize);
+        }
+        let mut code = 0i32;
+        let mut first = 0i32;
+        let mut index = 0i32;
+        for l in 1..16usize {
+            code |= (window >> (l - 1) & 1) as i32;
+            let count = self.count[l] as i32;
+            if code - count < first {
+                r.pos += l;
+                return Ok(self.symbols[(index + code - first) as usize] as usize);
+            }
+            index += count;
+            first = (first + count) << 1;
+            code <<= 1;
+        }
+        err("deflate: invalid code")
+    }
+}
+
+fn read_tables(r: &mut LsbReader) -> Result<(Table, Table)> {
+    let literals = r.get(5) as usize + 257;
+    let distances = r.get(5) as usize + 1;
+    let n = r.get(4) as usize + 4;
+    let mut small = [0u8; 19];
+    for i in 0..n {
+        small[CODE_ORDER[i]] = r.get(3) as u8;
+    }
+    let table = Table::new(&small)?;
+    let mut lengths: Vec<u8> = Vec::new();
+    while lengths.len() < literals + distances {
+        let s = table.read(r)?;
+        if s < 16 {
+            lengths.push(s as u8);
+            continue;
+        }
+        let (value, times) = match s {
+            16 => {
+                if lengths.is_empty() {
+                    return err("deflate: repeat with nothing before it");
+                }
+                (lengths[lengths.len() - 1], 3 + r.get(2))
+            }
+            17 => (0, 3 + r.get(3)),
+            _ => (0, 11 + r.get(7)),
+        };
+        for _ in 0..times {
+            lengths.push(value);
+        }
+        if r.overread() {
+            return err("deflate: unexpected end");
+        }
+    }
+    if lengths.len() > literals + distances {
+        return err("deflate: too many lengths");
+    }
+    Ok((Table::new(&lengths[..literals])?, Table::new(&lengths[literals..])?))
+}
+
+/// Inflates raw Deflate. It gives the output and how many bytes of input it used. `limit` bounds the output.
+pub fn inflate(bytes: &[u8], limit: usize) -> Result<(Vec<u8>, usize)> {
+    let mut r = LsbReader::new(bytes);
+    let mut out: Vec<u8> = Vec::new();
+    loop {
+        let last = r.get(1) == 1;
+        match r.get(2) {
+            0 => {
+                r.align();
+                let n = r.get(16) as usize;
+                let check = r.get(16) as usize;
+                if n ^ check != 0xffff {
+                    return err("deflate: bad stored block");
+                }
+                let at = r.pos / 8;
+                if at + n > bytes.len() {
+                    return err("deflate: unexpected end");
+                }
+                out.extend_from_slice(&bytes[at..at + n]);
+                r.pos += n * 8;
+            }
+            1 => {
+                let mut lengths = [8u8; 288];
+                for i in 144..256 {
+                    lengths[i] = 9;
+                }
+                for i in 256..280 {
+                    lengths[i] = 7;
+                }
+                let lit = Table::new(&lengths)?;
+                let dist = Table::new(&[5u8; 30])?;
+                block(&mut r, &lit, &dist, &mut out, limit)?;
+            }
+            2 => {
+                let (lit, dist) = read_tables(&mut r)?;
+                block(&mut r, &lit, &dist, &mut out, limit)?;
+            }
+            _ => return err("deflate: invalid block"),
+        }
+        if r.overread() {
+            return err("deflate: unexpected end");
+        }
+        if out.len() > limit {
+            return err("deflate: output is too long");
+        }
+        if last {
+            break;
+        }
+    }
+    r.align();
+    Ok((out, r.pos / 8))
+}
+
+fn block(r: &mut LsbReader, lit: &Table, dist: &Table, out: &mut Vec<u8>, limit: usize) -> Result<()> {
+    loop {
+        let s = lit.read(r)?;
+        if s < 256 {
+            out.push(s as u8);
+            continue;
+        }
+        if s == 256 {
+            return Ok(());
+        }
+        let s = s - 257;
+        if s >= 29 {
+            return err("deflate: invalid length");
+        }
+        let n = (LENGTH_BASE[s] + r.get(LENGTH_BITS[s])) as usize;
+        let d = dist.read(r)?;
+        if d >= 30 {
+            return err("deflate: invalid distance");
+        }
+        let back = (DIST_BASE[d] + r.get(DIST_BITS[d])) as usize;
+        if back > out.len() {
+            return err("deflate: distance is too far back");
+        }
+        let start = out.len() - back;
+        if back >= n {
+            out.extend_from_within(start..start + n);
+        } else {
+            for i in 0..n {
+                let v = out[start + i];
+                out.push(v);
+            }
+        }
+        if out.len() > limit || r.overread() {
+            return err("deflate: output is too long");
+        }
+    }
+}
+
+pub fn zlib_decompress(bytes: &[u8], limit: usize) -> Result<Vec<u8>> {
+    if bytes.len() < 6 || bytes[0] & 15 != 8 || (bytes[0] as u32 * 256 + bytes[1] as u32) % 31 != 0 {
+        return err("not a zlib stream");
+    }
+    let (out, used) = inflate(&bytes[2..], limit)?;
+    let at = 2 + used;
+    if at + 4 <= bytes.len() && avutil::bytes::be32(bytes, at) != adler32(1, &out) {
+        return err("zlib: checksum mismatch");
+    }
+    Ok(out)
+}
+
+/// A literal if `dist` is 0, and otherwise a match of `value` bytes.
+#[derive(Clone, Copy)]
+struct Token {
+    value: u16,
+    dist: u16,
+}
+
+fn length_code(n: u32) -> usize {
+    let mut i = 28;
+    while LENGTH_BASE[i] > n {
+        i -= 1;
+    }
+    i
+}
+
+fn dist_code(d: u32) -> usize {
+    let mut i = 29;
+    while DIST_BASE[i] > d {
+        i -= 1;
+    }
+    i
+}
+
+fn write_block(w: &mut LsbWriter, tokens: &[Token], raw: &[u8], last: bool, lcodes: &[u8], dcodes: &[u8]) {
+    let mut lit_counts = vec![0u32; 286];
+    let mut dist_counts = vec![0u32; 30];
+    lit_counts[256] = 1;
+    let mut extra = 0u64;
+    for t in tokens {
+        if t.dist == 0 {
+            lit_counts[t.value as usize] += 1;
+        } else {
+            let l = lcodes[t.value as usize] as usize;
+            let d = dist_code_fast(t.dist as u32, dcodes);
+            lit_counts[257 + l] += 1;
+            dist_counts[d] += 1;
+            extra += (LENGTH_BITS[l] + DIST_BITS[d]) as u64;
+        }
+    }
+    let lit_len = huffman::lengths(&lit_counts, 15);
+    let mut dist_len = huffman::lengths(&dist_counts, 15);
+    let mut any = false;
+    for &l in &dist_len {
+        any |= l > 0;
+    }
+    if !any {
+        dist_len[0] = 1;
+    }
+    let mut nl = 286;
+    while nl > 257 && lit_len[nl - 1] == 0 {
+        nl -= 1;
+    }
+    let mut nd = 30;
+    while nd > 1 && dist_len[nd - 1] == 0 {
+        nd -= 1;
+    }
+    let mut all: Vec<u8> = lit_len[..nl].to_vec();
+    all.extend_from_slice(&dist_len[..nd]);
+    // Runs of equal lengths, as pairs of a symbol and its extra bits' value.
+    let mut runs: Vec<(usize, u32)> = Vec::new();
+    let mut i = 0;
+    while i < all.len() {
+        let v = all[i];
+        let mut n = 1;
+        while i + n < all.len() && all[i + n] == v {
+            n += 1;
+        }
+        i += n;
+        if v == 0 {
+            while n >= 11 {
+                let k = if n > 138 { 138 } else { n };
+                runs.push((18, k as u32 - 11));
+                n -= k;
+            }
+            if n >= 3 {
+                runs.push((17, n as u32 - 3));
+                n = 0;
+            }
+        } else {
+            runs.push((v as usize, 0));
+            n -= 1;
+            while n >= 3 {
+                let k = if n > 6 { 6 } else { n };
+                runs.push((16, k as u32 - 3));
+                n -= k;
+            }
+        }
+        for _ in 0..n {
+            runs.push((v as usize, 0));
+        }
+    }
+    let mut small_counts = [0u32; 19];
+    for &(s, _) in &runs {
+        small_counts[s] += 1;
+    }
+    let small_len = huffman::lengths(&small_counts, 7);
+    let mut ns = 19;
+    while ns > 4 && small_len[CODE_ORDER[ns - 1]] == 0 {
+        ns -= 1;
+    }
+    let mut cost = 14 + 3 * ns as u64 + extra;
+    for i in 0..286 {
+        cost += lit_counts[i] as u64 * lit_len[i] as u64;
+    }
+    for i in 0..30 {
+        cost += dist_counts[i] as u64 * dist_len[i] as u64;
+    }
+    for &(s, _) in &runs {
+        cost += small_len[s] as u64 + if s == 16 { 2 } else if s == 17 { 3 } else if s == 18 { 7 } else { 0 };
+    }
+    if cost > raw.len() as u64 * 8 + 40 {
+        let mut at = 0;
+        loop {
+            let n = if raw.len() - at > 65535 { 65535 } else { raw.len() - at };
+            let end = at + n == raw.len();
+            w.put(1, (last && end) as u32);
+            w.put(2, 0);
+            w.align();
+            w.put(16, n as u32);
+            w.put(16, n as u32 ^ 0xffff);
+            w.out.extend_from_slice(&raw[at..at + n]);
+            at += n;
+            if end {
+                return;
+            }
+        }
+    }
+    w.put(1, last as u32);
+    w.put(2, 2);
+    w.put(5, nl as u32 - 257);
+    w.put(5, nd as u32 - 1);
+    w.put(4, ns as u32 - 4);
+    for i in 0..ns {
+        w.put(3, small_len[CODE_ORDER[i]] as u32);
+    }
+    let flipped = |lengths: &[u8]| {
+        let codes = huffman::canonical(lengths);
+        let mut o: Vec<u32> = Vec::with_capacity(codes.len());
+        for i in 0..codes.len() {
+            o.push(huffman::reverse_bits(codes[i], lengths[i] as u32));
+        }
+        o
+    };
+    let small_code = flipped(&small_len);
+    for &(s, x) in &runs {
+        w.put(small_len[s] as u32, small_code[s]);
+        match s {
+            16 => w.put(2, x),
+            17 => w.put(3, x),
+            18 => w.put(7, x),
+            _ => {}
+        }
+    }
+    let lit_code = flipped(&lit_len);
+    let dist_codes = flipped(&dist_len);
+    for t in tokens {
+        if t.dist == 0 {
+            w.put(lit_len[t.value as usize] as u32, lit_code[t.value as usize]);
+        } else {
+            let l = lcodes[t.value as usize] as usize;
+            w.put(lit_len[257 + l] as u32, lit_code[257 + l]);
+            w.put(LENGTH_BITS[l], t.value as u32 - LENGTH_BASE[l]);
+            let d = dist_code_fast(t.dist as u32, dcodes);
+            w.put(dist_len[d] as u32, dist_codes[d]);
+            w.put(DIST_BITS[d], t.dist as u32 - DIST_BASE[d]);
+        }
+    }
+    w.put(lit_len[256] as u32, lit_code[256]);
+}
+
+#[inline]
+fn dist_code_fast(d: u32, table: &[u8]) -> usize {
+    if d <= 256 {
+        table[d as usize] as usize
+    } else {
+        table[256 + ((d - 1) >> 7) as usize] as usize
+    }
+}
+
+const WINDOW: usize = 32768;
+
+/// Compresses with Deflate. `level` goes from 0, which only stores, to 9.
+pub fn deflate(bytes: &[u8], level: u32) -> Vec<u8> {
+    let mut w = LsbWriter::new();
+    let (chain, good) = match level {
+        0 => (0, 0),
+        1 => (4, 8),
+        2 => (8, 16),
+        3 => (16, 32),
+        4 => (24, 48),
+        5 => (32, 64),
+        6 => (64, 128),
+        7 => (128, 200),
+        8 => (256, 258),
+        _ => (1024, 258),
+    };
+    let mut lcodes = vec![0u8; 259];
+    for n in 3..259 {
+        lcodes[n] = length_code(n as u32) as u8;
+    }
+    let mut dcodes = vec![0u8; 512];
+    for d in 1..257 {
+        dcodes[d] = dist_code(d as u32) as u8;
+    }
+    for i in 2..256 {
+        dcodes[256 + i] = dist_code((i as u32) << 7 | 1) as u8;
+    }
+    let mut head = vec![0u32; 1 << 15];
+    let mut prev = vec![0u32; WINDOW];
+    let mut tokens: Vec<Token> = Vec::new();
+    let mut start = 0;
+    let mut i = 0;
+    let n = bytes.len();
+    let hash = |at: usize| -> usize {
+        let v = bytes[at] as u32 | (bytes[at + 1] as u32) << 8 | (bytes[at + 2] as u32) << 16;
+        (v.wrapping_mul(0x9E37_79B1) >> 17) as usize
+    };
+    // Places are kept one too high, so that 0 means none.
+    while i < n {
+        let mut len = 0;
+        let mut dist = 0;
+        if chain > 0 && i + 3 <= n {
+            let (l, d) = search(bytes, i, head[hash(i)], &prev, chain, good, 2);
+            len = l;
+            dist = d;
+            // A longer match one byte later is worth a literal here.
+            if len >= 3 && len < good && i + 4 <= n {
+                let h = hash(i);
+                prev[i % WINDOW] = head[h];
+                head[h] = i as u32 + 1;
+                let (l2, _) = search(bytes, i + 1, head[hash(i + 1)], &prev, chain / 2 + 1, good, len);
+                if l2 > len {
+                    tokens.push(Token { value: bytes[i] as u16, dist: 0 });
+                    i += 1;
+                    if tokens.len() >= 32000 {
+                        write_block(&mut w, &tokens, &bytes[start..i], false, &lcodes, &dcodes);
+                        tokens.clear();
+                        start = i;
+                    }
+                    continue;
+                }
+                tokens.push(Token { value: len as u16, dist: dist as u16 });
+                let mut k = 1;
+                while k < len {
+                    if i + k + 3 <= n {
+                        let h = hash(i + k);
+                        prev[(i + k) % WINDOW] = head[h];
+                        head[h] = (i + k) as u32 + 1;
+                    }
+                    k += 1;
+                }
+                i += len;
+                len = 0;
+                dist = usize::MAX;
+            }
+        }
+        if dist == usize::MAX {
+            // The match above has been taken.
+        } else if len >= 3 {
+            tokens.push(Token { value: len as u16, dist: dist as u16 });
+            for k in 0..len {
+                if i + k + 3 <= n {
+                    let h = hash(i + k);
+                    prev[(i + k) % WINDOW] = head[h];
+                    head[h] = (i + k) as u32 + 1;
+                }
+            }
+            i += len;
+        } else {
+            if chain > 0 && i + 3 <= n {
+                let h = hash(i);
+                prev[i % WINDOW] = head[h];
+                head[h] = i as u32 + 1;
+            }
+            tokens.push(Token { value: bytes[i] as u16, dist: 0 });
+            i += 1;
+        }
+        if tokens.len() >= 32000 {
+            write_block(&mut w, &tokens, &bytes[start..i], false, &lcodes, &dcodes);
+            tokens.clear();
+            start = i;
+        }
+    }
+    write_block(&mut w, &tokens, &bytes[start..], true, &lcodes, &dcodes);
+    w.finish()
+}
+
+fn search(b: &[u8], at: usize, first: u32, prev: &[u32], chain: usize, good: usize, least: usize) -> (usize, usize) {
+    let mut best = least;
+    let mut dist = 0;
+    let max = if b.len() - at < 258 { b.len() - at } else { 258 };
+    let mut next = first as usize;
+    let mut tries = chain;
+    if max <= least {
+        return (0, 0);
+    }
+    while next > 0 && tries > 0 {
+        let p = next - 1;
+        if p >= at || at - p > WINDOW - 1 {
+            break;
+        }
+        if b[p + best] == b[at + best] && b[p] == b[at] {
+            let mut n = 0;
+            let left = &b[p..p + max];
+            let right = &b[at..at + max];
+            while n < max && left[n] == right[n] {
+                n += 1;
+            }
+            if n > best {
+                best = n;
+                dist = at - p;
+                if n >= good || n == max {
+                    break;
+                }
+            }
+        }
+        next = prev[p % WINDOW] as usize;
+        tries -= 1;
+    }
+    if dist == 0 {
+        (0, 0)
+    } else {
+        (best, dist)
+    }
+}
+
+pub fn zlib_compress(bytes: &[u8], level: u32) -> Vec<u8> {
+    let mut out = vec![0x78, if level >= 7 { 0xDA } else if level == 6 { 0x9C } else { 0x01 }];
+    out.extend_from_slice(&deflate(bytes, level));
+    out.extend_from_slice(&adler32(1, bytes).to_be_bytes());
+    out
+}

@@ -1,0 +1,545 @@
+//! Arithmetic expressions, as filters' options have them: `iw/2`, `if(gt(a,1),640,-2)`.
+
+use crate::error::{fail, Result};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Op {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Pow,
+    Seq,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Func {
+    Abs,
+    Acos,
+    Asin,
+    Atan,
+    Atan2,
+    Between,
+    BitAnd,
+    BitOr,
+    Ceil,
+    Clip,
+    Cos,
+    Cosh,
+    Eq,
+    Exp,
+    Floor,
+    Gauss,
+    Gcd,
+    Gt,
+    Gte,
+    Hypot,
+    If,
+    IfNot,
+    IsInf,
+    IsNan,
+    Ld,
+    Lerp,
+    Log,
+    Lt,
+    Lte,
+    Max,
+    Min,
+    Mod,
+    Not,
+    Pow,
+    Random,
+    Round,
+    Sgn,
+    Sin,
+    Sinh,
+    Sqrt,
+    Squish,
+    St,
+    Tan,
+    Tanh,
+    Trunc,
+}
+
+const FUNCS: [(&str, Func, usize, usize); 45] = [
+    ("abs", Func::Abs, 1, 1),
+    ("acos", Func::Acos, 1, 1),
+    ("asin", Func::Asin, 1, 1),
+    ("atan", Func::Atan, 1, 1),
+    ("atan2", Func::Atan2, 2, 2),
+    ("between", Func::Between, 3, 3),
+    ("bitand", Func::BitAnd, 2, 2),
+    ("bitor", Func::BitOr, 2, 2),
+    ("ceil", Func::Ceil, 1, 1),
+    ("clip", Func::Clip, 3, 3),
+    ("cos", Func::Cos, 1, 1),
+    ("cosh", Func::Cosh, 1, 1),
+    ("eq", Func::Eq, 2, 2),
+    ("exp", Func::Exp, 1, 1),
+    ("floor", Func::Floor, 1, 1),
+    ("gauss", Func::Gauss, 1, 1),
+    ("gcd", Func::Gcd, 2, 2),
+    ("gt", Func::Gt, 2, 2),
+    ("gte", Func::Gte, 2, 2),
+    ("hypot", Func::Hypot, 2, 2),
+    ("if", Func::If, 2, 3),
+    ("ifnot", Func::IfNot, 2, 3),
+    ("isinf", Func::IsInf, 1, 1),
+    ("isnan", Func::IsNan, 1, 1),
+    ("ld", Func::Ld, 1, 1),
+    ("lerp", Func::Lerp, 3, 3),
+    ("log", Func::Log, 1, 1),
+    ("lt", Func::Lt, 2, 2),
+    ("lte", Func::Lte, 2, 2),
+    ("max", Func::Max, 2, 2),
+    ("min", Func::Min, 2, 2),
+    ("mod", Func::Mod, 2, 2),
+    ("not", Func::Not, 1, 1),
+    ("pow", Func::Pow, 2, 2),
+    ("random", Func::Random, 1, 1),
+    ("round", Func::Round, 1, 1),
+    ("sgn", Func::Sgn, 1, 1),
+    ("sin", Func::Sin, 1, 1),
+    ("sinh", Func::Sinh, 1, 1),
+    ("sqrt", Func::Sqrt, 1, 1),
+    ("squish", Func::Squish, 1, 1),
+    ("st", Func::St, 2, 2),
+    ("tan", Func::Tan, 1, 1),
+    ("tanh", Func::Tanh, 1, 1),
+    ("trunc", Func::Trunc, 1, 1),
+];
+
+#[derive(Debug, Clone)]
+enum Node {
+    Num(f64),
+    Var(usize),
+    Neg(Box<Node>),
+    Bin(Op, Box<Node>, Box<Node>),
+    Call(Func, Vec<Node>),
+    Look(usize, Box<Node>, Box<Node>),
+}
+
+/// A parsed expression, and the ten registers that `st` and `ld` use.
+#[derive(Debug, Clone)]
+pub struct Expr {
+    root: Node,
+    regs: [f64; 10],
+}
+
+struct Parser<'a> {
+    text: &'a [u8],
+    pos: usize,
+    names: &'a [&'a str],
+    looks: &'a [&'a str],
+    whole: &'a str,
+    depth: usize,
+}
+
+fn is_word(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || c == b'_'
+}
+
+impl<'a> Parser<'a> {
+    fn space(&mut self) {
+        while self.pos < self.text.len() && self.text[self.pos].is_ascii_whitespace() {
+            self.pos += 1;
+        }
+    }
+
+    fn next_is(&mut self, c: u8) -> bool {
+        self.space();
+        if self.pos < self.text.len() && self.text[self.pos] == c {
+            self.pos += 1;
+            return true;
+        }
+        false
+    }
+
+    fn bad<T>(&self) -> Result<T> {
+        fail(format!("invalid expression '{}'", self.whole))
+    }
+
+    fn sequence(&mut self) -> Result<Node> {
+        self.depth += 1;
+        if self.depth > 60 {
+            return fail(format!("expression '{}' nests too deeply", self.whole));
+        }
+        let mut left = self.sum()?;
+        while self.next_is(b';') {
+            let right = self.sum()?;
+            left = Node::Bin(Op::Seq, Box::new(left), Box::new(right));
+        }
+        self.depth -= 1;
+        Ok(left)
+    }
+
+    fn sum(&mut self) -> Result<Node> {
+        let mut left = self.product()?;
+        loop {
+            if self.next_is(b'+') {
+                let right = self.product()?;
+                left = Node::Bin(Op::Add, Box::new(left), Box::new(right));
+            } else if self.next_is(b'-') {
+                let right = self.product()?;
+                left = Node::Bin(Op::Sub, Box::new(left), Box::new(right));
+            } else {
+                return Ok(left);
+            }
+        }
+    }
+
+    fn product(&mut self) -> Result<Node> {
+        let mut left = self.power()?;
+        loop {
+            if self.next_is(b'*') {
+                let right = self.power()?;
+                left = Node::Bin(Op::Mul, Box::new(left), Box::new(right));
+            } else if self.next_is(b'/') {
+                let right = self.power()?;
+                left = Node::Bin(Op::Div, Box::new(left), Box::new(right));
+            } else {
+                return Ok(left);
+            }
+        }
+    }
+
+    fn power(&mut self) -> Result<Node> {
+        let mut negative = false;
+        loop {
+            if self.next_is(b'-') {
+                negative = !negative;
+            } else if !self.next_is(b'+') {
+                break;
+            }
+        }
+        let mut left = self.atom()?;
+        if self.next_is(b'^') {
+            let right = self.power()?;
+            left = Node::Bin(Op::Pow, Box::new(left), Box::new(right));
+        }
+        if negative {
+            left = Node::Neg(Box::new(left));
+        }
+        Ok(left)
+    }
+
+    fn atom(&mut self) -> Result<Node> {
+        if self.next_is(b'(') {
+            let inner = self.sequence()?;
+            if !self.next_is(b')') {
+                return self.bad();
+            }
+            return Ok(inner);
+        }
+        self.space();
+        if self.pos >= self.text.len() {
+            return self.bad();
+        }
+        let c = self.text[self.pos];
+        if c.is_ascii_digit() || c == b'.' {
+            return self.number();
+        }
+        if !is_word(c) {
+            return self.bad();
+        }
+        let start = self.pos;
+        while self.pos < self.text.len() && is_word(self.text[self.pos]) {
+            self.pos += 1;
+        }
+        let whole = self.whole;
+        let word = &whole[start..self.pos];
+        if self.next_is(b'(') {
+            let mut args = Vec::new();
+            loop {
+                args.push(self.sequence()?);
+                if self.next_is(b',') {
+                    continue;
+                }
+                if self.next_is(b')') {
+                    break;
+                }
+                return self.bad();
+            }
+            for &(name, func, low, high) in FUNCS.iter() {
+                if name == word {
+                    if args.len() < low || args.len() > high {
+                        return fail(format!("wrong number of arguments for '{}'", name));
+                    }
+                    return Ok(Node::Call(func, args));
+                }
+            }
+            for i in 0..self.looks.len() {
+                if self.looks[i] == word && args.len() == 2 {
+                    let y = args.remove(1);
+                    let x = args.remove(0);
+                    return Ok(Node::Look(i, Box::new(x), Box::new(y)));
+                }
+            }
+            return fail(format!("unknown function '{}' in '{}'", word, self.whole));
+        }
+        for i in 0..self.names.len() {
+            if self.names[i] == word {
+                return Ok(Node::Var(i));
+            }
+        }
+        match word {
+            "PI" => Ok(Node::Num(std::f64::consts::PI)),
+            "E" => Ok(Node::Num(std::f64::consts::E)),
+            "PHI" => Ok(Node::Num(1.618033988749895)),
+            "nan" | "NAN" => Ok(Node::Num(f64::NAN)),
+            "inf" => Ok(Node::Num(f64::INFINITY)),
+            _ => fail(format!("undefined constant '{}' in '{}'", word, self.whole)),
+        }
+    }
+
+    fn number(&mut self) -> Result<Node> {
+        let start = self.pos;
+        let t = self.text;
+        if self.pos + 2 < t.len() && t[self.pos] == b'0' && (t[self.pos + 1] == b'x' || t[self.pos + 1] == b'X') {
+            self.pos += 2;
+            let from = self.pos;
+            while self.pos < t.len() && t[self.pos].is_ascii_hexdigit() {
+                self.pos += 1;
+            }
+            let whole = self.whole;
+            return match i64::from_str_radix(&whole[from..self.pos], 16) {
+                Ok(v) => Ok(Node::Num(v as f64)),
+                Err(_) => self.bad(),
+            };
+        }
+        while self.pos < t.len() && (t[self.pos].is_ascii_digit() || t[self.pos] == b'.') {
+            self.pos += 1;
+        }
+        if self.pos < t.len() && (t[self.pos] == b'e' || t[self.pos] == b'E') {
+            let mut p = self.pos + 1;
+            if p < t.len() && (t[p] == b'+' || t[p] == b'-') {
+                p += 1;
+            }
+            if p < t.len() && t[p].is_ascii_digit() {
+                while p < t.len() && t[p].is_ascii_digit() {
+                    p += 1;
+                }
+                self.pos = p;
+            }
+        }
+        let whole = self.whole;
+        let mut v: f64 = match whole[start..self.pos].parse() {
+            Ok(v) => v,
+            Err(_) => return self.bad(),
+        };
+        let rest = &whole[self.pos..];
+        if rest.starts_with("dB") {
+            v = 10f64.powf(v / 20.0);
+            self.pos += 2;
+        } else if self.pos < t.len() {
+            let unit = match t[self.pos] {
+                b'k' | b'K' => 1e3,
+                b'M' => 1e6,
+                b'G' => 1e9,
+                b'm' => 1e-3,
+                _ => 0.0,
+            };
+            let ends = self.pos + 1 >= t.len() || !is_word(t[self.pos + 1]);
+            if unit != 0.0 && ends {
+                v *= unit;
+                self.pos += 1;
+            }
+        }
+        Ok(Node::Num(v))
+    }
+}
+
+fn truth(b: bool) -> f64 {
+    if b {
+        1.0
+    } else {
+        0.0
+    }
+}
+
+fn register(x: f64) -> usize {
+    if x >= 0.0 && x <= 9.0 {
+        x as usize
+    } else {
+        0
+    }
+}
+
+fn run(n: &Node, vars: &[f64], regs: &mut [f64; 10], more: &dyn Lookup) -> f64 {
+    match n {
+        Node::Num(v) => *v,
+        Node::Var(i) => {
+            if *i < vars.len() {
+                vars[*i]
+            } else {
+                f64::NAN
+            }
+        }
+        Node::Neg(a) => -run(a, vars, regs, more),
+        Node::Bin(op, a, b) => {
+            let x = run(a, vars, regs, more);
+            let y = run(b, vars, regs, more);
+            match op {
+                Op::Add => x + y,
+                Op::Sub => x - y,
+                Op::Mul => x * y,
+                Op::Div => x / y,
+                Op::Pow => x.powf(y),
+                Op::Seq => y,
+            }
+        }
+        Node::Look(i, a, b) => {
+            let x = run(a, vars, regs, more);
+            let y = run(b, vars, regs, more);
+            more.look(*i, x, y)
+        }
+        Node::Call(f, args) => call(*f, args, vars, regs, more),
+    }
+}
+
+fn call(f: Func, args: &[Node], vars: &[f64], regs: &mut [f64; 10], more: &dyn Lookup) -> f64 {
+    let x = run(&args[0], vars, regs, more);
+    // Only the chosen branch runs, since it may store.
+    if f == Func::If || f == Func::IfNot {
+        let taken = (x != 0.0) == (f == Func::If);
+        return if taken {
+            run(&args[1], vars, regs, more)
+        } else if args.len() > 2 {
+            run(&args[2], vars, regs, more)
+        } else {
+            0.0
+        };
+    }
+    let y = if args.len() > 1 { run(&args[1], vars, regs, more) } else { 0.0 };
+    let z = if args.len() > 2 { run(&args[2], vars, regs, more) } else { 0.0 };
+    match f {
+        Func::Abs => x.abs(),
+        Func::Acos => x.acos(),
+        Func::Asin => x.asin(),
+        Func::Atan => x.atan(),
+        Func::Atan2 => x.atan2(y),
+        Func::Between => truth(x >= y && x <= z),
+        Func::BitAnd => ((x as i64) & (y as i64)) as f64,
+        Func::BitOr => ((x as i64) | (y as i64)) as f64,
+        Func::Ceil => x.ceil(),
+        Func::Clip => {
+            if x < y {
+                y
+            } else if x > z {
+                z
+            } else {
+                x
+            }
+        }
+        Func::Cos => x.cos(),
+        Func::Cosh => x.cosh(),
+        Func::Eq => truth(x == y),
+        Func::Exp => x.exp(),
+        Func::Floor => x.floor(),
+        Func::Gauss => (-x * x / 2.0).exp() / (2.0 * std::f64::consts::PI).sqrt(),
+        Func::Gcd => crate::rational::gcd(x as i64, y as i64) as f64,
+        Func::Gt => truth(x > y),
+        Func::Gte => truth(x >= y),
+        Func::Hypot => (x * x + y * y).sqrt(),
+        Func::If | Func::IfNot => 0.0,
+        Func::IsInf => truth(x.is_infinite()),
+        Func::IsNan => truth(x.is_nan()),
+        Func::Ld => regs[register(x)],
+        Func::Lerp => x + (y - x) * z,
+        Func::Log => x.ln(),
+        Func::Lt => truth(x < y),
+        Func::Lte => truth(x <= y),
+        Func::Max => {
+            if x > y {
+                x
+            } else {
+                y
+            }
+        }
+        Func::Min => {
+            if x < y {
+                x
+            } else {
+                y
+            }
+        }
+        Func::Mod => x - y * (x / y).trunc(),
+        Func::Not => truth(x == 0.0),
+        Func::Pow => x.powf(y),
+        Func::Random => {
+            let at = register(x);
+            let seed = regs[at].to_bits() as u64;
+            let next = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let v = (next >> 12) as f64 / 4503599627370496.0;
+            regs[at] = v;
+            v
+        }
+        Func::Round => x.round(),
+        Func::Sgn => {
+            if x > 0.0 {
+                1.0
+            } else if x < 0.0 {
+                -1.0
+            } else {
+                0.0
+            }
+        }
+        Func::Sin => x.sin(),
+        Func::Sinh => x.sinh(),
+        Func::Sqrt => x.sqrt(),
+        Func::Squish => 1.0 / (1.0 + (4.0 * x).exp()),
+        Func::St => {
+            regs[register(x)] = y;
+            y
+        }
+        Func::Tan => x.tan(),
+        Func::Tanh => x.tanh(),
+        Func::Trunc => x.trunc(),
+    }
+}
+
+impl Expr {
+    pub fn parse(text: &str, names: &[&str]) -> Result<Expr> {
+        Expr::parse_with(text, names, &[])
+    }
+
+    /// Parses an expression that can also call the functions of two numbers in `looks`.
+    pub fn parse_with(text: &str, names: &[&str], looks: &[&str]) -> Result<Expr> {
+        let mut p = Parser { text: text.as_bytes(), pos: 0, names, looks, whole: text, depth: 0 };
+        let root = p.sequence()?;
+        p.space();
+        if p.pos != p.text.len() {
+            return p.bad();
+        }
+        Ok(Expr { root, regs: [0.0; 10] })
+    }
+
+    pub fn eval(&mut self, vars: &[f64]) -> f64 {
+        run(&self.root, vars, &mut self.regs, &Nothing {})
+    }
+}
+
+impl Expr {
+    pub fn eval_with(&mut self, vars: &[f64], more: &dyn Lookup) -> f64 {
+        run(&self.root, vars, &mut self.regs, more)
+    }
+}
+
+/// Answers the functions that a caller adds, by their place in the list.
+pub trait Lookup {
+    fn look(&self, which: usize, x: f64, y: f64) -> f64;
+}
+
+struct Nothing {}
+
+impl Lookup for Nothing {
+    fn look(&self, _which: usize, _x: f64, _y: f64) -> f64 {
+        f64::NAN
+    }
+}
+
+/// Parses and evaluates at once.
+pub fn eval(text: &str, names: &[&str], vars: &[f64]) -> Result<f64> {
+    let mut e = Expr::parse(text, names)?;
+    Ok(e.eval(vars))
+}

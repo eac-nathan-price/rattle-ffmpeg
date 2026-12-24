@@ -1,0 +1,251 @@
+//! GIF files.
+
+use crate::format::{Container, Demuxer, Muxer};
+use avutil::bytes::le16;
+use avutil::dict::Dict;
+use avutil::error::{err, fail, Result};
+use avutil::frame::Packet;
+use avutil::io::{Sink, Source};
+use avutil::pixfmt::PixFmt;
+use avutil::rational::{rescale, Rational};
+use avutil::stream::{CodecId, StreamInfo};
+
+pub struct GifDemuxer {
+    container: Container,
+    packets: Vec<Packet>,
+    next: usize,
+}
+
+fn skip_blocks(b: &[u8], mut at: usize) -> usize {
+    while at < b.len() {
+        let n = b[at] as usize;
+        at += 1 + n;
+        if n == 0 {
+            break;
+        }
+    }
+    if at < b.len() {
+        at
+    } else {
+        b.len()
+    }
+}
+
+impl GifDemuxer {
+    pub fn new(mut source: Source) -> Result<GifDemuxer> {
+        let b = source.read_all()?;
+        if b.len() < 13 || !(b.starts_with(b"GIF87a") || b.starts_with(b"GIF89a")) {
+            return err("not a GIF file");
+        }
+        let mut at = 13;
+        if b[10] & 0x80 != 0 {
+            at += 3 << ((b[10] & 7) + 1);
+        }
+        if at > b.len() {
+            return err("the GIF file is cut off");
+        }
+        let extradata = b[..at].to_vec();
+        let mut c = Container::new("gif");
+        let mut packets: Vec<Packet> = Vec::new();
+        let mut from = at;
+        let mut delay = 0;
+        let mut pts = 0;
+        let mut same = true;
+        while at < b.len() {
+            match b[at] {
+                0x21 => {
+                    if at + 2 >= b.len() {
+                        break;
+                    }
+                    let kind = b[at + 1];
+                    let start = at;
+                    at = skip_blocks(&b, at + 2);
+                    if kind == 0xf9 && start + 8 <= b.len() {
+                        delay = le16(&b, start + 4) as i64;
+                        from = start;
+                    } else if kind == 0xfe {
+                        let mut text = Vec::new();
+                        let mut k = start + 2;
+                        while k < b.len() && b[k] != 0 && k + 1 + b[k] as usize <= b.len() {
+                            text.extend_from_slice(&b[k + 1..k + 1 + b[k] as usize]);
+                            k += 1 + b[k] as usize;
+                        }
+                        c.metadata.set("comment", &String::from_utf8_lossy(&text));
+                        from = at;
+                    } else {
+                        from = at;
+                    }
+                }
+                0x2c => {
+                    if at + 11 > b.len() {
+                        break;
+                    }
+                    let flags = b[at + 9];
+                    at += 10;
+                    if flags & 0x80 != 0 {
+                        at += 3 << ((flags & 7) + 1);
+                    }
+                    at = skip_blocks(&b, if at + 1 < b.len() { at + 1 } else { b.len() });
+                    let mut p = Packet::new(b[from..at].to_vec());
+                    // Viewers take a very short delay as a tenth of a second.
+                    let d = if delay < 2 { 10 } else { delay };
+                    p.pts = pts;
+                    p.dts = pts;
+                    p.duration = d;
+                    p.pos = from as i64;
+                    p.key = packets.is_empty();
+                    if !packets.is_empty() && packets[0].duration != d {
+                        same = false;
+                    }
+                    pts += d;
+                    packets.push(p);
+                    from = at;
+                    delay = 0;
+                }
+                0x3b => break,
+                _ => at += 1,
+            }
+        }
+        if packets.is_empty() {
+            return err("the GIF file has no pictures");
+        }
+        let rate = if same {
+            Rational::new(100, packets[0].duration).reduced()
+        } else {
+            Rational::new(100 * packets.len() as i64, pts).reduced()
+        };
+        let mut s = StreamInfo::video(CodecId::Gif, le16(&b, 6) as usize, le16(&b, 8) as usize, rate);
+        s.time_base = Rational::new(1, 100);
+        s.pix_fmt = PixFmt::Bgra;
+        s.extradata = extradata;
+        s.duration = pts;
+        s.frames = packets.len() as i64;
+        s.start_time = 0;
+        if b[12] != 0 {
+            s.sar = Rational::new(b[12] as i64 + 15, 64).reduced();
+        }
+        c.start_time = 0;
+        c.duration = pts * 10_000;
+        c.bit_rate = b.len() as i64 * 800 / pts;
+        c.streams.push(s);
+        Ok(GifDemuxer { container: c, packets, next: 0 })
+    }
+}
+
+impl Demuxer for GifDemuxer {
+    fn container(&self) -> &Container {
+        &self.container
+    }
+
+    fn next_packet(&mut self) -> Result<Option<Packet>> {
+        if self.next >= self.packets.len() {
+            return Ok(None);
+        }
+        self.next += 1;
+        Ok(Some(self.packets[self.next - 1].clone()))
+    }
+
+    fn seek_to(&mut self, us: i64) -> Result<bool> {
+        // Each picture builds on those before it.
+        if us <= 0 {
+            self.next = 0;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+}
+
+pub struct GifMuxer {
+    sink: Sink,
+    /// -1 for never, 0 for always.
+    times: i64,
+    final_delay: i64,
+    held: Option<Packet>,
+    last_delay: i64,
+    tb: Rational,
+    count: usize,
+}
+
+impl GifMuxer {
+    pub fn new(sink: Sink, options: &Dict) -> Result<GifMuxer> {
+        let mut m = GifMuxer {
+            sink,
+            times: 0,
+            final_delay: -1,
+            held: None,
+            last_delay: 4,
+            tb: Rational::new(1, 100),
+            count: 0,
+        };
+        for (key, to) in [("loop", 0), ("final_delay", 1)] {
+            if let Some(v) = options.get(key) {
+                match v.parse::<i64>() {
+                    Ok(n) if to == 0 => m.times = n,
+                    Ok(n) => m.final_delay = n,
+                    Err(_) => return fail(format!("invalid number '{}'", v)),
+                }
+            }
+        }
+        Ok(m)
+    }
+
+    fn write_held(&mut self, delay: i64) -> Result<()> {
+        if let Some(mut p) = self.held.take() {
+            if p.bytes.len() > 8 && p.bytes[0] == 0x21 && p.bytes[1] == 0xf9 {
+                let d = if delay < 0 { 0 } else if delay > 65535 { 65535 } else { delay };
+                p.bytes[4] = (d & 255) as u8;
+                p.bytes[5] = (d >> 8) as u8;
+            }
+            self.sink.write(&p.bytes)?;
+        }
+        Ok(())
+    }
+}
+
+impl Muxer for GifMuxer {
+    fn start(&mut self, streams: &mut Vec<StreamInfo>, _metadata: &Dict) -> Result<()> {
+        if streams.len() != 1 || streams[0].codec != CodecId::Gif {
+            return err("a GIF file holds exactly one GIF stream");
+        }
+        streams[0].time_base = self.tb;
+        if streams[0].frame_rate.is_valid() {
+            self.last_delay = rescale(1, streams[0].frame_rate.inverse(), self.tb);
+        }
+        self.sink.write(&streams[0].extradata)
+    }
+
+    fn put(&mut self, p: &Packet) -> Result<()> {
+        if let Some(h) = &self.held {
+            let d = p.pts - h.pts;
+            if self.count == 1 && self.times >= 0 {
+                let n = self.times as u32;
+                self.sink.write(b"\x21\xff\x0bNETSCAPE2.0\x03\x01")?;
+                self.sink.write(&[(n & 255) as u8, (n >> 8 & 255) as u8, 0])?;
+            }
+            self.last_delay = d;
+            self.write_held(d)?;
+        }
+        self.held = Some(p.clone());
+        self.count += 1;
+        Ok(())
+    }
+
+    fn end(&mut self, _streams: &[StreamInfo]) -> Result<()> {
+        let mut d = self.last_delay;
+        if let Some(h) = &self.held {
+            if h.duration > 0 {
+                d = h.duration;
+            }
+        }
+        if self.final_delay >= 0 {
+            d = self.final_delay;
+        }
+        self.write_held(d)?;
+        self.sink.write(&[0x3b])?;
+        self.sink.finish()
+    }
+
+    fn size(&self) -> u64 {
+        self.sink.pos()
+    }
+}

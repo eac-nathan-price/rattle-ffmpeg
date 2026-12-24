@@ -1,0 +1,240 @@
+//! Finds the best 256 colors for a video, and draws with them.
+
+use crate::filter::{Accept, Args, Filter, Output};
+use avutil::error::{fail, Result};
+use avutil::frame::{Frame, VideoFrame};
+use avutil::pixfmt::PixFmt;
+use avutil::stream::StreamInfo;
+use std::collections::HashMap;
+use swscale::quantize::{map, median_cut, Dither};
+
+pub struct PaletteGen {
+    colors: usize,
+    reserve: bool,
+    /// 0 for all pictures at once, 1 for what changes, 2 for each by itself.
+    mode: u32,
+    counts: HashMap<u32, u32>,
+    before: Option<VideoFrame>,
+    last: Option<VideoFrame>,
+}
+
+impl PaletteGen {
+    pub fn new(a: &Args) -> Result<PaletteGen> {
+        let colors = a.integer(&["max_colors"], 256)?;
+        if colors < 2 || colors > 256 {
+            return fail(format!("palettegen: invalid number of colors {}", colors));
+        }
+        Ok(PaletteGen {
+            colors: colors as usize,
+            reserve: a.flag(&["reserve_transparent"], true)?,
+            mode: match a.text(&["stats_mode"], "full").as_str() {
+                "full" | "0" => 0,
+                "diff" | "1" => 1,
+                "single" | "2" => 2,
+                other => return fail(format!("palettegen: unknown mode '{}'", other)),
+            },
+            counts: HashMap::new(),
+            before: None,
+            last: None,
+        })
+    }
+
+    fn palette(&mut self, like: &VideoFrame) -> VideoFrame {
+        let mut list: Vec<(u32, u32)> = self.counts.iter().map(|(c, n)| (*c, *n)).collect();
+        list.sort_unstable();
+        self.counts.clear();
+        let limit = if self.reserve { self.colors - 1 } else { self.colors };
+        let mut colors = median_cut(list, limit);
+        colors.sort_unstable();
+        let mut o = like.like(16, 16, PixFmt::Bgra);
+        for i in 0..256 {
+            let c = if i < colors.len() { colors[i] | 0xff00_0000 } else { 0xff00_0000 };
+            let c = if self.reserve && i == 255 { 0x0000_ff00 } else { c };
+            let b = c.to_le_bytes();
+            for k in 0..4 {
+                o.planes[0].bytes[i * 4 + k] = b[k];
+            }
+        }
+        o
+    }
+}
+
+impl Filter for PaletteGen {
+    fn accept(&self, _pad: usize, _input: &StreamInfo) -> Accept {
+        Accept::pixels(&[PixFmt::Bgra])
+    }
+
+    fn setup(&mut self, inputs: &[StreamInfo]) -> Result<Vec<StreamInfo>> {
+        let mut o = inputs[0].clone();
+        o.width = 16;
+        o.height = 16;
+        o.sar = avutil::rational::Rational::new(1, 1);
+        Ok(vec![o])
+    }
+
+    fn push(&mut self, _pad: usize, frame: Frame, out: &mut Output) -> Result<()> {
+        if let Frame::Video(v) = frame {
+            for y in 0..v.height {
+                let row = v.planes[0].row(y);
+                for x in 0..v.width {
+                    let at = x * 4;
+                    if row[at + 3] < 128 {
+                        continue;
+                    }
+                    if self.mode == 1 {
+                        if let Some(b) = &self.before {
+                            if b.planes[0].row(y)[at..at + 4] == row[at..at + 4] {
+                                continue;
+                            }
+                        }
+                    }
+                    let c = (row[at + 2] as u32) << 16 | (row[at + 1] as u32) << 8 | row[at] as u32;
+                    let n = self.counts.entry(c).or_insert(0);
+                    *n = n.saturating_add(1);
+                }
+            }
+            if self.mode == 2 {
+                let p = self.palette(&v);
+                out.send(Frame::Video(p));
+                return Ok(());
+            }
+            let mut small = v.like(1, 1, PixFmt::Gray8);
+            small.copy_props(&v);
+            self.last = Some(small);
+            if self.mode == 1 {
+                self.before = Some(v);
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, _pad: usize, out: &mut Output) -> Result<()> {
+        if let Some(l) = self.last.take() {
+            let mut p = self.palette(&l);
+            p.pts = l.pts;
+            out.send(Frame::Video(p));
+        }
+        Ok(())
+    }
+}
+
+pub struct PaletteUse {
+    dither: Dither,
+    palette: Vec<u32>,
+    waiting: Vec<VideoFrame>,
+    fresh: bool,
+    threshold: u8,
+}
+
+impl PaletteUse {
+    pub fn new(a: &Args) -> Result<PaletteUse> {
+        let dither = match a.text(&["dither"], "sierra2_4a").as_str() {
+            "none" | "0" => Dither::None,
+            "bayer" | "1" => Dither::Bayer,
+            "heckbert" | "floyd_steinberg" | "sierra2" | "sierra2_4a" | "sierra3" | "burkes" | "atkinson" => {
+                Dither::FloydSteinberg
+            }
+            other => return fail(format!("paletteuse: unknown dither '{}'", other)),
+        };
+        Ok(PaletteUse {
+            dither,
+            palette: Vec::new(),
+            waiting: Vec::new(),
+            fresh: a.flag(&["new"], false)?,
+            threshold: a.integer(&["alpha_threshold"], 128)? as u8,
+        })
+    }
+
+    fn draw(&self, v: &VideoFrame) -> VideoFrame {
+        let n = v.width * v.height;
+        let (mut r, mut g, mut b) = (Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n));
+        let mut clear = Vec::new();
+        for y in 0..v.height {
+            for (x, px) in v.planes[0].row(y).chunks(4).enumerate() {
+                b.push(px[0]);
+                g.push(px[1]);
+                r.push(px[2]);
+                if px[3] < self.threshold {
+                    clear.push(y * v.width + x);
+                }
+            }
+        }
+        // The clear color must not be used for pixels that show.
+        let mut spare: Option<usize> = None;
+        let mut colors = Vec::new();
+        let mut slots = Vec::new();
+        for (i, c) in self.palette.iter().enumerate() {
+            if c >> 24 < 128 {
+                spare = Some(i);
+            } else {
+                colors.push(*c);
+                slots.push(i as u8);
+            }
+        }
+        let mut px = map(&r, &g, &b, v.width, &colors, self.dither);
+        for p in &mut px {
+            *p = slots[*p as usize];
+        }
+        if let Some(s) = spare {
+            for i in clear {
+                px[i] = s as u8;
+            }
+        }
+        let mut o = v.like(v.width, v.height, PixFmt::Pal8);
+        o.palette = self.palette.clone();
+        o.planes[0].bytes = px;
+        o
+    }
+}
+
+impl Filter for PaletteUse {
+    fn inputs(&self) -> usize {
+        2
+    }
+
+    fn accept(&self, _pad: usize, _input: &StreamInfo) -> Accept {
+        Accept::pixels(&[PixFmt::Bgra])
+    }
+
+    fn setup(&mut self, inputs: &[StreamInfo]) -> Result<Vec<StreamInfo>> {
+        if inputs[1].width * inputs[1].height != 256 {
+            return fail(format!("the palette has {}x{} pixels, not 256", inputs[1].width, inputs[1].height));
+        }
+        let mut o = inputs[0].clone();
+        o.pix_fmt = PixFmt::Pal8;
+        Ok(vec![o])
+    }
+
+    fn push(&mut self, pad: usize, frame: Frame, out: &mut Output) -> Result<()> {
+        if let Frame::Video(v) = frame {
+            if pad == 1 {
+                if self.palette.is_empty() || self.fresh {
+                    let mut list = Vec::new();
+                    for y in 0..v.height {
+                        for px in v.planes[0].row(y).chunks(4) {
+                            list.push(u32::from_le_bytes([px[0], px[1], px[2], px[3]]));
+                        }
+                    }
+                    self.palette = list;
+                    for w in std::mem::take(&mut self.waiting) {
+                        let f = self.draw(&w);
+                        out.send(Frame::Video(f));
+                    }
+                }
+            } else if self.palette.is_empty() {
+                self.waiting.push(v);
+            } else {
+                let f = self.draw(&v);
+                out.send(Frame::Video(f));
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, pad: usize, _out: &mut Output) -> Result<()> {
+        if pad == 1 && self.palette.is_empty() {
+            return fail("the palette is missing".to_string());
+        }
+        Ok(())
+    }
+}

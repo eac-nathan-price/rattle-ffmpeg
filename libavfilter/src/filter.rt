@@ -1,0 +1,271 @@
+//! What every filter does, and how filters read their options.
+
+use avutil::color::parse_color;
+use avutil::error::{fail, Result};
+use avutil::eval::eval;
+use avutil::frame::Frame;
+use avutil::pixfmt::PixFmt;
+use avutil::rational::Rational;
+use avutil::samplefmt::SampleFmt;
+use avutil::stream::{MediaType, StreamInfo};
+use avutil::text::{parse_duration, parse_size, split_outside, unquote};
+
+/// The formats that an input takes. An empty list takes anything.
+#[derive(Debug, Clone)]
+pub struct Accept {
+    pub pixels: Vec<PixFmt>,
+    pub samples: Vec<SampleFmt>,
+    pub rates: Vec<u32>,
+    pub channels: Vec<usize>,
+}
+
+impl Accept {
+    pub fn any() -> Accept {
+        Accept { pixels: Vec::new(), samples: Vec::new(), rates: Vec::new(), channels: Vec::new() }
+    }
+
+    pub fn pixels(list: &[PixFmt]) -> Accept {
+        let mut a = Accept::any();
+        a.pixels = list.to_vec();
+        a
+    }
+
+    pub fn samples(list: &[SampleFmt]) -> Accept {
+        let mut a = Accept::any();
+        a.samples = list.to_vec();
+        a
+    }
+}
+
+/// The formats whose planes each hold one component.
+pub const PLANAR: [PixFmt; 13] = [
+    PixFmt::Yuv420p,
+    PixFmt::Yuv422p,
+    PixFmt::Yuv444p,
+    PixFmt::Yuv440p,
+    PixFmt::Yuv411p,
+    PixFmt::Yuvj420p,
+    PixFmt::Yuvj422p,
+    PixFmt::Yuvj444p,
+    PixFmt::Yuvj440p,
+    PixFmt::Yuva420p,
+    PixFmt::Gray8,
+    PixFmt::Gbrp,
+    PixFmt::Nv12,
+];
+
+/// `PLANAR` without the format that has two components in one plane.
+pub fn single_planes() -> Accept {
+    Accept::pixels(&PLANAR[..12])
+}
+
+/// What a filter gives: frames for its outputs, and which outputs are over.
+pub struct Output {
+    pub frames: Vec<(usize, Frame)>,
+    pub ended: Vec<usize>,
+}
+
+impl Output {
+    pub fn new() -> Output {
+        Output { frames: Vec::new(), ended: Vec::new() }
+    }
+
+    pub fn send(&mut self, frame: Frame) {
+        self.frames.push((0, frame));
+    }
+
+    /// Says that nothing more will come out.
+    pub fn end(&mut self, pad: usize) {
+        self.ended.push(pad);
+    }
+}
+
+pub trait Filter {
+    fn inputs(&self) -> usize {
+        1
+    }
+
+    fn outputs(&self) -> usize {
+        1
+    }
+
+    /// The kinds of the inputs and the outputs, if they depend on the options.
+    fn kinds(&self) -> Option<(Vec<MediaType>, Vec<MediaType>)> {
+        None
+    }
+
+    fn accept(&self, _pad: usize, _input: &StreamInfo) -> Accept {
+        Accept::any()
+    }
+
+    /// Takes the inputs' formats, and gives the outputs'.
+    fn setup(&mut self, inputs: &[StreamInfo]) -> Result<Vec<StreamInfo>>;
+
+    /// Asks for another pixel format on the output. It gives false if the filter can't change it.
+    fn retarget(&mut self, _fmt: PixFmt) -> bool {
+        false
+    }
+
+    fn push(&mut self, pad: usize, frame: Frame, out: &mut Output) -> Result<()>;
+
+    /// Called when an input is over. After the last one, all of the outputs end.
+    fn finish(&mut self, _pad: usize, _out: &mut Output) -> Result<()> {
+        Ok(())
+    }
+
+    /// For sources: makes the next frame, or gives false at the end.
+    fn pull(&mut self, _out: &mut Output) -> Result<bool> {
+        Ok(false)
+    }
+}
+
+/// A filter's options, by name or by place.
+#[derive(Debug, Clone)]
+pub struct Args {
+    pub filter: String,
+    pub items: Vec<(String, String)>,
+}
+
+impl Args {
+    /// Reads `a:b:key=value`. Values without a name take the names in `order`.
+    pub fn parse(filter: &str, text: &str, order: &[&str]) -> Result<Args> {
+        let mut items = Vec::new();
+        let mut next = 0;
+        if text.is_empty() {
+            return Ok(Args { filter: filter.to_string(), items });
+        }
+        for part in split_outside(text, ':') {
+            let mut name = String::new();
+            let mut value = part.as_str();
+            if let Some(eq) = part.find('=') {
+                let head = part[..eq].trim();
+                let mut plain = !head.is_empty();
+                for c in head.chars() {
+                    if !(c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+                        plain = false;
+                    }
+                }
+                if plain {
+                    name = head.to_string();
+                    value = &part[eq + 1..];
+                }
+            }
+            if name.is_empty() {
+                if next >= order.len() {
+                    return fail(format!("{}: too many options in '{}'", filter, text));
+                }
+                name = order[next].to_string();
+                next += 1;
+            }
+            items.push((name, unquote(value.trim())));
+        }
+        Ok(Args { filter: filter.to_string(), items })
+    }
+
+    /// The value of the first name that was given. Later values win.
+    pub fn get(&self, names: &[&str]) -> Option<&str> {
+        let mut found: Option<&str> = None;
+        for (k, v) in &self.items {
+            for n in names {
+                if k == n {
+                    found = Some(v.as_str());
+                }
+            }
+        }
+        found
+    }
+
+    pub fn text(&self, names: &[&str], default: &str) -> String {
+        match self.get(names) {
+            Some(v) => v.to_string(),
+            None => default.to_string(),
+        }
+    }
+
+    pub fn number(&self, names: &[&str], default: f64) -> Result<f64> {
+        match self.get(names) {
+            Some(v) => match eval(v, &[], &[]) {
+                Ok(n) => Ok(n),
+                Err(_) => fail(format!("{}: '{}' is not a number for {}", self.filter, v, names[0])),
+            },
+            None => Ok(default),
+        }
+    }
+
+    pub fn integer(&self, names: &[&str], default: i64) -> Result<i64> {
+        Ok(self.number(names, default as f64)? as i64)
+    }
+
+    pub fn flag(&self, names: &[&str], default: bool) -> Result<bool> {
+        match self.get(names) {
+            Some("1") | Some("true") | Some("yes") | Some("on") | Some("y") => Ok(true),
+            Some("0") | Some("false") | Some("no") | Some("off") | Some("n") => Ok(false),
+            Some(v) => fail(format!("{}: '{}' is not true or false for {}", self.filter, v, names[0])),
+            None => Ok(default),
+        }
+    }
+
+    /// A time in microseconds.
+    pub fn duration(&self, names: &[&str]) -> Result<Option<i64>> {
+        match self.get(names) {
+            Some(v) => Ok(Some(parse_duration(v)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn rate(&self, names: &[&str], default: Rational) -> Result<Rational> {
+        match self.get(names) {
+            Some(v) => match Rational::parse(v) {
+                Some(r) if r.is_valid() => Ok(r),
+                _ => fail(format!("{}: invalid rate '{}'", self.filter, v)),
+            },
+            None => Ok(default),
+        }
+    }
+
+    pub fn size(&self, names: &[&str], default: (usize, usize)) -> Result<(usize, usize)> {
+        match self.get(names) {
+            Some(v) => parse_size(v),
+            None => Ok(default),
+        }
+    }
+
+    pub fn color(&self, names: &[&str], default: &str) -> Result<[u8; 4]> {
+        let v = self.text(names, default);
+        match parse_color(&v) {
+            Some(c) => Ok(c),
+            None => fail(format!("{}: unknown color '{}'", self.filter, v)),
+        }
+    }
+}
+
+/// Turns a color into the bytes of a format's planes, with its alpha.
+pub fn to_components(c: [u8; 4], fmt: PixFmt) -> [u8; 4] {
+    let (r, g, b) = (c[0] as i32, c[1] as i32, c[2] as i32);
+    if fmt == PixFmt::Gbrp {
+        return [c[1], c[2], c[0], c[3]];
+    }
+    if !fmt.is_yuv() {
+        if fmt == PixFmt::Gray8 {
+            let y = (19595 * r + 38470 * g + 7471 * b + 32768) >> 16;
+            return [y as u8, 128, 128, c[3]];
+        }
+        return c;
+    }
+    let (y, u, v) = if fmt.is_full_range() {
+        (
+            (19595 * r + 38470 * g + 7471 * b + 32768) >> 16,
+            ((-11056 * r - 21712 * g + 32768 * b + 32767) >> 16) + 128,
+            ((32768 * r - 27440 * g - 5328 * b + 32767) >> 16) + 128,
+        )
+    } else {
+        // The rounding of ffmpeg's RGB_TO_Y_CCIR and its relatives.
+        (
+            (263 * r + 516 * g + 100 * b + 512 + (16 << 10)) >> 10,
+            ((-152 * r - 298 * g + 450 * b + 512 - 1) >> 10) + 128,
+            ((450 * r - 377 * g - 73 * b + 512 - 1) >> 10) + 128,
+        )
+    };
+    let clip = |v: i32| if v < 0 { 0 } else if v > 255 { 255 } else { v as u8 };
+    [clip(y), clip(u), clip(v), c[3]]
+}

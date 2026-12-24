@@ -1,0 +1,507 @@
+//! Simple still images: BMP, the PNM family and QOI.
+
+use crate::codec::{Decoder, Encoder, EncoderConfig};
+use avutil::bytes::{be32, le16, le32, put_le16, put_le32};
+use avutil::error::{err, fail, Result};
+use avutil::frame::{Frame, Packet, PictureType, Plane, VideoFrame};
+use avutil::pixfmt::PixFmt;
+use avutil::stream::{CodecId, StreamInfo};
+
+fn wrap(width: usize, height: usize, fmt: PixFmt, bytes: Vec<u8>) -> VideoFrame {
+    let mut f = VideoFrame::new(1, 1, PixFmt::Gray8);
+    f.width = width;
+    f.height = height;
+    f.fmt = fmt;
+    let rb = fmt.plane_size(0, width, height).0;
+    f.planes = vec![Plane { bytes, stride: rb, width: rb, height }];
+    f.key = true;
+    f.kind = PictureType::I;
+    f
+}
+
+fn check_size(w: usize, h: usize) -> Result<()> {
+    if w == 0 || h == 0 || w > 32768 || h > 32768 {
+        return err("unsupported picture size");
+    }
+    Ok(())
+}
+
+pub fn decode_bmp(b: &[u8]) -> Result<VideoFrame> {
+    if b.len() < 54 || &b[..2] != b"BM" {
+        return err("not a BMP image");
+    }
+    let start = le32(b, 10) as usize;
+    let head = le32(b, 14) as usize;
+    if head < 40 || b.len() < 14 + head {
+        return err("bmp: unsupported header");
+    }
+    let w = le32(b, 18) as i32;
+    let h = le32(b, 22) as i32;
+    let bits = le16(b, 28) as usize;
+    let method = le32(b, 30);
+    let down = h < 0;
+    if w <= 0 || h == 0 || h == i32::MIN {
+        return err("bmp: bad size");
+    }
+    let (w, h) = (w as usize, h.unsigned_abs() as usize);
+    check_size(w, h)?;
+    if method != 0 && method != 3 {
+        return err("bmp: compressed images aren't supported");
+    }
+    let stride = (w * bits + 31) / 32 * 4;
+    if start + stride * h > b.len() {
+        return err("bmp: file is too short");
+    }
+    let row = |y: usize| {
+        let line = if down { y } else { h - 1 - y };
+        &b[start + line * stride..start + line * stride + stride]
+    };
+    match bits {
+        24 | 32 => {
+            let step = bits / 8;
+            let mut o = Vec::with_capacity(w * h * step);
+            for y in 0..h {
+                o.extend_from_slice(&row(y)[..w * step]);
+            }
+            let fmt = if bits == 24 {
+                PixFmt::Bgr24
+            } else {
+                // Many writers leave the fourth byte at zero, which can't mean that all is transparent.
+                let mut any = false;
+                for i in 0..w * h {
+                    any |= o[i * 4 + 3] != 0;
+                }
+                if any && head > 40 {
+                    PixFmt::Bgra
+                } else {
+                    PixFmt::Bgr0
+                }
+            };
+            Ok(wrap(w, h, fmt, o))
+        }
+        1 | 4 | 8 => {
+            let mut n = le32(b, 46) as usize;
+            if n == 0 || n > 256 {
+                n = 1 << bits;
+            }
+            let mut palette = Vec::new();
+            for i in 0..n {
+                let at = 14 + head + 4 * i;
+                if at + 4 <= b.len() {
+                    palette.push(0xff00_0000 | le32(b, at) & 0xff_ffff);
+                }
+            }
+            palette.resize(256, 0xff00_0000);
+            let mut o = Vec::with_capacity(w * h);
+            for y in 0..h {
+                let r = row(y);
+                for x in 0..w {
+                    let bit = x * bits;
+                    o.push(((r[bit / 8] as u32 >> (8 - bits - bit % 8)) & ((1 << bits) - 1)) as u8);
+                }
+            }
+            let mut f = wrap(w, h, PixFmt::Pal8, o);
+            f.palette = palette;
+            Ok(f)
+        }
+        16 => {
+            // 5 bits for each color, or 5, 6 and 5.
+            let green6 = method == 3 && b.len() >= 66 && le32(b, 58) == 0x07E0;
+            let mut o = Vec::with_capacity(w * h * 3);
+            for y in 0..h {
+                let r = row(y);
+                for x in 0..w {
+                    let v = le16(r, 2 * x);
+                    let (red, green, blue) = if green6 {
+                        (v >> 11 & 31, (v >> 5 & 63) * 255 / 63, v & 31)
+                    } else {
+                        (v >> 10 & 31, (v >> 5 & 31) * 255 / 31, v & 31)
+                    };
+                    o.push((blue * 255 / 31) as u8);
+                    o.push(green as u8);
+                    o.push((red * 255 / 31) as u8);
+                }
+            }
+            Ok(wrap(w, h, PixFmt::Bgr24, o))
+        }
+        _ => fail(format!("bmp: {} bits aren't supported", bits)),
+    }
+}
+
+pub fn encode_bmp(f: &VideoFrame) -> Result<Vec<u8>> {
+    let bits: u32 = match f.fmt {
+        PixFmt::Bgr24 => 24,
+        PixFmt::Bgra | PixFmt::Bgr0 => 32,
+        PixFmt::Pal8 | PixFmt::Gray8 => 8,
+        other => return fail(format!("bmp can't hold {}", other.name())),
+    };
+    let row = f.planes[0].width;
+    let stride = (row + 3) & !3;
+    let colors = if bits == 8 { 256 } else { 0 };
+    let start = 54 + colors * 4;
+    let mut o = Vec::with_capacity(start + stride * f.height);
+    o.extend_from_slice(b"BM");
+    put_le32(&mut o, (start + stride * f.height) as u32);
+    put_le32(&mut o, 0);
+    put_le32(&mut o, start as u32);
+    put_le32(&mut o, 40);
+    put_le32(&mut o, f.width as u32);
+    put_le32(&mut o, f.height as u32);
+    put_le16(&mut o, 1);
+    put_le16(&mut o, bits);
+    put_le32(&mut o, 0);
+    put_le32(&mut o, (stride * f.height) as u32);
+    put_le32(&mut o, 0);
+    put_le32(&mut o, 0);
+    put_le32(&mut o, colors as u32);
+    put_le32(&mut o, 0);
+    for i in 0..colors {
+        let c = if f.fmt == PixFmt::Gray8 {
+            i as u32 * 0x01_0101
+        } else if i < f.palette.len() {
+            f.palette[i] & 0xff_ffff
+        } else {
+            0
+        };
+        put_le32(&mut o, c);
+    }
+    for y in 0..f.height {
+        o.extend_from_slice(f.planes[0].row(f.height - 1 - y));
+        for _ in row..stride {
+            o.push(0);
+        }
+    }
+    Ok(o)
+}
+
+/// Reads the next word of a PNM header, and skips comments.
+fn word(b: &[u8], at: &mut usize) -> String {
+    let mut i = *at;
+    while i < b.len() {
+        if b[i] == b'#' {
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+        } else if b[i].is_ascii_whitespace() {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    let mut s = String::new();
+    while i < b.len() && !b[i].is_ascii_whitespace() {
+        s.push(b[i] as char);
+        i += 1;
+    }
+    *at = i;
+    s
+}
+
+fn number(b: &[u8], at: &mut usize) -> Result<usize> {
+    let w = word(b, at);
+    match w.parse::<usize>() {
+        Ok(v) => Ok(v),
+        Err(_) => err("pnm: bad header"),
+    }
+}
+
+pub fn decode_pnm(b: &[u8]) -> Result<VideoFrame> {
+    let mut at = 0;
+    let kind = word(b, &mut at);
+    let (mut w, mut h, mut max, mut depth) = (0, 0, 1, 1);
+    match kind.as_str() {
+        "P1" | "P4" => {
+            w = number(b, &mut at)?;
+            h = number(b, &mut at)?;
+        }
+        "P2" | "P3" | "P5" | "P6" => {
+            w = number(b, &mut at)?;
+            h = number(b, &mut at)?;
+            max = number(b, &mut at)?;
+            depth = if kind == "P3" || kind == "P6" { 3 } else { 1 };
+        }
+        "P7" => loop {
+            let key = word(b, &mut at);
+            match key.as_str() {
+                "WIDTH" => w = number(b, &mut at)?,
+                "HEIGHT" => h = number(b, &mut at)?,
+                "DEPTH" => depth = number(b, &mut at)?,
+                "MAXVAL" => max = number(b, &mut at)?,
+                "TUPLTYPE" => {
+                    word(b, &mut at);
+                }
+                "ENDHDR" => break,
+                _ => return err("pam: bad header"),
+            }
+        },
+        _ => return err("not a PNM image"),
+    }
+    check_size(w, h)?;
+    if max == 0 || max > 65535 || depth == 0 || depth > 4 {
+        return err("pnm: unsupported depth");
+    }
+    let n = w * h * depth;
+    let mut o = Vec::with_capacity(n);
+    if kind == "P1" || kind == "P2" || kind == "P3" {
+        while o.len() < n {
+            if kind == "P1" {
+                // The digits may touch each other.
+                while at < b.len() && b[at] != b'0' && b[at] != b'1' {
+                    at += 1;
+                }
+                if at >= b.len() {
+                    return err("pnm: file is too short");
+                }
+                o.push(if b[at] == b'1' { 0 } else { 255 });
+                at += 1;
+            } else {
+                let v = number(b, &mut at)?;
+                let v = if v > max { max } else { v };
+                o.push((v * 255 / max) as u8);
+            }
+        }
+    } else {
+        at += 1;
+        let body = if at < b.len() { &b[at..] } else { &b[..0] };
+        if kind == "P4" {
+            let rb = (w + 7) / 8;
+            if body.len() < rb * h {
+                return err("pnm: file is too short");
+            }
+            return Ok(wrap(w, h, PixFmt::Monow, body[..rb * h].to_vec()));
+        }
+        let size = if max > 255 { 2 } else { 1 };
+        if body.len() < n * size {
+            return err("pnm: file is too short");
+        }
+        for i in 0..n {
+            let v = if size == 2 { (body[2 * i] as usize) << 8 | body[2 * i + 1] as usize } else { body[i] as usize };
+            o.push(if max == 255 { v as u8 } else { (v * 255 / max) as u8 });
+        }
+    }
+    let fmt = match depth {
+        1 => PixFmt::Gray8,
+        2 => PixFmt::Ya8,
+        3 => PixFmt::Rgb24,
+        _ => PixFmt::Rgba,
+    };
+    Ok(wrap(w, h, fmt, o))
+}
+
+pub fn encode_pnm(f: &VideoFrame, codec: CodecId) -> Result<Vec<u8>> {
+    let mut o: Vec<u8> = Vec::new();
+    if codec == CodecId::Pam {
+        let (depth, kind) = match f.fmt {
+            PixFmt::Gray8 => (1, "GRAYSCALE"),
+            PixFmt::Ya8 => (2, "GRAYSCALE_ALPHA"),
+            PixFmt::Rgb24 => (3, "RGB"),
+            PixFmt::Rgba => (4, "RGB_ALPHA"),
+            other => return fail(format!("pam can't hold {}", other.name())),
+        };
+        let head = format!(
+            "P7\nWIDTH {}\nHEIGHT {}\nDEPTH {}\nMAXVAL 255\nTUPLTYPE {}\nENDHDR\n",
+            f.width, f.height, depth, kind
+        );
+        o.extend_from_slice(head.as_bytes());
+    } else {
+        let head = match f.fmt {
+            PixFmt::Rgb24 => format!("P6\n{} {}\n255\n", f.width, f.height),
+            PixFmt::Gray8 => format!("P5\n{} {}\n255\n", f.width, f.height),
+            PixFmt::Monow => format!("P4\n{} {}\n", f.width, f.height),
+            other => return fail(format!("pnm can't hold {}", other.name())),
+        };
+        o.extend_from_slice(head.as_bytes());
+    }
+    for y in 0..f.height {
+        o.extend_from_slice(f.planes[0].row(y));
+    }
+    Ok(o)
+}
+
+fn qoi_hash(p: [u8; 4]) -> usize {
+    (p[0] as usize * 3 + p[1] as usize * 5 + p[2] as usize * 7 + p[3] as usize * 11) % 64
+}
+
+pub fn decode_qoi(b: &[u8]) -> Result<VideoFrame> {
+    if b.len() < 14 || &b[..4] != b"qoif" {
+        return err("not a QOI image");
+    }
+    let w = be32(b, 4) as usize;
+    let h = be32(b, 8) as usize;
+    let ch = b[12] as usize;
+    check_size(w, h)?;
+    if ch != 3 && ch != 4 {
+        return err("qoi: bad header");
+    }
+    let mut seen = [[0u8; 4]; 64];
+    let mut p = [0u8, 0, 0, 255];
+    let mut o = Vec::with_capacity(w * h * ch);
+    let mut at = 14;
+    let get = |i: usize| if i < b.len() { b[i] } else { 0 };
+    while o.len() < w * h * ch {
+        if at >= b.len() {
+            return err("qoi: file is too short");
+        }
+        let t = b[at];
+        at += 1;
+        let mut times = 1;
+        if t == 0xfe || t == 0xff {
+            let n = if t == 0xff { 4 } else { 3 };
+            for k in 0..n {
+                p[k] = get(at + k);
+            }
+            at += n;
+        } else if t >> 6 == 0 {
+            p = seen[t as usize];
+        } else if t >> 6 == 1 {
+            p[0] = p[0].wrapping_add(t >> 4 & 3).wrapping_sub(2);
+            p[1] = p[1].wrapping_add(t >> 2 & 3).wrapping_sub(2);
+            p[2] = p[2].wrapping_add(t & 3).wrapping_sub(2);
+        } else if t >> 6 == 2 {
+            let s = get(at);
+            at += 1;
+            let g = (t & 63).wrapping_sub(32);
+            p[0] = p[0].wrapping_add(g).wrapping_add(s >> 4).wrapping_sub(8);
+            p[1] = p[1].wrapping_add(g);
+            p[2] = p[2].wrapping_add(g).wrapping_add(s & 15).wrapping_sub(8);
+        } else {
+            times = (t & 63) as usize + 1;
+        }
+        seen[qoi_hash(p)] = p;
+        for _ in 0..times {
+            if o.len() < w * h * ch {
+                o.extend_from_slice(&p[..ch]);
+            }
+        }
+    }
+    Ok(wrap(w, h, if ch == 3 { PixFmt::Rgb24 } else { PixFmt::Rgba }, o))
+}
+
+pub fn encode_qoi(f: &VideoFrame) -> Result<Vec<u8>> {
+    let ch = match f.fmt {
+        PixFmt::Rgb24 => 3,
+        PixFmt::Rgba => 4,
+        other => return fail(format!("qoi can't hold {}", other.name())),
+    };
+    let mut o = b"qoif".to_vec();
+    o.extend_from_slice(&(f.width as u32).to_be_bytes());
+    o.extend_from_slice(&(f.height as u32).to_be_bytes());
+    o.push(ch as u8);
+    o.push(0);
+    let mut seen = [[0u8; 4]; 64];
+    let mut last = [0u8, 0, 0, 255];
+    let mut run = 0u8;
+    for y in 0..f.height {
+        let row = f.planes[0].row(y);
+        for x in 0..f.width {
+            let mut p = [0u8, 0, 0, 255];
+            for k in 0..ch {
+                p[k] = row[x * ch + k];
+            }
+            if p == last {
+                run += 1;
+                if run == 62 {
+                    o.push(0xc0 | (run - 1));
+                    run = 0;
+                }
+                continue;
+            }
+            if run > 0 {
+                o.push(0xc0 | (run - 1));
+                run = 0;
+            }
+            let at = qoi_hash(p);
+            if seen[at] == p {
+                o.push(at as u8);
+            } else {
+                seen[at] = p;
+                let d = [
+                    p[0].wrapping_sub(last[0]) as i8 as i32,
+                    p[1].wrapping_sub(last[1]) as i8 as i32,
+                    p[2].wrapping_sub(last[2]) as i8 as i32,
+                ];
+                let rg = d[0] - d[1];
+                let bg = d[2] - d[1];
+                let near = |v: i32, low: i32, high: i32| v >= low && v <= high;
+                if p[3] != last[3] {
+                    o.push(0xff);
+                    o.extend_from_slice(&p);
+                } else if near(d[0], -2, 1) && near(d[1], -2, 1) && near(d[2], -2, 1) {
+                    o.push((0x40 | (d[0] + 2) << 4 | (d[1] + 2) << 2 | (d[2] + 2)) as u8);
+                } else if near(d[1], -32, 31) && near(rg, -8, 7) && near(bg, -8, 7) {
+                    o.push((0x80 | (d[1] + 32)) as u8);
+                    o.push(((rg + 8) << 4 | (bg + 8)) as u8);
+                } else {
+                    o.push(0xfe);
+                    o.extend_from_slice(&p[..3]);
+                }
+            }
+            last = p;
+        }
+    }
+    if run > 0 {
+        o.push(0xc0 | (run - 1));
+    }
+    o.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 1]);
+    Ok(o)
+}
+
+pub struct ImageDecoder {
+    pub codec: CodecId,
+}
+
+impl Decoder for ImageDecoder {
+    fn decode(&mut self, packet: &Packet, out: &mut Vec<Frame>) -> Result<()> {
+        let mut f = match self.codec {
+            CodecId::Bmp => decode_bmp(&packet.bytes)?,
+            CodecId::Qoi => decode_qoi(&packet.bytes)?,
+            _ => decode_pnm(&packet.bytes)?,
+        };
+        f.pts = packet.pts;
+        f.duration = packet.duration;
+        out.push(Frame::Video(f));
+        Ok(())
+    }
+
+    fn flush(&mut self, _out: &mut Vec<Frame>) -> Result<()> {
+        Ok(())
+    }
+}
+
+pub struct ImageEncoder {
+    info: StreamInfo,
+}
+
+impl ImageEncoder {
+    pub fn new(config: &EncoderConfig) -> ImageEncoder {
+        let mut info = config.input.clone();
+        info.extradata.clear();
+        ImageEncoder { info }
+    }
+}
+
+impl Encoder for ImageEncoder {
+    fn info(&self) -> StreamInfo {
+        self.info.clone()
+    }
+
+    fn encode(&mut self, frame: &Frame, out: &mut Vec<Packet>) -> Result<()> {
+        if let Frame::Video(v) = frame {
+            let bytes = match self.info.codec {
+                CodecId::Bmp => encode_bmp(v)?,
+                CodecId::Qoi => encode_qoi(v)?,
+                other => encode_pnm(v, other)?,
+            };
+            let mut p = Packet::new(bytes);
+            p.pts = v.pts;
+            p.dts = v.pts;
+            p.duration = v.duration;
+            out.push(p);
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self, _out: &mut Vec<Packet>) -> Result<()> {
+        Ok(())
+    }
+}

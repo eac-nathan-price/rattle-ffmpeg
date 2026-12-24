@@ -1,0 +1,229 @@
+//! Sources of sound: tones, silence, noise and formulas.
+
+use crate::blur::random;
+use crate::filter::{Args, Filter, Output};
+use avutil::error::{fail, Result};
+use avutil::eval::Expr;
+use avutil::frame::{AudioFrame, Frame};
+use avutil::rational::{rescale, Rational};
+use avutil::samplefmt::{SampleFmt, Samples};
+use avutil::stream::{parse_layout, CodecId, StreamInfo};
+
+enum Kind {
+    Silence,
+    Sine { table: Vec<i16>, phase: u32, step: u32, beep: u32, beep_phase: u32, beep_step: u32, beep_length: i64 },
+    Noise { color: String, amplitude: f64, state: u64, memory: [f64; 7] },
+    Formula(Vec<Expr>),
+}
+
+pub struct SoundSource {
+    kind: Kind,
+    rate: u32,
+    channels: usize,
+    fmt: SampleFmt,
+    /// Samples in all, or -1 for no end.
+    total: i64,
+    chunk: i64,
+    at: i64,
+}
+
+const LOG_PERIOD: u32 = 15;
+
+/// A sine in fixed point, built by halving angles, as ffmpeg's `sine` source does it.
+fn sine_table() -> Vec<i16> {
+    let half_pi = 1usize << (LOG_PERIOD - 2);
+    let mut sin = vec![0u64; half_pi + 1];
+    let ampls = 4095u64 << 3;
+    let unit2 = (ampls * ampls) << 32;
+    sin[half_pi] = ampls;
+    let mut step = half_pi;
+    while step > 1 {
+        let mut k = 0x10000u64;
+        let mut i = 0;
+        while i < half_pi / 2 {
+            let s = sin[i] + sin[i + step];
+            let c = sin[half_pi - i] + sin[half_pi - i - step];
+            let n2 = s * s + c * c;
+            loop {
+                let next = (k + unit2 / (k * n2) + 1) >> 1;
+                if next == k {
+                    break;
+                }
+                k = next;
+            }
+            sin[i + step / 2] = (k * s + 0x7fff) >> 16;
+            sin[half_pi - i - step / 2] = (k * c + 0x8000) >> 16;
+            i += step;
+        }
+        step /= 2;
+    }
+    let mut out = vec![0i16; 1 << LOG_PERIOD];
+    for i in 0..half_pi + 1 {
+        out[i] = ((sin[i] + 4) >> 3) as i16;
+    }
+    for i in 0..half_pi {
+        out[half_pi * 2 - i] = out[i];
+    }
+    for i in 0..2 * half_pi {
+        out[i + 2 * half_pi] = -out[i];
+    }
+    out
+}
+
+fn rate_of(a: &Args, names: &[&str], default: i64) -> Result<u32> {
+    let r = a.integer(names, default)?;
+    if r < 1 || r > 1 << 30 {
+        return fail(format!("{}: invalid rate {}", a.filter, r));
+    }
+    Ok(r as u32)
+}
+
+impl SoundSource {
+    fn build(a: &Args, kind: Kind, rate: u32, channels: usize, fmt: SampleFmt) -> Result<SoundSource> {
+        let total = match a.duration(&["duration", "d"])? {
+            Some(us) if us > 0 => rescale(us, Rational::new(1, 1_000_000), Rational::new(1, rate as i64)),
+            _ => -1,
+        };
+        let chunk = a.integer(&["nb_samples", "n"], 1024)?;
+        Ok(SoundSource { kind, rate, channels, fmt, total, chunk: if chunk < 1 { 1024 } else { chunk }, at: 0 })
+    }
+
+    pub fn silence(a: &Args) -> Result<SoundSource> {
+        let channels = match parse_layout(&a.text(&["channel_layout", "cl"], "stereo")) {
+            Some(n) if n > 0 && n <= 64 => n,
+            _ => return fail("anullsrc: unknown layout".to_string()),
+        };
+        SoundSource::build(a, Kind::Silence, rate_of(a, &["sample_rate", "r"], 44100)?, channels, SampleFmt::S16)
+    }
+
+    pub fn sine(a: &Args) -> Result<SoundSource> {
+        let rate = rate_of(a, &["sample_rate", "r"], 44100)?;
+        let f = a.number(&["frequency", "f"], 440.0)?;
+        let b = a.number(&["beep_factor", "b"], 0.0)?;
+        let step = |f: f64| (f * 4294967296.0 / rate as f64 + 0.5) as u64 as u32;
+        let kind = Kind::Sine {
+            table: sine_table(),
+            phase: 0,
+            step: step(f),
+            beep: rate,
+            beep_phase: 0,
+            beep_step: step(f * b),
+            beep_length: if b > 0.0 { rate as i64 / 25 } else { 0 },
+        };
+        let mut s = SoundSource::build(a, kind, rate, 1, SampleFmt::S16)?;
+        s.chunk = a.integer(&["samples_per_frame"], 1024)?;
+        if s.chunk < 1 {
+            return fail("sine: invalid samples_per_frame".to_string());
+        }
+        Ok(s)
+    }
+
+    pub fn noise(a: &Args) -> Result<SoundSource> {
+        let kind = Kind::Noise {
+            color: a.text(&["color", "colour", "c"], "white"),
+            amplitude: a.number(&["amplitude", "a"], 1.0)?,
+            state: a.integer(&["seed", "s"], 1)? as u64,
+            memory: [0.0; 7],
+        };
+        SoundSource::build(a, kind, rate_of(a, &["sample_rate", "r"], 48000)?, 1, SampleFmt::F64)
+    }
+
+    pub fn formula(a: &Args) -> Result<SoundSource> {
+        let mut exprs = Vec::new();
+        for e in a.text(&["exprs"], "0").split('|') {
+            exprs.push(Expr::parse(e, &["n", "t", "s"])?);
+        }
+        let n = exprs.len();
+        SoundSource::build(a, Kind::Formula(exprs), rate_of(a, &["sample_rate", "s"], 44100)?, n, SampleFmt::F64)
+    }
+}
+
+impl Filter for SoundSource {
+    fn inputs(&self) -> usize {
+        0
+    }
+
+    fn setup(&mut self, _inputs: &[StreamInfo]) -> Result<Vec<StreamInfo>> {
+        let mut o = StreamInfo::audio(CodecId::PcmS16le, self.rate, self.channels);
+        o.sample_fmt = self.fmt;
+        Ok(vec![o])
+    }
+
+    fn push(&mut self, _pad: usize, _frame: Frame, _out: &mut Output) -> Result<()> {
+        Ok(())
+    }
+
+    fn pull(&mut self, out: &mut Output) -> Result<bool> {
+        let mut n = self.chunk;
+        if self.total >= 0 {
+            if self.at >= self.total {
+                return Ok(false);
+            }
+            if self.total - self.at < n {
+                n = self.total - self.at;
+            }
+        }
+        let count = n as usize * self.channels;
+        let rate = self.rate as f64;
+        let at = self.at;
+        let samples = match &mut self.kind {
+            Kind::Silence => Samples::silence(self.fmt, count),
+            Kind::Sine { table, phase, step, beep, beep_phase, beep_step, beep_length } => {
+                let mut v = Vec::with_capacity(count);
+                for i in 0..n {
+                    let mut s = table[(*phase >> (32 - LOG_PERIOD)) as usize] as i32;
+                    *phase = phase.wrapping_add(*step);
+                    if (at + i) % (*beep as i64) < *beep_length {
+                        s += (table[(*beep_phase >> (32 - LOG_PERIOD)) as usize] as i32) * 2;
+                        *beep_phase = beep_phase.wrapping_add(*beep_step);
+                    }
+                    v.push(s as i16);
+                }
+                Samples::S16(v)
+            }
+            Kind::Noise { color, amplitude, state, memory } => {
+                let mut v = Vec::with_capacity(count);
+                for _ in 0..n {
+                    let w = random(state) * 2.0 - 1.0;
+                    let m = &mut *memory;
+                    let s = match color.as_str() {
+                        "pink" | "1" => {
+                            // Several filters whose sum falls by 3 dB an octave.
+                            m[0] = 0.99886 * m[0] + w * 0.0555179;
+                            m[1] = 0.99332 * m[1] + w * 0.0750759;
+                            m[2] = 0.969 * m[2] + w * 0.153852;
+                            m[3] = 0.8665 * m[3] + w * 0.3104856;
+                            m[4] = 0.55 * m[4] + w * 0.5329522;
+                            m[5] = -0.7616 * m[5] - w * 0.016898;
+                            let s = m[0] + m[1] + m[2] + m[3] + m[4] + m[5] + m[6] + w * 0.5362;
+                            m[6] = w * 0.115926;
+                            s * 0.11
+                        }
+                        "brown" | "2" => {
+                            m[0] = (0.02 * w + m[0]) / 1.02;
+                            m[0] * 3.5
+                        }
+                        _ => w,
+                    };
+                    v.push(s * *amplitude);
+                }
+                Samples::F64(v)
+            }
+            Kind::Formula(exprs) => {
+                let mut v = Vec::with_capacity(count);
+                for i in 0..n {
+                    let k = (at + i) as f64;
+                    for e in exprs.iter_mut() {
+                        v.push(e.eval(&[k, k / rate, rate]));
+                    }
+                }
+                Samples::F64(v)
+            }
+        };
+        let mut f = AudioFrame::new(self.channels, self.rate, samples);
+        f.pts = self.at;
+        self.at += n;
+        out.send(Frame::Audio(f));
+        Ok(true)
+    }
+}

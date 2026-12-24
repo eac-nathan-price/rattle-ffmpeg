@@ -1,0 +1,263 @@
+//! Reads the command line. Options go with the file that follows them.
+
+use avutil::error::{fail, Result};
+use avutil::stream::{MediaType, StreamInfo};
+
+#[derive(Debug, Clone)]
+pub struct Opt {
+    pub name: String,
+    /// What came after the colon, such as `v:0`.
+    pub spec: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct Group {
+    pub url: String,
+    pub opts: Vec<Opt>,
+}
+
+pub struct CommandLine {
+    pub global: Vec<Opt>,
+    pub inputs: Vec<Group>,
+    pub outputs: Vec<Group>,
+}
+
+/// Options for the whole program that take no value.
+const GLOBAL_FLAGS: [&str; 27] = [
+    "y", "n", "hide_banner", "stats", "nostats", "nostdin", "stdin", "version", "formats", "muxers", "demuxers", "codecs",
+    "encoders", "decoders", "filters", "pix_fmts", "sample_fmts", "layouts", "L", "benchmark", "xerror", "copyts",
+    "start_at_zero", "buildconf", "protocols", "bsfs", "colors",
+];
+
+const GLOBAL_VALUES: [&str; 11] = [
+    "loglevel", "filter_complex", "filter_complex_script", "progress", "stats_period", "max_error_rate",
+    "filter_threads", "filter_complex_threads", "vsync", "debug_ts", "cpuflags",
+];
+
+/// Options for one file that take no value.
+const FILE_FLAGS: [&str; 17] = [
+    "vn", "an", "sn", "dn", "re", "shortest", "bitexact", "accurate_seek", "noaccurate_seek", "autorotate",
+    "noautorotate", "copyinkf", "copypriorss", "autoscale", "noautoscale", "ignore_unknown", "seek_timestamp",
+];
+
+const FILE_VALUES: [&str; 119] = [
+    "f", "ss", "sseof", "t", "to", "r", "s", "pix_fmt", "framerate", "video_size", "pixel_format", "ar", "ac",
+    "sample_rate", "channels", "loop", "start_number", "stream_loop", "itsoffset", "itsscale", "codec", "pattern_type",
+    "thread_queue_size", "probesize", "analyzeduration", "fflags", "display_rotation", "map", "b", "q", "crf", "preset",
+    "tune", "profile", "level", "g", "bf", "aspect", "sample_fmt", "channel_layout", "ch_layout", "filter",
+    "filter_script", "frames", "fs", "metadata", "map_metadata", "map_chapters", "movflags", "flags", "sws_flags",
+    "update", "final_delay", "fps_mode", "maxrate", "minrate", "bufsize", "qmin", "qmax", "tag", "disposition", "bsf",
+    "huffman", "compression_level", "pred", "x264-params", "x264opts", "keyint_min", "sc_threshold",
+    "force_key_frames", "enc_time_base", "max_muxing_queue_size", "strict", "avoid_negative_ts", "muxdelay",
+    "muxpreload", "threads", "color_range", "colorspace", "color_primaries", "color_trc", "refs", "coder", "cutoff",
+    "aac_coder", "gifflags", "write_xing", "id3v2_version", "frame_size", "timestamp", "copytb", "dpi", "dither",
+    "hls_time", "segment_time", "pass", "passlogfile", "readrate", "err_detect", "ec", "flags2", "deblock", "partitions",
+    "me_method", "subq", "trellis", "aq-mode", "qcomp", "video_track_timescale", "cluster_time_limit", "reserve_index_space",
+    "write_id3v1", "lpc_coeff_precision", "ignore_loop", "min_delay", "default_delay", "max_gif_delay", "use_wallclock_as_timestamps",
+    "vol",
+];
+
+/// Turns the short names into the full ones.
+fn expand(name: &str) -> (String, String) {
+    let (base, spec) = match name.find(':') {
+        Some(at) => (&name[..at], &name[at + 1..]),
+        None => (name, ""),
+    };
+    let (full, side) = match base {
+        "c" => ("codec", ""),
+        "vcodec" => ("codec", "v"),
+        "acodec" => ("codec", "a"),
+        "scodec" => ("codec", "s"),
+        "dcodec" => ("codec", "d"),
+        "vf" => ("filter", "v"),
+        "af" => ("filter", "a"),
+        "vframes" => ("frames", "v"),
+        "aframes" => ("frames", "a"),
+        "dframes" => ("frames", "d"),
+        "qscale" => ("q", ""),
+        "aq" => ("q", "a"),
+        "vq" => ("q", "v"),
+        "ab" => ("b", "a"),
+        "vb" => ("b", "v"),
+        "vtag" => ("tag", "v"),
+        "atag" => ("tag", "a"),
+        "vbsf" => ("bsf", "v"),
+        "absf" => ("bsf", "a"),
+        "v" => ("loglevel", ""),
+        "lavfi" => ("filter_complex", ""),
+        "timelimit" => ("t", ""),
+        other => (other, ""),
+    };
+    (full.to_string(), if side.is_empty() { spec.to_string() } else { side.to_string() })
+}
+
+/// Whether an option names help, which may stand alone.
+pub fn is_help(name: &str) -> bool {
+    name == "h" || name == "help" || name == "-help" || name == "?"
+}
+
+pub fn parse(args: &[String]) -> Result<CommandLine> {
+    let mut line = CommandLine { global: Vec::new(), inputs: Vec::new(), outputs: Vec::new() };
+    let mut held: Vec<Opt> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        i += 1;
+        if !a.starts_with('-') || a == "-" {
+            line.outputs.push(Group { url: a.to_string(), opts: std::mem::take(&mut held) });
+            continue;
+        }
+        let name = &a[1..];
+        if is_help(name) {
+            line.global.push(Opt { name: "help".to_string(), spec: String::new(), value: String::new() });
+            continue;
+        }
+        if name == "i" {
+            if i >= args.len() {
+                return fail("Missing argument for option 'i'.".to_string());
+            }
+            line.inputs.push(Group { url: args[i].clone(), opts: std::mem::take(&mut held) });
+            i += 1;
+            continue;
+        }
+        let (full, spec) = expand(name);
+        let n = full.as_str();
+        let global = GLOBAL_FLAGS.contains(&n) || GLOBAL_VALUES.contains(&n);
+        let flag = GLOBAL_FLAGS.contains(&n) || FILE_FLAGS.contains(&n);
+        if !global && !flag && !FILE_VALUES.contains(&n) {
+            return fail(format!("Unrecognized option '{}'.", name));
+        }
+        let value = if flag {
+            "1".to_string()
+        } else if i < args.len() {
+            i += 1;
+            args[i - 1].clone()
+        } else {
+            return fail(format!("Missing argument for option '{}'.", name));
+        };
+        let o = Opt { name: full, spec, value };
+        if global {
+            line.global.push(o);
+        } else {
+            held.push(o);
+        }
+    }
+    if !held.is_empty() {
+        eprintln!("Trailing option(s) found in the command: may be ignored.");
+    }
+    Ok(line)
+}
+
+/// Whether a specifier such as `v:0`, `a`, `2` or `m:language:eng` covers a stream.
+/// `index` counts all of the file's streams, and `nth` those of its kind.
+pub fn covers(spec: &str, info: &StreamInfo, index: usize, nth: usize) -> bool {
+    if spec.is_empty() {
+        return true;
+    }
+    if let Ok(n) = spec.parse::<usize>() {
+        return n == index;
+    }
+    let (head, rest) = match spec.find(':') {
+        Some(at) => (&spec[..at], &spec[at + 1..]),
+        None => (spec, ""),
+    };
+    let kind = match head {
+        "v" | "V" => MediaType::Video,
+        "a" => MediaType::Audio,
+        "s" => MediaType::Subtitle,
+        "d" | "t" => MediaType::Other,
+        "m" => {
+            let (key, value) = match rest.find(':') {
+                Some(at) => (&rest[..at], &rest[at + 1..]),
+                None => (rest, ""),
+            };
+            return match info.metadata.get(key) {
+                Some(v) => value.is_empty() || v == value,
+                None => false,
+            };
+        }
+        "u" => return info.codec.name() != "unknown",
+        _ => return false,
+    };
+    if kind != info.kind {
+        return false;
+    }
+    match rest.parse::<usize>() {
+        Ok(n) => n == nth,
+        Err(_) => rest.is_empty() || covers(rest, info, index, nth),
+    }
+}
+
+impl Group {
+    /// The last value of an option that isn't about one stream.
+    pub fn get(&self, name: &str) -> Option<&str> {
+        let mut found: Option<&str> = None;
+        for o in &self.opts {
+            if o.name == name {
+                found = Some(o.value.as_str());
+            }
+        }
+        found
+    }
+
+    pub fn has(&self, name: &str) -> bool {
+        self.get(name).is_some()
+    }
+
+    /// The last value of an option whose specifier covers a stream.
+    pub fn stream(&self, name: &str, info: &StreamInfo, index: usize, nth: usize) -> Option<&str> {
+        let mut found: Option<&str> = None;
+        for o in &self.opts {
+            if o.name == name && covers(&o.spec, info, index, nth) {
+                found = Some(o.value.as_str());
+            }
+        }
+        found
+    }
+}
+
+impl CommandLine {
+    pub fn get(&self, name: &str) -> Option<&str> {
+        let mut found: Option<&str> = None;
+        for o in &self.global {
+            if o.name == name {
+                found = Some(o.value.as_str());
+            }
+        }
+        found
+    }
+
+    pub fn has(&self, name: &str) -> bool {
+        self.get(name).is_some()
+    }
+}
+
+pub const QUIET: i32 = -8;
+pub const ERROR: i32 = 16;
+pub const WARNING: i32 = 24;
+pub const INFO: i32 = 32;
+pub const VERBOSE: i32 = 40;
+
+pub fn log_level(text: &str) -> Result<i32> {
+    // Flags such as `level+` and `repeat+` don't matter here.
+    let name = match text.rfind('+') {
+        Some(at) => &text[at + 1..],
+        None => text,
+    };
+    Ok(match name {
+        "quiet" => QUIET,
+        "panic" => 0,
+        "fatal" => 8,
+        "error" => ERROR,
+        "warning" => WARNING,
+        "info" | "repeat" | "level" => INFO,
+        "verbose" => VERBOSE,
+        "debug" => 48,
+        "trace" => 56,
+        other => match other.parse::<i32>() {
+            Ok(n) => n,
+            Err(_) => return fail(format!("Invalid loglevel \"{}\".", text)),
+        },
+    })
+}

@@ -1,0 +1,144 @@
+//! Outputs that only tell what the packets were: checksums, or nothing.
+
+use crate::format::Muxer;
+use avutil::checksum::adler32;
+use avutil::dict::Dict;
+use avutil::error::Result;
+use avutil::frame::Packet;
+use avutil::io::Sink;
+use avutil::md5::{md5_hex, Md5};
+use avutil::rational::{Rational, NOPTS};
+use avutil::stream::{layout_name, MediaType, StreamInfo};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HashKind {
+    Null,
+    Md5,
+    Crc,
+    FrameMd5,
+    FrameCrc,
+}
+
+pub struct HashMuxer {
+    kind: HashKind,
+    sink: Option<Sink>,
+    md5: Md5,
+    crc: u32,
+    exact: bool,
+    bytes: u64,
+}
+
+impl HashMuxer {
+    pub fn new(kind: HashKind, sink: Option<Sink>, exact: bool) -> HashMuxer {
+        HashMuxer { kind, sink, md5: Md5::new(), crc: 1, exact, bytes: 0 }
+    }
+
+    fn say(&mut self, text: &str) -> Result<()> {
+        match &mut self.sink {
+            Some(s) => s.write(text.as_bytes()),
+            None => Ok(()),
+        }
+    }
+}
+
+fn time(t: i64) -> String {
+    if t == NOPTS {
+        "NOPTS".to_string()
+    } else {
+        format!("{}", t)
+    }
+}
+
+impl Muxer for HashMuxer {
+    fn start(&mut self, streams: &mut Vec<StreamInfo>, _metadata: &Dict) -> Result<()> {
+        for s in streams.iter_mut() {
+            if s.kind == MediaType::Audio {
+                s.time_base = Rational::new(1, s.sample_rate as i64);
+            } else if s.frame_rate.is_valid() {
+                s.time_base = s.frame_rate.inverse();
+            }
+        }
+        if self.kind != HashKind::FrameMd5 && self.kind != HashKind::FrameCrc {
+            return Ok(());
+        }
+        let mut o = String::new();
+        if self.kind == HashKind::FrameMd5 {
+            o.push_str("#format: frame checksums\n#version: 2\n#hash: MD5\n");
+        }
+        if !self.exact {
+            o.push_str("#software: rattle-ffmpeg\n");
+        }
+        for i in 0..streams.len() {
+            let s = &streams[i];
+            o.push_str(&format!("#tb {}: {}/{}\n", i, s.time_base.num, s.time_base.den));
+            o.push_str(&format!("#media_type {}: {}\n", i, s.kind.name()));
+            o.push_str(&format!("#codec_id {}: {}\n", i, s.codec.name()));
+            if s.kind == MediaType::Audio {
+                o.push_str(&format!("#sample_rate {}: {}\n", i, s.sample_rate));
+                o.push_str(&format!("#channel_layout_name {}: {}\n", i, layout_name(s.channels)));
+            } else {
+                o.push_str(&format!("#dimensions {}: {}x{}\n", i, s.width, s.height));
+                o.push_str(&format!("#sar {}: {}/{}\n", i, s.sar.num, s.sar.den));
+            }
+        }
+        if self.kind == HashKind::FrameMd5 {
+            o.push_str("#stream#, dts,        pts, duration,     size, hash\n");
+        }
+        self.say(&o)
+    }
+
+    fn put(&mut self, p: &Packet) -> Result<()> {
+        self.bytes += p.bytes.len() as u64;
+        match self.kind {
+            HashKind::Null => Ok(()),
+            HashKind::Md5 => {
+                self.md5.update(&p.bytes);
+                Ok(())
+            }
+            HashKind::Crc => {
+                self.crc = adler32(self.crc, &p.bytes);
+                Ok(())
+            }
+            HashKind::FrameMd5 | HashKind::FrameCrc => {
+                let sum = if self.kind == HashKind::FrameMd5 {
+                    md5_hex(&p.bytes)
+                } else {
+                    format!("0x{:08x}", adler32(0, &p.bytes))
+                };
+                let mut line = format!(
+                    "{}, {:>10}, {:>10}, {:>8}, {:>8}, {}",
+                    p.stream,
+                    time(p.dts),
+                    time(p.pts),
+                    p.duration,
+                    p.bytes.len(),
+                    sum
+                );
+                if self.kind == HashKind::FrameCrc && !p.key {
+                    line.push_str(", F=0x0");
+                }
+                line.push('\n');
+                self.say(&line)
+            }
+        }
+    }
+
+    fn end(&mut self, _streams: &[StreamInfo]) -> Result<()> {
+        if self.kind == HashKind::Md5 {
+            let sum = std::mem::replace(&mut self.md5, Md5::new()).finish();
+            let line = format!("MD5={}\n", avutil::md5::hex(&sum));
+            self.say(&line)?;
+        } else if self.kind == HashKind::Crc {
+            let line = format!("CRC=0x{:08x}\n", self.crc);
+            self.say(&line)?;
+        }
+        match &mut self.sink {
+            Some(s) => s.finish(),
+            None => Ok(()),
+        }
+    }
+
+    fn size(&self) -> u64 {
+        self.bytes
+    }
+}

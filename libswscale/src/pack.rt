@@ -1,0 +1,216 @@
+//! Takes pictures apart into one plane for each component, and puts them together again.
+
+use avutil::frame::{Plane, VideoFrame};
+use avutil::pixfmt::PixFmt;
+
+/// Where red, green, blue and alpha are within a packed pixel. An alpha of 9 means there is none.
+pub fn rgb_order(fmt: PixFmt) -> Option<[usize; 4]> {
+    match fmt {
+        PixFmt::Rgb24 => Some([0, 1, 2, 9]),
+        PixFmt::Bgr24 => Some([2, 1, 0, 9]),
+        PixFmt::Rgba => Some([0, 1, 2, 3]),
+        PixFmt::Bgra => Some([2, 1, 0, 3]),
+        PixFmt::Argb => Some([1, 2, 3, 0]),
+        PixFmt::Abgr => Some([3, 2, 1, 0]),
+        PixFmt::Rgb0 => Some([0, 1, 2, 9]),
+        PixFmt::Bgr0 => Some([2, 1, 0, 9]),
+        _ => None,
+    }
+}
+
+/// A component's samples, with no padding.
+#[derive(Clone)]
+pub struct Comp {
+    pub w: usize,
+    pub h: usize,
+    pub v: Vec<u8>,
+}
+
+fn tight(p: &Plane) -> Comp {
+    if p.stride == p.width {
+        return Comp { w: p.width, h: p.height, v: p.bytes[..p.width * p.height].to_vec() };
+    }
+    let mut v = Vec::with_capacity(p.width * p.height);
+    for y in 0..p.height {
+        v.extend_from_slice(p.row(y));
+    }
+    Comp { w: p.width, h: p.height, v }
+}
+
+fn every(p: &Plane, start: usize, step: usize, w: usize) -> Comp {
+    let mut v = Vec::with_capacity(w * p.height);
+    for y in 0..p.height {
+        let row = p.row(y);
+        for x in 0..w {
+            v.push(row[start + x * step]);
+        }
+    }
+    Comp { w, h: p.height, v }
+}
+
+/// The components: Y, U, V or R, G, B or just gray, and then alpha if there is any.
+pub fn unpack(f: &VideoFrame) -> Vec<Comp> {
+    let w = f.width;
+    match f.fmt {
+        PixFmt::Nv12 | PixFmt::Nv21 => {
+            let cw = f.planes[1].width / 2;
+            let a = every(&f.planes[1], 0, 2, cw);
+            let b = every(&f.planes[1], 1, 2, cw);
+            let y = tight(&f.planes[0]);
+            if f.fmt == PixFmt::Nv12 {
+                vec![y, a, b]
+            } else {
+                vec![y, b, a]
+            }
+        }
+        PixFmt::Yuyv422 | PixFmt::Uyvy422 => {
+            let cw = f.planes[0].width / 4;
+            let (y0, u, v) = if f.fmt == PixFmt::Yuyv422 { (0, 1, 3) } else { (1, 0, 2) };
+            vec![every(&f.planes[0], y0, 2, w), every(&f.planes[0], u, 4, cw), every(&f.planes[0], v, 4, cw)]
+        }
+        PixFmt::Gbrp => vec![tight(&f.planes[2]), tight(&f.planes[0]), tight(&f.planes[1])],
+        PixFmt::Ya8 => vec![every(&f.planes[0], 0, 2, w), every(&f.planes[0], 1, 2, w)],
+        PixFmt::Monow | PixFmt::Monob => {
+            let flip = if f.fmt == PixFmt::Monow { 1 } else { 0 };
+            let mut v = Vec::with_capacity(w * f.height);
+            for y in 0..f.height {
+                let row = f.planes[0].row(y);
+                for x in 0..w {
+                    let bit = (row[x / 8] >> (7 - x % 8)) & 1;
+                    v.push(if bit ^ flip == 1 { 255 } else { 0 });
+                }
+            }
+            vec![Comp { w, h: f.height, v }]
+        }
+        PixFmt::Pal8 => {
+            let n = w * f.height;
+            let mut r = Vec::with_capacity(n);
+            let mut g = Vec::with_capacity(n);
+            let mut b = Vec::with_capacity(n);
+            let mut a = Vec::with_capacity(n);
+            for y in 0..f.height {
+                for &i in f.planes[0].row(y) {
+                    let c = if (i as usize) < f.palette.len() { f.palette[i as usize] } else { 0xff00_0000 };
+                    r.push((c >> 16 & 255) as u8);
+                    g.push((c >> 8 & 255) as u8);
+                    b.push((c & 255) as u8);
+                    a.push((c >> 24) as u8);
+                }
+            }
+            let h = f.height;
+            vec![Comp { w, h, v: r }, Comp { w, h, v: g }, Comp { w, h, v: b }, Comp { w, h, v: a }]
+        }
+        _ => {
+            if let Some(order) = rgb_order(f.fmt) {
+                let step = f.fmt.pixel_bytes();
+                let mut out = Vec::new();
+                for i in 0..4 {
+                    if order[i] < 9 {
+                        out.push(every(&f.planes[0], order[i], step, w));
+                    }
+                }
+                out
+            } else {
+                let mut out = Vec::new();
+                for p in &f.planes {
+                    out.push(tight(p));
+                }
+                out
+            }
+        }
+    }
+}
+
+fn plane(c: Comp) -> Plane {
+    Plane { bytes: c.v, stride: c.w, width: c.w, height: c.h }
+}
+
+/// The reverse of `unpack`, but for `Pal8`. `comps` must have what `fmt` needs.
+pub fn pack(mut comps: Vec<Comp>, fmt: PixFmt, width: usize, height: usize) -> Vec<Plane> {
+    match fmt {
+        PixFmt::Nv12 | PixFmt::Nv21 => {
+            let (a, b) = if fmt == PixFmt::Nv12 { (1, 2) } else { (2, 1) };
+            let n = comps[1].v.len();
+            let mut v = Vec::with_capacity(n * 2);
+            for i in 0..n {
+                v.push(comps[a].v[i]);
+                v.push(comps[b].v[i]);
+            }
+            let c = Comp { w: comps[1].w * 2, h: comps[1].h, v };
+            comps.truncate(1);
+            comps.push(c);
+        }
+        PixFmt::Yuyv422 | PixFmt::Uyvy422 => {
+            let cw = comps[1].w;
+            let mut v = Vec::with_capacity(cw * 4 * height);
+            for y in 0..height {
+                for x in 0..cw {
+                    let y0 = comps[0].v[y * width + 2 * x];
+                    let y1 = if 2 * x + 1 < width { comps[0].v[y * width + 2 * x + 1] } else { y0 };
+                    let u = comps[1].v[y * cw + x];
+                    let w = comps[2].v[y * cw + x];
+                    if fmt == PixFmt::Yuyv422 {
+                        v.extend_from_slice(&[y0, u, y1, w]);
+                    } else {
+                        v.extend_from_slice(&[u, y0, w, y1]);
+                    }
+                }
+            }
+            comps = vec![Comp { w: cw * 4, h: height, v }];
+        }
+        PixFmt::Gbrp => {
+            comps.truncate(3);
+            comps.rotate_left(1);
+        }
+        PixFmt::Ya8 => {
+            let n = width * height;
+            let mut v = Vec::with_capacity(n * 2);
+            for i in 0..n {
+                v.push(comps[0].v[i]);
+                v.push(if comps.len() > 1 { comps[1].v[i] } else { 255 });
+            }
+            comps = vec![Comp { w: width * 2, h: height, v }];
+        }
+        PixFmt::Monow | PixFmt::Monob => {
+            let flip = if fmt == PixFmt::Monow { 0xff } else { 0 };
+            let rb = (width + 7) / 8;
+            let mut v = Vec::with_capacity(rb * height);
+            for y in 0..height {
+                for b in 0..rb {
+                    let mut byte = 0u8;
+                    for k in 0..8 {
+                        let x = b * 8 + k;
+                        if x < width && comps[0].v[y * width + x] >= 128 {
+                            byte |= 0x80 >> k;
+                        }
+                    }
+                    v.push(byte ^ flip);
+                }
+            }
+            comps = vec![Comp { w: rb, h: height, v }];
+        }
+        _ => {
+            if let Some(order) = rgb_order(fmt) {
+                let step = fmt.pixel_bytes();
+                let n = width * height;
+                let mut v = vec![255u8; n * step];
+                for i in 0..4 {
+                    if order[i] < 9 && i < comps.len() {
+                        let from = &comps[i].v;
+                        let mut at = order[i];
+                        for k in 0..n {
+                            v[at] = from[k];
+                            at += step;
+                        }
+                    }
+                }
+                comps = vec![Comp { w: width * step, h: height, v }];
+            }
+        }
+    }
+    let mut planes = Vec::new();
+    for c in comps {
+        planes.push(plane(c));
+    }
+    planes
+}

@@ -1,0 +1,203 @@
+//! Finds the decoder or encoder for a codec, and says what each encoder takes.
+
+use crate::adpcm::{AdpcmDecoder, AdpcmEncoder};
+use crate::codec::{Decoder, Encoder, EncoderConfig};
+use crate::flac::{FlacDecoder, FlacEncoder};
+use crate::gif::{GifDecoder, GifEncoder};
+use crate::image::{ImageDecoder, ImageEncoder};
+use crate::jpeg::{JpegDecoder, JpegEncoder};
+use crate::pcm::{self, PcmDecoder, PcmEncoder};
+use crate::png::{PngDecoder, PngEncoder};
+use crate::raw::{RawDecoder, RawEncoder};
+use avutil::error::{fail, Result};
+use avutil::pixfmt::{self, PixFmt};
+use avutil::samplefmt::SampleFmt;
+use avutil::stream::{CodecId, StreamInfo};
+
+pub fn has_decoder(id: CodecId) -> bool {
+    match id {
+        CodecId::RawVideo
+        | CodecId::Mjpeg
+        | CodecId::Png
+        | CodecId::Gif
+        | CodecId::Bmp
+        | CodecId::Ppm
+        | CodecId::Pgm
+        | CodecId::Pam
+        | CodecId::Qoi
+        | CodecId::AdpcmImaWav
+        | CodecId::AdpcmMs
+        | CodecId::Flac => true,
+        other => other.is_pcm(),
+    }
+}
+
+pub fn has_encoder(id: CodecId) -> bool {
+    has_decoder(id)
+}
+
+pub fn open_decoder(info: &StreamInfo) -> Result<Box<dyn Decoder>> {
+    Ok(match info.codec {
+        CodecId::RawVideo => Box::new(RawDecoder::new(info)?),
+        CodecId::Mjpeg => Box::new(JpegDecoder::new()?),
+        CodecId::Png => Box::new(PngDecoder {}),
+        CodecId::Gif => Box::new(GifDecoder::new(info)?),
+        CodecId::Bmp | CodecId::Ppm | CodecId::Pgm | CodecId::Pam | CodecId::Qoi => {
+            Box::new(ImageDecoder { codec: info.codec })
+        }
+        CodecId::AdpcmImaWav | CodecId::AdpcmMs => Box::new(AdpcmDecoder::new(info)?),
+        CodecId::Flac => Box::new(FlacDecoder::new(info)?),
+        id if id.is_pcm() => Box::new(PcmDecoder::new(info)?),
+        id => return fail(format!("there is no decoder for {}", id.name())),
+    })
+}
+
+pub fn open_encoder(config: &EncoderConfig) -> Result<Box<dyn Encoder>> {
+    Ok(match config.input.codec {
+        CodecId::RawVideo => Box::new(RawEncoder::new(config)),
+        CodecId::Mjpeg => Box::new(JpegEncoder::new(config)?),
+        CodecId::Png => Box::new(PngEncoder::new(config)?),
+        CodecId::Gif => Box::new(GifEncoder::new(config)?),
+        CodecId::Bmp | CodecId::Ppm | CodecId::Pgm | CodecId::Pam | CodecId::Qoi => Box::new(ImageEncoder::new(config)),
+        CodecId::AdpcmImaWav | CodecId::AdpcmMs => Box::new(AdpcmEncoder::new(config)?),
+        CodecId::Flac => Box::new(FlacEncoder::new(config)?),
+        id if id.is_pcm() => Box::new(PcmEncoder::new(config)?),
+        id => return fail(format!("there is no encoder for {}", id.name())),
+    })
+}
+
+/// The pixel formats that an encoder takes, best first.
+pub fn pixel_formats(id: CodecId) -> Vec<PixFmt> {
+    match id {
+        CodecId::H264 => vec![PixFmt::Yuv420p, PixFmt::Yuvj420p],
+        CodecId::Mjpeg => vec![PixFmt::Yuvj420p, PixFmt::Yuvj422p, PixFmt::Yuvj444p],
+        CodecId::Png => vec![PixFmt::Rgb24, PixFmt::Rgba, PixFmt::Pal8, PixFmt::Gray8, PixFmt::Ya8, PixFmt::Monob],
+        CodecId::Gif => vec![PixFmt::Pal8],
+        CodecId::Bmp => vec![PixFmt::Bgra, PixFmt::Bgr24, PixFmt::Pal8, PixFmt::Gray8],
+        CodecId::Ppm => vec![PixFmt::Rgb24],
+        CodecId::Pgm => vec![PixFmt::Gray8],
+        CodecId::Pam => vec![PixFmt::Rgb24, PixFmt::Rgba, PixFmt::Gray8, PixFmt::Ya8],
+        CodecId::Qoi => vec![PixFmt::Rgba, PixFmt::Rgb24],
+        _ => pixfmt::ALL.to_vec(),
+    }
+}
+
+/// How much is lost by turning one format into another. Less is better.
+fn cost(from: PixFmt, to: PixFmt) -> u32 {
+    if from == to {
+        return 0;
+    }
+    let mut c = 1;
+    if from.has_alpha() && !to.has_alpha() {
+        c += 200;
+    }
+    if !from.has_alpha() && to.has_alpha() {
+        c += 4;
+    }
+    if from.components() > 2 && to.components() <= 2 {
+        c += 1000;
+    }
+    if to == PixFmt::Pal8 {
+        c += 600;
+    }
+    if from.is_yuv() != to.is_yuv() && from.components() > 2 {
+        c += 50;
+    }
+    if from.components() <= 2 && to.components() > 2 {
+        c += 20;
+    }
+    if from.is_full_range() != to.is_full_range() {
+        c += 10;
+    }
+    let (fx, fy) = from.chroma_shift();
+    let (tx, ty) = to.chroma_shift();
+    if tx > fx {
+        c += 100 * (tx - fx);
+    } else {
+        c += 2 * (fx - tx);
+    }
+    if ty > fy {
+        c += 100 * (ty - fy);
+    } else {
+        c += 2 * (fy - ty);
+    }
+    if to.bits_per_pixel() < 8 && from.bits_per_pixel() > to.bits_per_pixel() {
+        c += 2000;
+    }
+    c + to.bits_per_pixel() / 8
+}
+
+/// Picks the format in a list that keeps the most of a picture.
+pub fn closest_format(from: PixFmt, list: &[PixFmt]) -> PixFmt {
+    let mut best = from;
+    let mut best_cost = u32::MAX;
+    for &f in list {
+        let c = cost(from, f);
+        if c < best_cost {
+            best = f;
+            best_cost = c;
+        }
+    }
+    best
+}
+
+pub fn sample_formats(id: CodecId) -> Vec<SampleFmt> {
+    match id {
+        CodecId::Aac => vec![SampleFmt::F32],
+        CodecId::Flac => vec![SampleFmt::S16, SampleFmt::S32],
+        CodecId::AdpcmImaWav | CodecId::AdpcmMs => vec![SampleFmt::S16],
+        other if other.is_pcm() => vec![pcm::sample_fmt(other)],
+        _ => vec![SampleFmt::S16],
+    }
+}
+
+/// The sample format in a list that keeps the most of another.
+pub fn closest_sample_format(from: SampleFmt, list: &[SampleFmt]) -> SampleFmt {
+    for &f in list {
+        if f == from {
+            return f;
+        }
+    }
+    let wide = |f: SampleFmt| match f {
+        SampleFmt::None => 0,
+        SampleFmt::U8 => 8,
+        SampleFmt::S16 => 16,
+        SampleFmt::F32 => 25,
+        SampleFmt::S32 => 32,
+        SampleFmt::F64 => 53,
+    };
+    let mut best = from;
+    let mut best_width = -1i32;
+    for &f in list {
+        let w = wide(f);
+        let better = if best_width < 0 {
+            true
+        } else if best_width < wide(from) {
+            w > best_width
+        } else {
+            w >= wide(from) && w < best_width
+        };
+        if better {
+            best = f;
+            best_width = w;
+        }
+    }
+    best
+}
+
+/// The rates that an encoder takes, or nothing if it takes any.
+pub fn sample_rates(id: CodecId) -> Vec<u32> {
+    match id {
+        CodecId::Aac => vec![96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350],
+        _ => Vec::new(),
+    }
+}
+
+pub fn max_channels(id: CodecId) -> usize {
+    match id {
+        CodecId::Aac => 2,
+        CodecId::AdpcmImaWav | CodecId::AdpcmMs => 2,
+        CodecId::Flac => 8,
+        _ => 64,
+    }
+}

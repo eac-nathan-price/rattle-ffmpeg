@@ -1,0 +1,203 @@
+//! YUV4MPEG2: raw pictures with a line of text before each.
+
+use crate::format::{Container, Demuxer, Muxer};
+use avutil::color::Range;
+use avutil::dict::Dict;
+use avutil::error::{err, fail, Result};
+use avutil::frame::Packet;
+use avutil::io::{Sink, Source};
+use avutil::pixfmt::PixFmt;
+use avutil::rational::{rescale, Rational};
+use avutil::stream::{CodecId, StreamInfo};
+
+fn read_line(source: &mut Source, limit: usize) -> Result<String> {
+    let b = source.peek(limit)?;
+    for i in 0..b.len() {
+        if b[i] == b'\n' {
+            source.skip(i as u64 + 1);
+            return Ok(String::from_utf8_lossy(&b[..i]).to_string());
+        }
+    }
+    err("y4m: a header line is too long")
+}
+
+pub struct Y4mDemuxer {
+    source: Source,
+    container: Container,
+    start: u64,
+    size: usize,
+    next: i64,
+}
+
+impl Y4mDemuxer {
+    pub fn new(mut source: Source) -> Result<Y4mDemuxer> {
+        let line = read_line(&mut source, 256)?;
+        if !line.starts_with("YUV4MPEG2") {
+            return err("not a YUV4MPEG2 file");
+        }
+        let (mut w, mut h) = (0usize, 0usize);
+        let mut rate = Rational::new(25, 1);
+        let mut sar = Rational::new(0, 1);
+        let mut fmt = PixFmt::Yuv420p;
+        let mut range = Range::Unknown;
+        for part in line.split(' ').skip(1) {
+            if part.is_empty() {
+                continue;
+            }
+            let v = &part[1..];
+            match &part[..1] {
+                "W" => w = v.parse().unwrap_or(0),
+                "H" => h = v.parse().unwrap_or(0),
+                "F" => {
+                    if let Some(r) = Rational::parse(v) {
+                        rate = r;
+                    }
+                }
+                "A" => {
+                    if let Some(r) = Rational::parse(v) {
+                        sar = r;
+                    }
+                }
+                "C" => {
+                    fmt = match v {
+                        "420jpeg" | "420paldv" | "420mpeg2" | "420" => PixFmt::Yuv420p,
+                        "422" => PixFmt::Yuv422p,
+                        "444" => PixFmt::Yuv444p,
+                        "411" => PixFmt::Yuv411p,
+                        "mono" => PixFmt::Gray8,
+                        other => return fail(format!("y4m: color space {} isn't supported", other)),
+                    }
+                }
+                "X" => {
+                    if v == "COLORRANGE=FULL" {
+                        range = Range::Full;
+                    } else if v == "COLORRANGE=LIMITED" {
+                        range = Range::Limited;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if w == 0 || h == 0 || w > 65536 || h > 65536 || !rate.is_valid() {
+            return err("y4m: bad header");
+        }
+        if range == Range::Full {
+            fmt = match fmt {
+                PixFmt::Yuv420p => PixFmt::Yuvj420p,
+                PixFmt::Yuv422p => PixFmt::Yuvj422p,
+                PixFmt::Yuv444p => PixFmt::Yuvj444p,
+                other => other,
+            };
+        }
+        let size = fmt.image_size(w, h);
+        let mut s = StreamInfo::video(CodecId::RawVideo, w, h, rate);
+        s.pix_fmt = fmt;
+        s.sar = sar;
+        s.color.range = range;
+        let start = source.pos();
+        s.frames = ((source.len() - start) / (size as u64 + 6)) as i64;
+        s.duration = s.frames;
+        s.start_time = 0;
+        let mut c = Container::new("yuv4mpegpipe");
+        c.duration = rescale(s.duration, s.time_base, Rational::new(1, 1_000_000));
+        c.start_time = 0;
+        s.bit_rate = (size as f64 * 8.0 * rate.to_f64()) as i64;
+        c.bit_rate = s.bit_rate;
+        c.streams.push(s);
+        Ok(Y4mDemuxer { source, container: c, start, size, next: 0 })
+    }
+}
+
+impl Demuxer for Y4mDemuxer {
+    fn container(&self) -> &Container {
+        &self.container
+    }
+
+    fn next_packet(&mut self) -> Result<Option<Packet>> {
+        if self.source.at_end() {
+            return Ok(None);
+        }
+        let line = read_line(&mut self.source, 128)?;
+        if !line.starts_with("FRAME") {
+            return err("y4m: expected a frame");
+        }
+        let pos = self.source.pos() as i64;
+        let bytes = self.source.read_up_to(self.size)?;
+        if bytes.len() < self.size {
+            return Ok(None);
+        }
+        let mut p = Packet::new(bytes);
+        p.pts = self.next;
+        p.dts = self.next;
+        p.duration = 1;
+        p.pos = pos;
+        self.next += 1;
+        Ok(Some(p))
+    }
+
+    fn seek_to(&mut self, us: i64) -> Result<bool> {
+        let at = rescale(us, Rational::new(1, 1_000_000), self.container.streams[0].time_base);
+        let at = if at < 0 { 0 } else { at };
+        // Frame headers have no parameters in practice, so every frame has one size.
+        self.source.seek(self.start + at as u64 * (self.size as u64 + 6));
+        self.next = at;
+        Ok(true)
+    }
+}
+
+pub struct Y4mMuxer {
+    sink: Sink,
+}
+
+impl Y4mMuxer {
+    pub fn new(sink: Sink) -> Y4mMuxer {
+        Y4mMuxer { sink }
+    }
+}
+
+impl Muxer for Y4mMuxer {
+    fn start(&mut self, streams: &mut Vec<StreamInfo>, _metadata: &Dict) -> Result<()> {
+        if streams.len() != 1 || streams[0].codec != CodecId::RawVideo {
+            return err("y4m holds exactly one stream of raw video");
+        }
+        let s = &mut streams[0];
+        if !s.frame_rate.is_valid() {
+            s.frame_rate = Rational::new(25, 1);
+        }
+        s.time_base = s.frame_rate.inverse();
+        let color = match s.pix_fmt {
+            PixFmt::Yuv420p | PixFmt::Yuvj420p => "420jpeg XYSCSS=420JPEG",
+            PixFmt::Yuv422p | PixFmt::Yuvj422p => "422 XYSCSS=422",
+            PixFmt::Yuv444p | PixFmt::Yuvj444p => "444 XYSCSS=444",
+            PixFmt::Yuv411p => "411 XYSCSS=411",
+            PixFmt::Gray8 => "mono",
+            other => return fail(format!("y4m can't hold {}", other.name())),
+        };
+        let range = if s.pix_fmt.is_full_range() && s.pix_fmt.is_yuv() || s.color.range == Range::Full {
+            " XCOLORRANGE=FULL"
+        } else if s.color.range == Range::Limited {
+            " XCOLORRANGE=LIMITED"
+        } else {
+            ""
+        };
+        let sar = if s.sar.is_valid() { s.sar } else { Rational::new(0, 0) };
+        let head = format!(
+            "YUV4MPEG2 W{} H{} F{}:{} Ip A{}:{} C{}{}\n",
+            s.width, s.height, s.frame_rate.num, s.frame_rate.den, sar.num, sar.den, color, range
+        );
+        self.sink.write(head.as_bytes())
+    }
+
+    fn put(&mut self, p: &Packet) -> Result<()> {
+        self.sink.write(b"FRAME\n")?;
+        self.sink.write(&p.bytes)
+    }
+
+    fn end(&mut self, _streams: &[StreamInfo]) -> Result<()> {
+        self.sink.finish()
+    }
+
+    fn size(&self) -> u64 {
+        self.sink.pos()
+    }
+}

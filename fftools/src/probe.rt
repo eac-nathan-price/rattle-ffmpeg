@@ -1,0 +1,774 @@
+//! The `ffprobe` program: tells what is in a file, in a form that other programs can read.
+
+use crate::describe::{display_aspect, matrix_name, picture_info, print_input, range_name};
+use crate::listing;
+use crate::options::{covers, log_level, Group, Opt, ERROR, INFO};
+use crate::transcode::open_source;
+use avcodec::codec::Decoder;
+use avcodec::registry::{has_decoder, open_decoder};
+use avformat::format::Demuxer;
+use avformat::registry::find_format;
+use avutil::dict::Dict;
+use avutil::error::{fail, Result};
+use avutil::frame::{Frame, Packet, PictureType};
+use avutil::pixfmt::PixFmt;
+use avutil::rational::{Rational, NOPTS};
+use avutil::samplefmt::SampleFmt;
+use avutil::stream::{layout_name, CodecId, MediaType, StreamInfo};
+
+#[derive(Debug, Clone)]
+enum Value {
+    Text(String),
+    Number(String),
+    /// Left out of JSON, and written as `N/A` elsewhere.
+    Missing,
+}
+
+#[derive(Debug, Clone)]
+struct Section {
+    name: &'static str,
+    fields: Vec<(String, Value)>,
+    subs: Vec<Section>,
+}
+
+impl Section {
+    fn new(name: &'static str) -> Section {
+        Section { name, fields: Vec::new(), subs: Vec::new() }
+    }
+
+    fn text(&mut self, k: &str, v: &str) {
+        self.fields.push((k.to_string(), Value::Text(v.to_string())));
+    }
+
+    fn number(&mut self, k: &str, v: i64) {
+        self.fields.push((k.to_string(), Value::Number(format!("{}", v))));
+    }
+
+    fn missing(&mut self, k: &str) {
+        self.fields.push((k.to_string(), Value::Missing));
+    }
+
+    fn ts(&mut self, k: &str, v: i64) {
+        if v == NOPTS {
+            self.missing(k);
+        } else {
+            self.number(k, v);
+        }
+    }
+
+    fn seconds(&mut self, k: &str, v: i64, tb: Rational) {
+        if v == NOPTS {
+            self.missing(k);
+        } else {
+            self.text(k, &format!("{:.6}", v as f64 * tb.num as f64 / tb.den as f64));
+        }
+    }
+
+    fn tags(&mut self, d: &Dict) {
+        if d.is_empty() {
+            return;
+        }
+        let mut t = Section::new("tags");
+        for (k, v) in &d.items {
+            t.text(k, v);
+        }
+        self.subs.push(t);
+    }
+}
+
+struct Request {
+    level: i32,
+    format: bool,
+    streams: bool,
+    packets: bool,
+    frames: bool,
+    count_packets: bool,
+    count_frames: bool,
+    select: String,
+    writer: String,
+    /// For each section, the fields that were asked for. No fields means all.
+    entries: Vec<(String, Vec<String>)>,
+    group: Group,
+}
+
+pub fn main(args: &[String]) -> i32 {
+    let mut r = Request {
+        level: INFO,
+        format: false,
+        streams: false,
+        packets: false,
+        frames: false,
+        count_packets: false,
+        count_frames: false,
+        select: String::new(),
+        writer: "default".to_string(),
+        entries: Vec::new(),
+        group: Group { url: String::new(), opts: Vec::new() },
+    };
+    match read(args, &mut r) {
+        Ok(true) => {}
+        Ok(false) => return 0,
+        Err(e) => {
+            eprintln!("{}", e);
+            return 1;
+        }
+    }
+    match run(&r) {
+        Ok(()) => 0,
+        Err(e) => {
+            if r.level >= ERROR {
+                eprintln!("{}", e);
+            }
+            1
+        }
+    }
+}
+
+/// Reads the options. It gives false if there is nothing more to do.
+fn read(args: &[String], r: &mut Request) -> Result<bool> {
+    let mut banner = true;
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        i += 1;
+        if !a.starts_with('-') || a == "-" {
+            if !r.group.url.is_empty() {
+                return fail(format!("Argument '{}' provided as input filename, but '{}' was already specified.", a, r.group.url));
+            }
+            r.group.url = a.to_string();
+            continue;
+        }
+        let name = if a.starts_with("--") { &a[2..] } else { &a[1..] };
+        match name {
+            "show_format" => r.format = true,
+            "show_streams" => r.streams = true,
+            "show_packets" => r.packets = true,
+            "show_frames" => r.frames = true,
+            "count_packets" => r.count_packets = true,
+            "count_frames" => r.count_frames = true,
+            "hide_banner" => banner = false,
+            "show_error" | "show_programs" | "show_chapters" | "show_private_data" | "private" | "noprivate"
+            | "bitexact" | "show_data" | "unit" | "prefix" | "sexagesimal" | "pretty" => {}
+            "h" | "help" | "?" => {
+                println!("usage: ffprobe [OPTIONS] INPUT_FILE\n");
+                println!("  -show_format -show_streams -show_packets -show_frames  what to show");
+                println!("  -show_entries section=field,field:section=...          only some fields");
+                println!("  -select_streams spec                                   only some streams");
+                println!("  -of default|json|csv|compact|flat|ini                  how to write it");
+                println!("  -count_packets -count_frames                           count while reading");
+                return Ok(false);
+            }
+            "version" => {
+                println!("ffprobe version {} (Rattle)", crate::VERSION);
+                return Ok(false);
+            }
+            _ => {
+                if i >= args.len() {
+                    return fail(format!("Missing argument for option '{}'.", name));
+                }
+                let v = args[i].clone();
+                i += 1;
+                match name {
+                    "i" => r.group.url = v,
+                    "v" | "loglevel" => r.level = log_level(&v)?,
+                    "of" | "print_format" | "output_format" => r.writer = v,
+                    "select_streams" => r.select = v,
+                    "show_entries" => entries(&v, r)?,
+                    "f" | "framerate" | "video_size" | "pixel_format" | "sample_rate" | "channels" | "ar" | "ac"
+                    | "pix_fmt" | "s" | "loop" | "start_number" | "pattern_type" | "ch_layout" => {
+                        r.group.opts.push(Opt { name: name.to_string(), spec: String::new(), value: v });
+                    }
+                    "probesize" | "analyzeduration" | "threads" | "read_intervals" | "fflags" | "o" => {}
+                    other => return fail(format!("Unrecognized option '{}'.", other)),
+                }
+            }
+        }
+    }
+    if banner && r.level >= INFO {
+        listing::banner("ffprobe");
+    }
+    if r.group.url.is_empty() {
+        return fail("You have to specify one input file.\nUse -h to get full help.".to_string());
+    }
+    Ok(true)
+}
+
+fn entries(text: &str, r: &mut Request) -> Result<()> {
+    for part in text.split(':') {
+        let (name, fields) = match part.find('=') {
+            Some(at) => (&part[..at], &part[at + 1..]),
+            None => (part, ""),
+        };
+        match name {
+            "format" | "format_tags" => r.format = true,
+            "stream" | "stream_tags" | "stream_disposition" => r.streams = true,
+            "packet" => r.packets = true,
+            "frame" | "frame_tags" => r.frames = true,
+            "program" | "chapter" | "error" | "program_stream" | "stream_side_data" => {}
+            _ => return fail(format!("No match for section '{}'", name)),
+        }
+        r.entries.push((name.to_string(), fields.split(',').filter(|f| !f.is_empty()).map(|f| f.to_string()).collect()));
+    }
+    Ok(())
+}
+
+fn ratio(r: Rational, sep: char) -> String {
+    format!("{}{}{}", r.num, sep, r.den)
+}
+
+fn stream_section(i: usize, s: &StreamInfo, c: &dyn Demuxer, packets: Option<u64>, frames: Option<u64>) -> Section {
+    let mut o = Section::new("stream");
+    o.number("index", i as i64);
+    if s.codec != CodecId::None {
+        o.text("codec_name", s.codec.name());
+        o.text("codec_long_name", s.codec.long_name());
+    } else {
+        o.missing("codec_name");
+        o.missing("codec_long_name");
+    }
+    if s.profile.is_empty() {
+        o.missing("profile");
+    } else {
+        o.text("profile", &s.profile);
+    }
+    o.text("codec_type", s.kind.name());
+    let mut n = 0u32;
+    let mut shown = String::new();
+    for k in 0..4 {
+        let b = if k < s.tag.len() { s.tag.as_bytes()[k] } else { 0 };
+        n |= (b as u32) << (8 * k);
+        shown.push_str(&if b.is_ascii_alphanumeric() || b" -_.".contains(&b) { format!("{}", b as char) } else { format!("[{}]", b) });
+    }
+    o.text("codec_tag_string", &shown);
+    o.text("codec_tag", &format!("0x{:04x}", n));
+    if s.kind == MediaType::Video {
+        o.number("width", s.width as i64);
+        o.number("height", s.height as i64);
+        let (cw, ch) = if s.codec == CodecId::RawVideo { (0, 0) } else { (s.width, s.height) };
+        o.number("coded_width", cw as i64);
+        o.number("coded_height", ch as i64);
+        o.number("closed_captions", 0);
+        o.number("film_grain", 0);
+        o.number("has_b_frames", s.has_b_frames as i64);
+        if s.sar.is_valid() {
+            o.text("sample_aspect_ratio", &ratio(s.sar, ':'));
+            o.text("display_aspect_ratio", &ratio(display_aspect(s.width, s.height, s.sar), ':'));
+        } else {
+            o.missing("sample_aspect_ratio");
+            o.missing("display_aspect_ratio");
+        }
+        if s.pix_fmt == PixFmt::None {
+            o.missing("pix_fmt");
+        } else {
+            o.text("pix_fmt", s.pix_fmt.name());
+        }
+        o.number("level", if s.level == 0 { -99 } else { s.level as i64 });
+        for (k, v) in [("color_range", range_name(s.color.range, s.pix_fmt)), ("color_space", matrix_name(s.color.matrix))] {
+            if v == "unknown" {
+                o.missing(k);
+            } else {
+                o.text(k, v);
+            }
+        }
+    } else if s.kind == MediaType::Audio {
+        if s.sample_fmt == SampleFmt::None {
+            o.missing("sample_fmt");
+        } else {
+            o.text("sample_fmt", s.sample_fmt.name());
+        }
+        o.text("sample_rate", &format!("{}", s.sample_rate));
+        o.number("channels", s.channels as i64);
+        if s.channels > 0 && s.channels <= 2 {
+            o.text("channel_layout", &layout_name(s.channels));
+        } else {
+            o.missing("channel_layout");
+        }
+        o.number("bits_per_sample", s.bits_per_sample as i64);
+        o.number("initial_padding", 0);
+    }
+    let by_id = c.container().format == "mp4" || c.container().format == "mpegts";
+    if by_id {
+        o.text("id", &format!("0x{:x}", i + 1));
+    } else {
+        o.missing("id");
+    }
+    let rate = if s.kind == MediaType::Video && s.frame_rate.num > 0 { s.frame_rate } else { Rational::new(0, 0) };
+    o.text("r_frame_rate", &ratio(rate, '/'));
+    o.text("avg_frame_rate", &ratio(rate, '/'));
+    o.text("time_base", &ratio(s.time_base, '/'));
+    o.ts("start_pts", s.start_time);
+    o.seconds("start_time", s.start_time, s.time_base);
+    o.ts("duration_ts", s.duration);
+    o.seconds("duration", s.duration, s.time_base);
+    if s.bit_rate > 0 {
+        o.text("bit_rate", &format!("{}", s.bit_rate));
+    } else {
+        o.missing("bit_rate");
+    }
+    o.missing("max_bit_rate");
+    o.missing("bits_per_raw_sample");
+    if s.frames > 0 {
+        o.text("nb_frames", &format!("{}", s.frames));
+    } else {
+        o.missing("nb_frames");
+    }
+    match frames {
+        Some(n) => o.text("nb_read_frames", &format!("{}", n)),
+        None => o.missing("nb_read_frames"),
+    }
+    match packets {
+        Some(n) => o.text("nb_read_packets", &format!("{}", n)),
+        None => o.missing("nb_read_packets"),
+    }
+    if !s.extradata.is_empty() {
+        o.number("extradata_size", s.extradata.len() as i64);
+    }
+    let mut d = Section::new("disposition");
+    for k in [
+        "default", "dub", "original", "comment", "lyrics", "karaoke", "forced", "hearing_impaired", "visual_impaired",
+        "clean_effects", "attached_pic", "timed_thumbnails", "captions", "descriptions", "metadata", "dependent",
+        "still_image",
+    ] {
+        let named = c.container().format == "mp4" || c.container().format == "matroska";
+        d.number(k, if k == "default" && s.is_default && named { 1 } else { 0 });
+    }
+    o.subs.push(d);
+    o.tags(&s.metadata);
+    o
+}
+
+fn format_section(url: &str, d: &dyn Demuxer) -> Section {
+    let c = d.container();
+    let mut o = Section::new("format");
+    o.text("filename", url);
+    o.number("nb_streams", c.streams.len() as i64);
+    o.number("nb_programs", 0);
+    let (name, long) = match c.format {
+        "mp4" => ("mov,mp4,m4a,3gp,3g2,mj2", "QuickTime / MOV"),
+        "matroska" => ("matroska,webm", "Matroska / WebM"),
+        "lavfi" => ("lavfi", "Libavfilter virtual input device"),
+        "adts" => ("aac", "raw ADTS AAC (Advanced Audio Coding)"),
+        other => match find_format(other) {
+            Some(f) => (f.name, f.long_name),
+            None => (other, other),
+        },
+    };
+    o.text("format_name", name);
+    o.text("format_long_name", long);
+    const MICROS: Rational = Rational::new(1, 1_000_000);
+    o.seconds("start_time", c.start_time, MICROS);
+    o.seconds("duration", c.duration, MICROS);
+    match std::fs::metadata(url) {
+        Ok(m) if m.is_file() => o.text("size", &format!("{}", m.len())),
+        _ => o.missing("size"),
+    }
+    if c.bit_rate > 0 {
+        o.text("bit_rate", &format!("{}", c.bit_rate));
+    } else {
+        o.missing("bit_rate");
+    }
+    o.number("probe_score", 100);
+    o.tags(&c.metadata);
+    o
+}
+
+fn packet_section(p: &Packet, s: &StreamInfo) -> Section {
+    let tb = s.time_base;
+    let mut o = Section::new("packet");
+    o.text("codec_type", s.kind.name());
+    o.number("stream_index", p.stream as i64);
+    o.ts("pts", p.pts);
+    o.seconds("pts_time", p.pts, tb);
+    o.ts("dts", p.dts);
+    o.seconds("dts_time", p.dts, tb);
+    let d = if p.duration > 0 { p.duration } else { NOPTS };
+    o.ts("duration", d);
+    o.seconds("duration_time", d, tb);
+    o.text("size", &format!("{}", p.bytes.len()));
+    if p.pos >= 0 {
+        o.text("pos", &format!("{}", p.pos));
+    } else {
+        o.missing("pos");
+    }
+    o.text("flags", if p.key { "K__" } else { "___" });
+    o
+}
+
+fn frame_section(f: &Frame, p: &Packet, stream: usize, s: &StreamInfo) -> Section {
+    let tb = s.time_base;
+    let mut o = Section::new("frame");
+    o.text("media_type", s.kind.name());
+    o.number("stream_index", stream as i64);
+    let (key, duration) = match f {
+        Frame::Video(v) => (v.key, v.duration),
+        Frame::Audio(_) => (true, p.duration),
+    };
+    o.number("key_frame", key as i64);
+    let pts = f.pts();
+    o.ts("pts", pts);
+    o.seconds("pts_time", pts, tb);
+    o.ts("pkt_dts", p.dts);
+    o.seconds("pkt_dts_time", p.dts, tb);
+    o.ts("best_effort_timestamp", pts);
+    o.seconds("best_effort_timestamp_time", pts, tb);
+    let d = if duration > 0 { duration } else { NOPTS };
+    o.ts("duration", d);
+    o.seconds("duration_time", d, tb);
+    o.text("pkt_pos", &format!("{}", p.pos));
+    o.text("pkt_size", &format!("{}", p.bytes.len()));
+    match f {
+        Frame::Video(v) => {
+            let i = picture_info(s, v);
+            o.number("width", v.width as i64);
+            o.number("height", v.height as i64);
+            o.text("pix_fmt", v.fmt.name());
+            if i.sar.is_valid() {
+                o.text("sample_aspect_ratio", &ratio(i.sar, ':'));
+            } else {
+                o.missing("sample_aspect_ratio");
+            }
+            o.text("pict_type", match v.kind {
+                PictureType::I => "I",
+                PictureType::P => "P",
+                PictureType::B => "B",
+                _ => "?",
+            });
+            o.number("interlaced_frame", 0);
+            o.number("top_field_first", 0);
+            o.number("repeat_pict", 0);
+        }
+        Frame::Audio(a) => {
+            o.text("sample_fmt", a.fmt().name());
+            o.number("nb_samples", a.count() as i64);
+            o.number("channels", a.channels as i64);
+            o.text("channel_layout", &layout_name(a.channels));
+        }
+    }
+    o
+}
+
+fn run(r: &Request) -> Result<()> {
+    let mut d = open_source(&r.group)?;
+    let c = d.container().clone();
+    if r.level >= INFO {
+        print_input(0, &r.group.url, &c);
+    }
+    let mut selected = Vec::new();
+    let mut counts: Vec<(MediaType, usize)> = Vec::new();
+    for (i, s) in c.streams.iter().enumerate() {
+        let nth = counts.iter().filter(|(k, _)| *k == s.kind).count();
+        counts.push((s.kind, i));
+        selected.push(covers(&r.select, s, i, nth));
+    }
+    let mut packets: Vec<Section> = Vec::new();
+    let mut frames: Vec<Section> = Vec::new();
+    let mut read_packets = vec![0u64; c.streams.len()];
+    let mut read_frames = vec![0u64; c.streams.len()];
+    if r.packets || r.frames || r.count_frames || r.count_packets {
+        let decode = r.frames || r.count_frames;
+        let mut decoders: Vec<Option<Box<dyn Decoder>>> = Vec::new();
+        for (i, s) in c.streams.iter().enumerate() {
+            decoders.push(if decode && selected[i] && has_decoder(s.codec) { Some(open_decoder(s)?) } else { None });
+        }
+        let mut lasts: Vec<Option<Packet>> = vec![None; c.streams.len()];
+        while let Some(p) = d.next_packet()? {
+            let i = p.stream;
+            if i >= selected.len() || !selected[i] {
+                continue;
+            }
+            read_packets[i] += 1;
+            if r.packets {
+                packets.push(packet_section(&p, &c.streams[i]));
+            }
+            if let Some(dec) = &mut decoders[i] {
+                let mut out = Vec::new();
+                if let Err(e) = dec.decode(&p, &mut out) {
+                    if r.level >= ERROR {
+                        eprintln!("Error while decoding stream #0:{}: {}", i, e);
+                    }
+                }
+                for f in out {
+                    read_frames[i] += 1;
+                    if r.frames {
+                        frames.push(frame_section(&f, &p, i, &c.streams[i]));
+                    }
+                }
+                lasts[i] = Some(p);
+            }
+        }
+        for i in 0..decoders.len() {
+            if let (Some(dec), Some(p)) = (&mut decoders[i], &lasts[i]) {
+                let mut out = Vec::new();
+                dec.flush(&mut out)?;
+                for f in out {
+                    read_frames[i] += 1;
+                    if r.frames {
+                        frames.push(frame_section(&f, p, i, &c.streams[i]));
+                    }
+                }
+            }
+        }
+    }
+    let mut lists: Vec<(&'static str, Vec<Section>)> = Vec::new();
+    if r.packets {
+        lists.push(("packets", packets));
+    }
+    if r.frames {
+        lists.push(("frames", frames));
+    }
+    if r.streams {
+        let mut v = Vec::new();
+        for (i, s) in c.streams.iter().enumerate() {
+            if selected[i] {
+                let np = if r.count_packets { Some(read_packets[i]) } else { None };
+                let nf = if r.count_frames { Some(read_frames[i]) } else { None };
+                v.push(stream_section(i, s, d.as_ref(), np, nf));
+            }
+        }
+        lists.push(("streams", v));
+    }
+    if r.format {
+        lists.push(("format", vec![format_section(&r.group.url, d.as_ref())]));
+    }
+    if !r.entries.is_empty() {
+        for (_, v) in &mut lists {
+            for s in v.iter_mut() {
+                keep(s, &r.entries);
+            }
+        }
+    }
+    write(&lists, &r.writer)
+}
+
+/// Leaves only the fields that were asked for.
+fn keep(s: &mut Section, entries: &[(String, Vec<String>)]) {
+    let find = |name: &str| -> Option<Vec<String>> {
+        let mut found: Option<Vec<String>> = None;
+        for (n, f) in entries {
+            if n == name {
+                found = Some(f.clone());
+            }
+        }
+        found
+    };
+    match find(s.name) {
+        Some(f) if f.is_empty() => {}
+        Some(f) => {
+            s.fields.retain(|(k, _)| f.contains(k));
+            let name = s.name;
+            s.subs.retain(|x| find(&format!("{}_{}", name, x.name)).is_some());
+        }
+        None => {
+            s.fields.clear();
+            let name = s.name;
+            s.subs.retain(|x| find(&format!("{}_{}", name, x.name)).is_some());
+        }
+    }
+    let name = s.name;
+    for x in &mut s.subs {
+        if let Some(f) = find(&format!("{}_{}", name, x.name)) {
+            if !f.is_empty() {
+                x.fields.retain(|(k, _)| f.contains(k));
+            }
+        }
+    }
+}
+
+fn plain(v: &Value) -> String {
+    match v {
+        Value::Text(t) | Value::Number(t) => t.clone(),
+        Value::Missing => "N/A".to_string(),
+    }
+}
+
+fn write(lists: &[(&'static str, Vec<Section>)], writer: &str) -> Result<()> {
+    let (name, args) = match writer.find('=') {
+        Some(at) => (&writer[..at], &writer[at + 1..]),
+        None => (writer, ""),
+    };
+    let mut o = String::new();
+    let has = |k: &str| args.split(':').any(|a| a == format!("{}=1", k) || a == k);
+    let not = |k: &str| args.split(':').any(|a| a == format!("{}=0", k));
+    match name {
+        "json" => json(lists, has("compact") || has("c"), &mut o),
+        "default" => {
+            let bare = has("noprint_wrappers") || has("nw");
+            let no_key = has("nokey") || has("nk");
+            for (_, v) in lists {
+                for s in v {
+                    default_section(s, bare, no_key, &mut o);
+                }
+            }
+        }
+        "compact" | "csv" => {
+            let csv = name == "csv";
+            let mut sep = if csv { ",".to_string() } else { "|".to_string() };
+            for a in args.split(':') {
+                if a.starts_with("s=") || a.starts_with("item_sep=") {
+                    sep = a[a.find('=').unwrap_or(0) + 1..].to_string();
+                }
+            }
+            let no_key = if csv { !(not("nokey") || not("nk")) } else { has("nokey") || has("nk") };
+            let section = !(not("print_section") || not("p"));
+            for (_, v) in lists {
+                for s in v {
+                    let mut parts = Vec::new();
+                    if section {
+                        parts.push(s.name.to_string());
+                    }
+                    compact(s, "", no_key, csv, &mut parts);
+                    o.push_str(&parts.join(&sep));
+                    o.push('\n');
+                }
+            }
+        }
+        "flat" => {
+            for (list, v) in lists {
+                for (i, s) in v.iter().enumerate() {
+                    let head = if *list == "format" { "format".to_string() } else { format!("{}.{}.{}", list, s.name, i) };
+                    flat(s, &head, &mut o);
+                }
+            }
+        }
+        "ini" => {
+            o.push_str("# ffprobe output\n\n");
+            for (list, v) in lists {
+                for (i, s) in v.iter().enumerate() {
+                    let head = if *list == "format" { "format".to_string() } else { format!("{}.{}.{}", list, s.name, i) };
+                    ini(s, &head, &mut o);
+                }
+            }
+        }
+        other => return fail(format!("Unknown output format with name '{}'", other)),
+    }
+    print!("{}", o);
+    Ok(())
+}
+
+fn default_section(s: &Section, bare: bool, no_key: bool, o: &mut String) {
+    let upper = s.name.to_uppercase();
+    if !bare {
+        o.push_str(&format!("[{}]\n", upper));
+    }
+    for (k, v) in &s.fields {
+        o.push_str(&if no_key { format!("{}\n", plain(v)) } else { format!("{}={}\n", k, plain(v)) });
+    }
+    for x in &s.subs {
+        for (k, v) in &x.fields {
+            let head = if x.name == "tags" { "TAG" } else { "DISPOSITION" };
+            o.push_str(&if no_key { format!("{}\n", plain(v)) } else { format!("{}:{}={}\n", head, k, plain(v)) });
+        }
+    }
+    if !bare {
+        o.push_str(&format!("[/{}]\n", upper));
+    }
+}
+
+fn compact(s: &Section, head: &str, no_key: bool, csv: bool, parts: &mut Vec<String>) {
+    for (k, v) in &s.fields {
+        let mut t = plain(v);
+        if csv && (t.contains(',') || t.contains('"') || t.contains('\n')) {
+            t = format!("\"{}\"", t.replace('"', "\"\""));
+        }
+        parts.push(if no_key { t } else { format!("{}{}={}", head, k, t) });
+    }
+    for x in &s.subs {
+        compact(x, if x.name == "tags" { "tag:" } else { "disposition:" }, no_key, csv, parts);
+    }
+}
+
+fn flat(s: &Section, head: &str, o: &mut String) {
+    for (k, v) in &s.fields {
+        match v {
+            Value::Number(n) => o.push_str(&format!("{}.{}={}\n", head, k, n)),
+            other => o.push_str(&format!("{}.{}=\"{}\"\n", head, k, plain(other).replace('\\', "\\\\").replace('"', "\\\""))),
+        }
+    }
+    for x in &s.subs {
+        flat(x, &format!("{}.{}", head, x.name), o);
+    }
+}
+
+fn ini(s: &Section, head: &str, o: &mut String) {
+    o.push_str(&format!("[{}]\n", head));
+    for (k, v) in &s.fields {
+        o.push_str(&format!("{}={}\n", k, plain(v).replace('\\', "\\\\").replace(':', "\\:").replace('=', "\\=")));
+    }
+    o.push('\n');
+    for x in &s.subs {
+        ini(x, &format!("{}.{}", head, x.name), o);
+    }
+}
+
+fn quote(t: &str) -> String {
+    let mut o = String::from("\"");
+    for c in t.chars() {
+        match c {
+            '"' => o.push_str("\\\""),
+            '\\' => o.push_str("\\\\"),
+            '\n' => o.push_str("\\n"),
+            '\r' => o.push_str("\\r"),
+            '\t' => o.push_str("\\t"),
+            c if (c as u32) < 32 => o.push_str(&format!("\\u{:04x}", c as u32)),
+            c => o.push(c),
+        }
+    }
+    o.push('"');
+    o
+}
+
+fn json(lists: &[(&'static str, Vec<Section>)], compact: bool, o: &mut String) {
+    o.push_str("{\n");
+    for (n, (name, v)) in lists.iter().enumerate() {
+        let end = if n + 1 < lists.len() { ",\n" } else { "\n" };
+        if *name == "format" {
+            if let Some(s) = v.first() {
+                o.push_str("    \"format\": ");
+                json_section(s, 1, compact, o);
+                o.push_str(end);
+            }
+            continue;
+        }
+        o.push_str(&format!("    \"{}\": [\n", name));
+        for (i, s) in v.iter().enumerate() {
+            o.push_str("        ");
+            json_section(s, 2, compact, o);
+            o.push_str(if i + 1 < v.len() { ",\n" } else { "\n" });
+        }
+        o.push_str("    ]");
+        o.push_str(end);
+    }
+    o.push_str("}\n");
+}
+
+fn json_section(s: &Section, depth: usize, compact: bool, o: &mut String) {
+    let (inner, outer) = if compact {
+        (" ".to_string(), " ".to_string())
+    } else {
+        (format!("\n{}", "    ".repeat(depth + 1)), format!("\n{}", "    ".repeat(depth)))
+    };
+    o.push('{');
+    let mut first = true;
+    for (k, v) in &s.fields {
+        let t = match v {
+            Value::Text(t) => quote(t),
+            Value::Number(t) => t.clone(),
+            Value::Missing => continue,
+        };
+        if !first {
+            o.push(',');
+        }
+        first = false;
+        o.push_str(&format!("{}{}: {}", inner, quote(k), t));
+    }
+    for x in &s.subs {
+        if !first {
+            o.push(',');
+        }
+        first = false;
+        o.push_str(&format!("{}{}: ", inner, quote(x.name)));
+        json_section(x, depth + 1, compact, o);
+    }
+    o.push_str(&outer);
+    o.push('}');
+}

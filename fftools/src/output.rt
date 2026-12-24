@@ -1,0 +1,674 @@
+//! One output file: its encoders, how frames fit its rate, and the order in which packets are written.
+
+use avcodec::codec::{Encoder, EncoderConfig};
+use avcodec::registry::open_encoder;
+use avfilter::filter::{Args, Filter, Output};
+use avfilter::timing::Trim;
+use avformat::format::Muxer;
+use avformat::registry::FormatEntry;
+use avutil::dict::Dict;
+use avutil::error::{fail, Error, Result};
+use avutil::frame::{Frame, Packet, VideoFrame};
+use avutil::rational::{compare_ts, rescale, rescale_with, Rational, Rounding, NOPTS};
+use avutil::stream::{CodecId, MediaType, StreamInfo};
+use std::collections::VecDeque;
+
+pub const MICROS: Rational = Rational::new(1, 1_000_000);
+
+/// Filters that run on frames outside of any graph.
+pub struct Chain {
+    pub filters: Vec<Box<dyn Filter>>,
+    pub ready: bool,
+    pub ended: bool,
+}
+
+impl Chain {
+    pub fn new() -> Chain {
+        Chain { filters: Vec::new(), ready: false, ended: false }
+    }
+
+    /// Adds a filter that keeps only what is between two times, in microseconds.
+    pub fn window(&mut self, start: Option<i64>, length: Option<i64>) -> Result<()> {
+        if start.is_none() && length.is_none() {
+            return Ok(());
+        }
+        let mut a = Args { filter: "trim".to_string(), items: Vec::new() };
+        if let Some(s) = start {
+            a.items.push(("start".to_string(), format!("{}us", s)));
+        }
+        if let Some(l) = length {
+            a.items.push(("duration".to_string(), format!("{}us", l)));
+        }
+        self.filters.push(Box::new(Trim::new(&a)?));
+        Ok(())
+    }
+
+    pub fn setup(&mut self, info: &StreamInfo) -> Result<StreamInfo> {
+        let mut now = info.clone();
+        for f in &mut self.filters {
+            let made = f.setup(&[now.clone()])?;
+            now = made[0].clone();
+        }
+        self.ready = true;
+        Ok(now)
+    }
+
+    pub fn push(&mut self, frame: Frame) -> Result<Vec<Frame>> {
+        let mut now = vec![frame];
+        for f in &mut self.filters {
+            let mut out = Output::new();
+            for x in now {
+                f.push(0, x, &mut out)?;
+            }
+            now = out.frames.into_iter().map(|(_, x)| x).collect();
+            self.ended |= !out.ended.is_empty();
+        }
+        Ok(now)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    Copy(usize, usize),
+    Graph(usize, usize),
+}
+
+/// How the times of pictures are fitted to the output's rate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fit {
+    Passthrough,
+    Constant,
+    /// A constant rate that doesn't fill a gap at the start.
+    ConstantFromFirst,
+    Variable,
+}
+
+pub struct OutStream {
+    pub kind: MediaType,
+    pub origin: Origin,
+    pub codec: CodecId,
+    /// Everything but the format of the input.
+    pub config: Option<EncoderConfig>,
+    pub metadata: Dict,
+    pub is_default: bool,
+    pub tag: String,
+    pub rate: Option<Rational>,
+    pub aspect: Option<Rational>,
+    pub fit: Fit,
+    pub max_frames: u64,
+    pub trim: Chain,
+    encoder: Option<Box<dyn Encoder>>,
+    info: Option<StreamInfo>,
+    tb: Rational,
+    filter_tb: Rational,
+    next: i64,
+    last: Option<VideoFrame>,
+    repeats: [usize; 3],
+    pub frames: u64,
+    pub doubled: u64,
+    pub dropped: u64,
+    queue: VecDeque<Packet>,
+    pub done: bool,
+    pub bytes: u64,
+    pub packets: u64,
+    copy_begun: bool,
+    last_dts: i64,
+    /// The time up to which the stream reaches, in seconds.
+    pub reached: f64,
+}
+
+impl OutStream {
+    pub fn new(kind: MediaType, origin: Origin, codec: CodecId) -> OutStream {
+        OutStream {
+            kind,
+            origin,
+            codec,
+            config: None,
+            metadata: Dict::new(),
+            is_default: false,
+            tag: String::new(),
+            rate: None,
+            aspect: None,
+            fit: Fit::Variable,
+            max_frames: u64::MAX,
+            trim: Chain::new(),
+            encoder: None,
+            info: None,
+            tb: MICROS,
+            filter_tb: MICROS,
+            next: 0,
+            last: None,
+            repeats: [0; 3],
+            frames: 0,
+            doubled: 0,
+            dropped: 0,
+            queue: VecDeque::new(),
+            done: false,
+            bytes: 0,
+            packets: 0,
+            copy_begun: false,
+            last_dts: NOPTS,
+            reached: 0.0,
+        }
+    }
+}
+
+pub struct OutputFile {
+    pub url: String,
+    pub format: &'static FormatEntry,
+    pub muxer: Box<dyn Muxer>,
+    pub streams: Vec<OutStream>,
+    pub metadata: Dict,
+    pub started: bool,
+    /// Set when the header has been written, until someone has printed it.
+    pub fresh: bool,
+    pub infos: Vec<StreamInfo>,
+    pub start: Option<i64>,
+    pub length: Option<i64>,
+    pub limit: u64,
+    pub shortest: bool,
+    pub closed: bool,
+    pub keep_non_key: bool,
+    cut: f64,
+    shift: Option<i64>,
+}
+
+impl OutputFile {
+    pub fn new(url: &str, format: &'static FormatEntry, muxer: Box<dyn Muxer>) -> OutputFile {
+        OutputFile {
+            url: url.to_string(),
+            format,
+            muxer,
+            streams: Vec::new(),
+            metadata: Dict::new(),
+            started: false,
+            fresh: false,
+            infos: Vec::new(),
+            start: None,
+            length: None,
+            limit: u64::MAX,
+            shortest: false,
+            closed: false,
+            keep_non_key: false,
+            cut: f64::INFINITY,
+            shift: None,
+        }
+    }
+
+    pub fn all_done(&self) -> bool {
+        self.closed || self.streams.iter().all(|s| s.done)
+    }
+
+    /// Tells what a copied stream is, before its first packet.
+    pub fn set_copy(&mut self, s: usize, info: &StreamInfo) -> Result<()> {
+        let mut i = info.clone();
+        let o = &mut self.streams[s];
+        i.metadata = o.metadata.clone();
+        i.is_default = o.is_default;
+        i.tag = o.tag.clone();
+        if let Some(r) = o.rate {
+            i.frame_rate = r;
+        }
+        if let Some(a) = o.aspect {
+            i.sar = Rational::new(a.num * i.height as i64, a.den * i.width as i64).reduced();
+        }
+        o.tb = info.time_base;
+        o.info = Some(i);
+        self.begin()
+    }
+
+    /// Opens a stream's encoder for frames of a format.
+    pub fn open(&mut self, s: usize, format: &StreamInfo) -> Result<()> {
+        if self.streams[s].encoder.is_some() || self.streams[s].info.is_some() {
+            return Ok(());
+        }
+        let o = &mut self.streams[s];
+        let mut input = o.trim.setup(format)?;
+        o.filter_tb = input.time_base;
+        input.codec = o.codec;
+        input.tag = String::new();
+        input.extradata = Vec::new();
+        input.profile = String::new();
+        input.level = 0;
+        input.bit_rate = 0;
+        if o.kind == MediaType::Video {
+            let rate = match o.rate {
+                Some(r) => r,
+                None if input.frame_rate.is_valid() => input.frame_rate,
+                None => Rational::new(25, 1),
+            };
+            input.frame_rate = rate;
+            input.time_base = rate.inverse();
+            if let Some(a) = o.aspect {
+                input.sar = Rational::new(a.num * input.height as i64, a.den * input.width as i64).reduced();
+            }
+        } else {
+            input.time_base = Rational::new(1, input.sample_rate as i64);
+        }
+        o.tb = input.time_base;
+        let mut config = match o.config.take() {
+            Some(c) => c,
+            None => EncoderConfig::new(input.clone()),
+        };
+        config.input = input;
+        let e = match open_encoder(&config) {
+            Ok(e) => e,
+            Err(e) => return Err(e.context(&format!("Error while opening the encoder for output stream #{}", s))),
+        };
+        let mut info = e.info();
+        info.metadata = o.metadata.clone();
+        info.is_default = o.is_default;
+        if !o.tag.is_empty() {
+            info.tag = o.tag.clone();
+        }
+        o.encoder = Some(e);
+        o.info = Some(info);
+        self.begin()
+    }
+
+    /// Writes the header once every stream is known.
+    fn begin(&mut self) -> Result<()> {
+        if self.started {
+            return Ok(());
+        }
+        let mut infos = Vec::new();
+        for s in &self.streams {
+            match &s.info {
+                Some(i) => infos.push(i.clone()),
+                None => return Ok(()),
+            }
+        }
+        if let Err(e) = self.muxer.start(&mut infos, &self.metadata) {
+            return Err(e.context(&format!("Could not write header for '{}'", self.url)));
+        }
+        self.infos = infos;
+        self.started = true;
+        self.fresh = true;
+        for (i, s) in self.streams.iter_mut().enumerate() {
+            let to = self.infos[i].time_base;
+            for p in &mut s.queue {
+                retime(p, s.tb, to);
+            }
+        }
+        Ok(())
+    }
+
+    /// Takes a frame that a graph made. Its times are in the graph's time base.
+    pub fn frame(&mut self, s: usize, frame: Frame) -> Result<()> {
+        if self.streams[s].done {
+            return Ok(());
+        }
+        let frames = self.streams[s].trim.push(frame)?;
+        for f in frames {
+            if self.streams[s].done {
+                break;
+            }
+            match f {
+                Frame::Video(v) => self.picture(s, Some(v))?,
+                Frame::Audio(mut a) => {
+                    let shift = match self.start {
+                        Some(us) => rescale(us, MICROS, self.streams[s].tb),
+                        None => 0,
+                    };
+                    let o = &mut self.streams[s];
+                    a.pts = if a.pts == NOPTS { o.next } else { a.pts - shift };
+                    o.next = a.pts + a.count() as i64;
+                    o.frames += 1;
+                    let last = o.frames >= o.max_frames;
+                    self.encode(s, &Frame::Audio(a))?;
+                    if last {
+                        self.end_stream(s)?;
+                    }
+                }
+            }
+        }
+        if self.streams[s].trim.ended {
+            self.end_stream(s)?;
+        }
+        Ok(())
+    }
+
+    /// Decides how often a picture is written, by where it falls in the output's rate.
+    fn picture(&mut self, s: usize, v: Option<VideoFrame>) -> Result<()> {
+        let start = self.start.unwrap_or(0);
+        let o = &mut self.streams[s];
+        let mut again = 0usize;
+        let mut count = 1usize;
+        let mut length = 1i64;
+        if let Some(v) = &v {
+            // Times with some bits below one frame.
+            let mut bits = 29 - (63 - o.tb.den.leading_zeros() as i32);
+            bits = if bits < 0 { 0 } else if bits > 16 { 16 } else { bits };
+            let fine = Rational::new(o.tb.num, o.tb.den << bits);
+            let mut at = (rescale(v.pts, o.filter_tb, fine) - rescale(start, MICROS, fine)) as f64 / (1i64 << bits) as f64;
+            if at != at.round() {
+                at += if at < 0.0 { -1.0 } else { 1.0 } / (1i64 << 17) as f64;
+            }
+            let mut duration = 1.0;
+            if v.duration > 0 {
+                let d = (v.duration as f64 * o.filter_tb.to_f64() / o.tb.to_f64()).round();
+                if d > 0.0 {
+                    duration = d;
+                }
+            }
+            let mut early = at - o.next as f64;
+            let mut end = early + duration;
+            if early < 0.0 && end > 0.0 && o.fit != Fit::Passthrough {
+                at = o.next as f64;
+                duration += early;
+                early = 0.0;
+            }
+            if o.fit == Fit::ConstantFromFirst && o.frames == 0 && early >= 0.5 {
+                end = duration;
+                early = 0.0;
+                o.next = round_even(at);
+            }
+            match o.fit {
+                Fit::Constant | Fit::ConstantFromFirst => {
+                    if end < -1.1 {
+                        count = 0;
+                    } else if end > 1.1 {
+                        count = round_even(end) as usize;
+                        if early > 1.1 {
+                            again = round_even(early - 0.6) as usize;
+                        }
+                    }
+                }
+                Fit::Variable => {
+                    if end <= -0.6 {
+                        count = 0;
+                    } else if end > 0.6 {
+                        o.next = round_even(at);
+                    }
+                    length = duration as i64;
+                }
+                Fit::Passthrough => {
+                    o.next = round_even(at);
+                    length = duration as i64;
+                }
+            }
+        } else {
+            // At the end, the last picture is held as long as pictures usually were.
+            let mut h = o.repeats;
+            h.sort_unstable();
+            count = h[1];
+            again = count;
+        }
+        o.repeats = [again, o.repeats[0], o.repeats[1]];
+        if count == 0 && v.is_some() {
+            o.dropped += 1;
+        }
+        if count > 1 {
+            o.doubled += count as u64 - 1;
+        }
+        for i in 0..count {
+            let o = &mut self.streams[s];
+            let mut f = if i < again && o.last.is_some() {
+                match &o.last {
+                    Some(l) => l.clone(),
+                    None => return Ok(()),
+                }
+            } else {
+                match &v {
+                    Some(v) => v.clone(),
+                    None => return Ok(()),
+                }
+            };
+            f.pts = o.next;
+            f.duration = if length > 0 { length } else { 1 };
+            o.next += 1;
+            o.frames += 1;
+            let last = o.frames >= o.max_frames;
+            self.encode(s, &Frame::Video(f))?;
+            if last {
+                self.streams[s].last = None;
+                self.streams[s].repeats = [0; 3];
+                return self.end_stream(s);
+            }
+        }
+        if v.is_some() {
+            self.streams[s].last = v;
+        }
+        Ok(())
+    }
+
+    fn encode(&mut self, s: usize, frame: &Frame) -> Result<()> {
+        let mut packets = Vec::new();
+        if let Some(e) = &mut self.streams[s].encoder {
+            e.encode(frame, &mut packets)?;
+        }
+        for p in packets {
+            self.queue(s, p)?;
+        }
+        Ok(())
+    }
+
+    /// Takes a packet whose times are in the stream's own time base.
+    fn queue(&mut self, s: usize, mut p: Packet) -> Result<()> {
+        p.stream = s;
+        if p.dts == NOPTS {
+            p.dts = p.pts;
+        }
+        let o = &mut self.streams[s];
+        if p.pts != NOPTS {
+            let end = (p.pts + p.duration) as f64 * o.tb.to_f64();
+            o.reached = if end > o.reached { end } else { o.reached };
+        }
+        if self.started {
+            retime(&mut p, o.tb, self.infos[s].time_base);
+        }
+        o.queue.push_back(p);
+        self.drain(false)
+    }
+
+    /// Writes packets in the order of their times, as long as no earlier one can still come.
+    fn drain(&mut self, all: bool) -> Result<()> {
+        if !self.started {
+            return Ok(());
+        }
+        loop {
+            let mut best = usize::MAX;
+            for i in 0..self.streams.len() {
+                match self.streams[i].queue.front() {
+                    Some(p) => {
+                        if best == usize::MAX {
+                            best = i;
+                        } else if let Some(q) = self.streams[best].queue.front() {
+                            if compare_ts(p.dts, self.infos[i].time_base, q.dts, self.infos[best].time_base) < 0 {
+                                best = i;
+                            }
+                        }
+                    }
+                    None => {
+                        if !all && !self.streams[i].done {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+            if best == usize::MAX {
+                return Ok(());
+            }
+            if let Some(p) = self.streams[best].queue.pop_front() {
+                self.write(best, p)?;
+            }
+        }
+    }
+
+    fn write(&mut self, s: usize, mut p: Packet) -> Result<()> {
+        let tb = self.infos[s].time_base;
+        if p.dts != NOPTS && p.dts as f64 * tb.to_f64() >= self.cut {
+            return Ok(());
+        }
+        // Formats that can't have times below zero get everything moved.
+        if self.shift.is_none() {
+            let negative = match self.format.name {
+                "matroska" | "avi" | "flac" | "gif" => true,
+                _ => false,
+            };
+            self.shift = Some(if negative && p.dts != NOPTS && p.dts < 0 { -rescale_with(p.dts, tb, MICROS, Rounding::Down) } else { 0 });
+        }
+        if let Some(us) = self.shift {
+            if us != 0 {
+                let d = rescale(us, MICROS, tb);
+                p.dts = if p.dts == NOPTS { NOPTS } else { p.dts + d };
+                p.pts = if p.pts == NOPTS { NOPTS } else { p.pts + d };
+            }
+        }
+        let o = &mut self.streams[s];
+        if p.dts != NOPTS && o.last_dts != NOPTS && self.format.name != "image2" {
+            // Muxers need times that grow.
+            let least = if self.format.name == "mp4" || self.format.name == "avi" { o.last_dts + 1 } else { o.last_dts };
+            if p.dts < least {
+                p.dts = least;
+                if p.pts != NOPTS && p.pts < least {
+                    p.pts = least;
+                }
+            }
+        }
+        o.last_dts = p.dts;
+        o.bytes += p.bytes.len() as u64;
+        o.packets += 1;
+        if let Err(e) = self.muxer.put(&p) {
+            return Err(e.context(&format!("Error writing to '{}'", self.url)));
+        }
+        if self.muxer.size() >= self.limit {
+            for s in &mut self.streams {
+                s.done = true;
+                s.queue.clear();
+            }
+        }
+        Ok(())
+    }
+
+    /// Takes a packet of a stream that is copied.
+    pub fn copy(&mut self, s: usize, packet: &Packet, estimate: i64) -> Result<()> {
+        let o = &mut self.streams[s];
+        if o.done {
+            return Ok(());
+        }
+        let us = rescale(estimate, o.tb, MICROS);
+        let start = self.start.unwrap_or(0);
+        if !o.copy_begun {
+            if !packet.key && !self.keep_non_key {
+                return Ok(());
+            }
+            if self.start.is_some() && us < start {
+                return Ok(());
+            }
+            o.copy_begun = true;
+        }
+        if let Some(l) = self.length {
+            if us >= start + l {
+                return self.end_stream(s);
+            }
+        }
+        let mut p = packet.clone();
+        let shift = rescale(start, MICROS, o.tb);
+        p.pts = if p.pts == NOPTS { NOPTS } else { p.pts - shift };
+        p.dts = if p.dts == NOPTS { estimate } else { p.dts } - shift;
+        o.frames += 1;
+        let last = o.frames >= o.max_frames;
+        self.queue(s, p)?;
+        if last {
+            self.end_stream(s)?;
+        }
+        Ok(())
+    }
+
+    /// Says that a stream gets nothing more.
+    pub fn end_stream(&mut self, s: usize) -> Result<()> {
+        if self.streams[s].done {
+            return Ok(());
+        }
+        if self.streams[s].kind == MediaType::Video && self.streams[s].encoder.is_some() {
+            // This may come back here through a limit on frames.
+            self.picture(s, None)?;
+            if self.streams[s].done {
+                return Ok(());
+            }
+        }
+        self.streams[s].done = true;
+        let mut packets = Vec::new();
+        if let Some(e) = &mut self.streams[s].encoder {
+            e.flush(&mut packets)?;
+        }
+        for p in packets {
+            self.queue(s, p)?;
+        }
+        if self.shortest {
+            let t = self.streams[s].reached;
+            self.cut = if t < self.cut { t } else { self.cut };
+            for i in 0..self.streams.len() {
+                if !self.streams[i].done && self.streams[i].reached >= self.cut {
+                    self.end_stream(i)?;
+                }
+            }
+        }
+        self.drain(false)
+    }
+
+    /// With `shortest`, whether a stream has reached the end of the one that ended first.
+    pub fn trim_shortest(&mut self) -> Result<()> {
+        if self.cut.is_finite() {
+            for i in 0..self.streams.len() {
+                if !self.streams[i].done && self.streams[i].reached >= self.cut {
+                    self.end_stream(i)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes what is left, and finishes the file.
+    pub fn close(&mut self) -> Result<()> {
+        if self.closed {
+            return Ok(());
+        }
+        for s in 0..self.streams.len() {
+            self.end_stream(s)?;
+        }
+        self.closed = true;
+        if !self.started {
+            return fail(format!("Output file #{} does not contain any stream or has no data", self.url));
+        }
+        self.drain(true)?;
+        let mut infos = self.infos.clone();
+        for (i, s) in self.streams.iter().enumerate() {
+            if let Some(e) = &s.encoder {
+                infos[i].extradata = e.info().extradata;
+            }
+            infos[i].frames = s.packets as i64;
+        }
+        match self.muxer.end(&infos) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let e: Error = e;
+                Err(e.context(&format!("Error writing trailer of '{}'", self.url)))
+            }
+        }
+    }
+
+    /// The time that the output reaches, in seconds.
+    pub fn reached(&self) -> f64 {
+        let mut t = 0.0;
+        for s in &self.streams {
+            t = if s.reached > t { s.reached } else { t };
+        }
+        t
+    }
+}
+
+fn round_even(v: f64) -> i64 {
+    avutil::samplefmt::round_even(v) as i64
+}
+
+fn retime(p: &mut Packet, from: Rational, to: Rational) {
+    if p.pts != NOPTS {
+        p.pts = rescale(p.pts, from, to);
+    }
+    if p.dts != NOPTS {
+        p.dts = rescale(p.dts, from, to);
+    }
+    p.duration = rescale(p.duration, from, to);
+}

@@ -1,0 +1,18 @@
+//! Codecs: how sound and pictures are coded, and how they are recovered.
+
+#![dialect(Rust)]
+
+pub mod adpcm;
+pub mod codec;
+pub mod dct;
+pub mod deflate;
+pub mod flac;
+pub mod gif;
+pub mod huffman;
+pub mod image;
+pub mod jpeg;
+pub mod nal;
+pub mod pcm;
+pub mod png;
+pub mod raw;
+pub mod registry;

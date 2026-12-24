@@ -1,0 +1,294 @@
+//! Buffered input and output, with seeking, and `-` for the standard streams.
+
+use crate::error::{err, fail, Error, Result};
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom, Write};
+
+const CHUNK: usize = 1 << 16;
+
+/// A file that is read through a window, or bytes in memory.
+pub struct Source {
+    file: Option<File>,
+    window: Vec<u8>,
+    window_at: u64,
+    pos: u64,
+    len: u64,
+}
+
+fn file_name(url: &str) -> &str {
+    if url.starts_with("file:") {
+        &url[5..]
+    } else {
+        url
+    }
+}
+
+pub fn is_stdin(url: &str) -> bool {
+    url == "-" || url == "pipe:" || url == "pipe:0"
+}
+
+pub fn is_stdout(url: &str) -> bool {
+    url == "-" || url == "pipe:" || url == "pipe:1"
+}
+
+impl Source {
+    pub fn open(url: &str) -> Result<Source> {
+        if is_stdin(url) {
+            let mut all = Vec::new();
+            std::io::stdin().read_to_end(&mut all)?;
+            return Ok(Source::from_bytes(all));
+        }
+        let name = file_name(url);
+        let mut file = match File::open(name) {
+            Ok(f) => f,
+            Err(e) => return fail(format!("{}: {}", name, e)),
+        };
+        let len = file.seek(SeekFrom::End(0))?;
+        file.seek(SeekFrom::Start(0))?;
+        Ok(Source { file: Some(file), window: Vec::new(), window_at: 0, pos: 0, len })
+    }
+
+    pub fn from_bytes(bytes: Vec<u8>) -> Source {
+        let len = bytes.len() as u64;
+        Source { file: None, window: bytes, window_at: 0, pos: 0, len }
+    }
+
+    pub fn len(&self) -> u64 {
+        self.len
+    }
+
+    pub fn pos(&self) -> u64 {
+        self.pos
+    }
+
+    pub fn left(&self) -> u64 {
+        if self.pos >= self.len {
+            0
+        } else {
+            self.len - self.pos
+        }
+    }
+
+    pub fn at_end(&self) -> bool {
+        self.pos >= self.len
+    }
+
+    pub fn seek(&mut self, pos: u64) {
+        self.pos = pos;
+    }
+
+    pub fn skip(&mut self, n: u64) {
+        self.pos = self.pos.saturating_add(n);
+    }
+
+    /// Makes the window hold `n` bytes from the current place, or as many as there are.
+    fn fill(&mut self, n: usize) -> Result<usize> {
+        let left = self.left();
+        let want = if (n as u64) < left { n } else { left as usize };
+        let end = self.window_at + self.window.len() as u64;
+        if self.pos >= self.window_at && self.pos + want as u64 <= end {
+            return Ok(want);
+        }
+        let file = match &mut self.file {
+            Some(f) => f,
+            None => return err("read outside the input"),
+        };
+        let mut load = if want > CHUNK { want } else { CHUNK };
+        if load as u64 > left {
+            load = left as usize;
+        }
+        // What the window has already is kept, since most reads go forward.
+        let mut kept = Vec::new();
+        if self.pos >= self.window_at && self.pos < end {
+            kept = self.window[(self.pos - self.window_at) as usize..].to_vec();
+        }
+        let have = kept.len();
+        kept.resize(load, 0);
+        file.seek(SeekFrom::Start(self.pos + have as u64))?;
+        file.read_exact(&mut kept[have..])?;
+        self.window = kept;
+        self.window_at = self.pos;
+        Ok(want)
+    }
+
+    /// Reads `n` bytes, or fails if there are fewer.
+    pub fn read(&mut self, n: usize) -> Result<Vec<u8>> {
+        if n as u64 > self.left() {
+            return err("unexpected end of file");
+        }
+        self.read_up_to(n)
+    }
+
+    pub fn read_up_to(&mut self, n: usize) -> Result<Vec<u8>> {
+        let got = self.fill(n)?;
+        let at = (self.pos - self.window_at) as usize;
+        let v = if got == 0 { Vec::new() } else { self.window[at..at + got].to_vec() };
+        self.pos += got as u64;
+        Ok(v)
+    }
+
+    pub fn peek(&mut self, n: usize) -> Result<Vec<u8>> {
+        let pos = self.pos;
+        let v = self.read_up_to(n)?;
+        self.pos = pos;
+        Ok(v)
+    }
+
+    pub fn read_all(&mut self) -> Result<Vec<u8>> {
+        let n = self.left() as usize;
+        self.read(n)
+    }
+
+    pub fn u8(&mut self) -> Result<u32> {
+        if self.at_end() {
+            return err("unexpected end of file");
+        }
+        self.fill(1)?;
+        let v = self.window[(self.pos - self.window_at) as usize] as u32;
+        self.pos += 1;
+        Ok(v)
+    }
+
+    pub fn be16(&mut self) -> Result<u32> {
+        let a = self.u8()?;
+        let b = self.u8()?;
+        Ok(a << 8 | b)
+    }
+
+    pub fn be24(&mut self) -> Result<u32> {
+        let a = self.be16()?;
+        let b = self.u8()?;
+        Ok(a << 8 | b)
+    }
+
+    pub fn be32(&mut self) -> Result<u32> {
+        let a = self.be16()?;
+        let b = self.be16()?;
+        Ok(a << 16 | b)
+    }
+
+    pub fn be64(&mut self) -> Result<u64> {
+        let a = self.be32()? as u64;
+        let b = self.be32()? as u64;
+        Ok(a << 32 | b)
+    }
+
+    pub fn le16(&mut self) -> Result<u32> {
+        let a = self.u8()?;
+        let b = self.u8()?;
+        Ok(b << 8 | a)
+    }
+
+    pub fn le32(&mut self) -> Result<u32> {
+        let a = self.le16()?;
+        let b = self.le16()?;
+        Ok(b << 16 | a)
+    }
+}
+
+/// A file or the standard output. What is written can be changed later, if the output can seek.
+pub struct Sink {
+    file: Option<File>,
+    pending: Vec<u8>,
+    pending_at: u64,
+    hold: bool,
+}
+
+const FLUSH_AT: usize = 1 << 20;
+
+impl Sink {
+    pub fn create(url: &str) -> Result<Sink> {
+        if is_stdout(url) {
+            return Ok(Sink { file: None, pending: Vec::new(), pending_at: 0, hold: false });
+        }
+        let name = file_name(url);
+        let file = match File::create(name) {
+            Ok(f) => f,
+            Err(e) => return fail(format!("{}: {}", name, e)),
+        };
+        Ok(Sink { file: Some(file), pending: Vec::new(), pending_at: 0, hold: false })
+    }
+
+    pub fn can_seek(&self) -> bool {
+        self.file.is_some() || self.hold
+    }
+
+    /// Keeps the whole output in memory until the end, so that any of it can change.
+    pub fn hold(&mut self) {
+        self.hold = true;
+    }
+
+    pub fn pos(&self) -> u64 {
+        self.pending_at + self.pending.len() as u64
+    }
+
+    pub fn write(&mut self, bytes: &[u8]) -> Result<()> {
+        self.pending.extend_from_slice(bytes);
+        if self.pending.len() >= FLUSH_AT && !self.hold {
+            self.flush()?;
+        }
+        Ok(())
+    }
+
+    pub fn flush(&mut self) -> Result<()> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        match &mut self.file {
+            Some(f) => {
+                f.write_all(&self.pending)?;
+            }
+            None => {
+                let mut o = std::io::stdout();
+                o.write_all(&self.pending)?;
+                o.flush()?;
+            }
+        }
+        self.pending_at += self.pending.len() as u64;
+        self.pending.clear();
+        Ok(())
+    }
+
+    /// Replaces bytes that were written before.
+    pub fn patch(&mut self, at: u64, bytes: &[u8]) -> Result<()> {
+        if at >= self.pending_at {
+            let start = (at - self.pending_at) as usize;
+            if start + bytes.len() > self.pending.len() {
+                return err("patch outside the output");
+            }
+            for i in 0..bytes.len() {
+                self.pending[start + i] = bytes[i];
+            }
+            return Ok(());
+        }
+        self.flush()?;
+        let end = self.pending_at;
+        match &mut self.file {
+            Some(f) => {
+                f.seek(SeekFrom::Start(at))?;
+                f.write_all(bytes)?;
+                f.seek(SeekFrom::Start(end))?;
+                Ok(())
+            }
+            None => err("the output can't seek"),
+        }
+    }
+
+    /// Puts bytes before everything else. This needs `hold`.
+    pub fn insert(&mut self, at: u64, bytes: &[u8]) -> Result<()> {
+        if self.pending_at != 0 || at as usize > self.pending.len() {
+            return Err(Error::new("insert into output that was already written"));
+        }
+        let at = at as usize;
+        let mut all = Vec::with_capacity(self.pending.len() + bytes.len());
+        all.extend_from_slice(&self.pending[..at]);
+        all.extend_from_slice(bytes);
+        all.extend_from_slice(&self.pending[at..]);
+        self.pending = all;
+        Ok(())
+    }
+
+    pub fn finish(&mut self) -> Result<()> {
+        self.flush()
+    }
+}

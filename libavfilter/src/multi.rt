@@ -1,0 +1,960 @@
+//! Filters that put several pictures together: overlay, stacks, blend and alpha.
+
+use crate::filter::{single_planes, Accept, Args, Filter, Output};
+use crate::geometry::{fill, paste, plane_shape, seconds};
+use crate::sync::Sync;
+use avutil::error::{fail, Result};
+use avutil::eval::{Expr, Lookup};
+use avutil::frame::{Frame, Plane, VideoFrame};
+use avutil::pixfmt::PixFmt;
+use avutil::rational::{Rational, NOPTS};
+use avutil::stream::StreamInfo;
+
+#[inline]
+fn div255(x: u32) -> u32 {
+    ((x + 128) * 257) >> 16
+}
+
+pub struct Overlay {
+    x: String,
+    y: String,
+    at: Option<(Expr, Expr)>,
+    enable: Option<Expr>,
+    once: bool,
+    fixed: Option<(f64, f64)>,
+    format: String,
+    sync: Sync,
+    tb: Rational,
+    n: f64,
+}
+
+const OVERLAY_NAMES: [&str; 15] = [
+    "main_w", "W", "main_h", "H", "overlay_w", "w", "overlay_h", "h", "hsub", "vsub", "x", "y", "n", "pos", "t",
+];
+
+impl Overlay {
+    pub fn new(a: &Args) -> Result<Overlay> {
+        let mut sync = Sync::new(&[true, false]);
+        sync.shortest = a.flag(&["shortest"], false)?;
+        sync.repeat = a.flag(&["repeatlast"], true)?;
+        let action = a.text(&["eof_action"], "repeat");
+        if action == "endall" || action == "1" {
+            sync.shortest = true;
+        }
+        if action == "pass" || action == "2" {
+            sync.repeat = false;
+        }
+        Ok(Overlay {
+            x: a.text(&["x"], "0"),
+            y: a.text(&["y"], "0"),
+            at: None,
+            enable: match a.get(&["enable"]) {
+                Some(e) => Some(Expr::parse(e, &crate::graph::ENABLE_NAMES)?),
+                None => None,
+            },
+            once: a.text(&["eval"], "frame") == "init",
+            fixed: None,
+            format: a.text(&["format"], "yuv420"),
+            sync,
+            tb: Rational::new(1, 1),
+            n: 0.0,
+        })
+    }
+
+    fn give(&mut self, out: &mut Output) {
+        while let Some(t) = self.sync.next() {
+            let mut frames = t.frames;
+            let over = frames.pop().unwrap_or(None);
+            let mut main = match frames.pop() {
+                Some(Some(m)) => m,
+                _ => continue,
+            };
+            main.pts = t.pts;
+            let time = seconds(t.pts, self.tb);
+            let mut on = true;
+            if let Some(e) = &mut self.enable {
+                on = e.eval(&[time, self.n, f64::NAN, main.width as f64, main.height as f64]) != 0.0;
+            }
+            if let (Some(o), Some((ex, ey)), true) = (&over, &mut self.at, on) {
+                let (sx, sy) = main.fmt.chroma_shift();
+                let mut v = [
+                    main.width as f64, main.width as f64, main.height as f64, main.height as f64, o.width as f64,
+                    o.width as f64, o.height as f64, o.height as f64, (1u32 << sx) as f64, (1u32 << sy) as f64, f64::NAN,
+                    f64::NAN, self.n, f64::NAN, time,
+                ];
+                let (x, y) = match self.fixed {
+                    Some(p) => p,
+                    None => {
+                        v[10] = ex.eval(&v);
+                        v[11] = ey.eval(&v);
+                        v[10] = ex.eval(&v);
+                        (v[10], v[11])
+                    }
+                };
+                if self.once {
+                    self.fixed = Some((x, y));
+                }
+                if !x.is_nan() && !y.is_nan() {
+                    draw_over(&mut main, o, x as i64 >> sx << sx, y as i64 >> sy << sy);
+                }
+            }
+            self.n += 1.0;
+            out.send(Frame::Video(main));
+        }
+        if self.sync.over {
+            out.end(0);
+        }
+    }
+}
+
+/// Mixes one picture onto another at a place that may be partly outside.
+pub fn draw_over(main: &mut VideoFrame, o: &VideoFrame, x: i64, y: i64) {
+    if main.fmt.is_rgb() && main.fmt != PixFmt::Gbrp {
+        return draw_over_rgb(main, o, x, y);
+    }
+    let alpha: Option<&Plane> = if o.fmt == PixFmt::Yuva420p { Some(&o.planes[3]) } else { None };
+    let (hs, vs) = main.fmt.chroma_shift();
+    let keeps_alpha = main.fmt == PixFmt::Yuva420p;
+    // How much of the color underneath still shows, when what is underneath may be clear.
+    let under: Option<Plane> = if keeps_alpha { Some(main.planes[3].clone()) } else { None };
+    for p in 0..3 {
+        let (sx, sy) = if p == 0 { (0, 0) } else { (hs, vs) };
+        let (px, py) = (x >> sx, y >> sy);
+        let from = &o.planes[p];
+        let to = &mut main.planes[p];
+        let (w, h) = (to.width as i64, to.height as i64);
+        let y0 = if py < 0 { -py } else { 0 };
+        let x0 = if px < 0 { -px } else { 0 };
+        let y1 = if from.height as i64 + py > h { h - py } else { from.height as i64 };
+        let x1 = if from.width as i64 + px > w { w - px } else { from.width as i64 };
+        if x0 >= x1 {
+            continue;
+        }
+        let mut j = y0;
+        while j < y1 {
+            let row = from.row(j as usize);
+            let at = (py + j) as usize;
+            match alpha {
+                None => {
+                    let dst = to.row_mut(at);
+                    dst[(px + x0) as usize..(px + x1) as usize].copy_from_slice(&row[x0 as usize..x1 as usize]);
+                }
+                Some(a) => {
+                    let ay = (j << sy) as usize;
+                    let top = a.row(ay);
+                    let more_v = sy > 0 && j + 1 < from.height as i64 && ay + 1 < a.height;
+                    let low = if more_v { a.row(ay + 1) } else { top };
+                    let dst = to.row_mut(at);
+                    for i in x0..x1 {
+                        let k = (i << sx) as usize;
+                        let mut al = top[k] as u32;
+                        if sx > 0 || sy > 0 {
+                            let more_h = sx > 0 && i + 1 < from.width as i64 && k + 1 < top.len();
+                            if more_h && more_v {
+                                al = (al + low[k] as u32 + top[k + 1] as u32 + low[k + 1] as u32) >> 2;
+                            } else {
+                                let ah = if more_h { (al + top[k + 1] as u32) >> 1 } else { al };
+                                let av = if more_v { (al + low[k] as u32) >> 1 } else { al };
+                                al = (ah + av) >> 1;
+                            }
+                        }
+                        if let Some(u) = &under {
+                            let m = u.at(((px + i) << sx) as usize, ((py + j) << sy) as usize) as u32;
+                            if al != 0 && al != 255 {
+                                // The weight that the top has over what is underneath.
+                                al = 255 * 255 * al / (255 * (al + m) - al * m);
+                            }
+                        }
+                        let d = &mut dst[(px + i) as usize];
+                        *d = div255(*d as u32 * (255 - al) + row[i as usize] as u32 * al) as u8;
+                    }
+                }
+            }
+            j += 1;
+        }
+    }
+    if keeps_alpha {
+        let to = &mut main.planes[3];
+        for j in 0..o.height as i64 {
+            for i in 0..o.width as i64 {
+                let (tx, ty) = (x + i, y + j);
+                if tx < 0 || ty < 0 || tx >= to.width as i64 || ty >= to.height as i64 {
+                    continue;
+                }
+                let a = match alpha {
+                    Some(a) => a.at(i as usize, j as usize) as u32,
+                    None => 255,
+                };
+                let d = to.at(tx as usize, ty as usize) as u32;
+                to.set(tx as usize, ty as usize, (d + div255((255 - d) * a)) as u8);
+            }
+        }
+    }
+}
+
+fn draw_over_rgb(main: &mut VideoFrame, o: &VideoFrame, x: i64, y: i64) {
+    let (mo, oo) = match (swscale::pack::rgb_order(main.fmt), swscale::pack::rgb_order(o.fmt)) {
+        (Some(a), Some(b)) => (a, b),
+        _ => return,
+    };
+    let (ms, os) = (main.fmt.pixel_bytes(), o.fmt.pixel_bytes());
+    let (ma, oa) = (main.fmt.has_alpha(), o.fmt.has_alpha());
+    for j in 0..o.height as i64 {
+        let ty = y + j;
+        if ty < 0 || ty >= main.height as i64 {
+            continue;
+        }
+        let from = o.planes[0].row(j as usize);
+        let width = main.width as i64;
+        let to = main.planes[0].row_mut(ty as usize);
+        for i in 0..o.width as i64 {
+            let tx = x + i;
+            if tx < 0 || tx >= width {
+                continue;
+            }
+            let (f, t) = (i as usize * os, tx as usize * ms);
+            let mut a = if oa { from[f + oo[3]] as u32 } else { 255 };
+            let real = a;
+            if ma && a != 0 && a != 255 {
+                let m = to[t + mo[3]] as u32;
+                a = 255 * 255 * a / (255 * (a + m) - a * m);
+            }
+            for k in 0..3 {
+                let d = to[t + mo[k]] as u32;
+                to[t + mo[k]] = div255(d * (255 - a) + from[f + oo[k]] as u32 * a) as u8;
+            }
+            if ma {
+                let d = to[t + mo[3]] as u32;
+                to[t + mo[3]] = (d + div255((255 - d) * real)) as u8;
+            }
+        }
+    }
+}
+
+impl Filter for Overlay {
+    fn inputs(&self) -> usize {
+        2
+    }
+
+    fn accept(&self, pad: usize, input: &StreamInfo) -> Accept {
+        let rgb = self.format == "rgb" || self.format == "auto" && pad == 0 && input.pix_fmt.is_rgb();
+        if self.format == "rgb" || rgb {
+            return if pad == 0 {
+                Accept::pixels(&[PixFmt::Rgb24, PixFmt::Rgba, PixFmt::Bgra, PixFmt::Bgr24])
+            } else {
+                Accept::pixels(&[PixFmt::Rgba, PixFmt::Bgra])
+            };
+        }
+        if pad == 0 {
+            Accept::pixels(&[PixFmt::Yuv420p, PixFmt::Yuvj420p, PixFmt::Yuva420p])
+        } else {
+            Accept::pixels(&[PixFmt::Yuva420p])
+        }
+    }
+
+    fn setup(&mut self, inputs: &[StreamInfo]) -> Result<Vec<StreamInfo>> {
+        self.sync.set_time_base(0, inputs[0].time_base);
+        self.sync.set_time_base(1, inputs[1].time_base);
+        self.tb = inputs[0].time_base;
+        self.at = Some((Expr::parse(&self.x, &OVERLAY_NAMES)?, Expr::parse(&self.y, &OVERLAY_NAMES)?));
+        Ok(vec![inputs[0].clone()])
+    }
+
+    fn push(&mut self, pad: usize, frame: Frame, out: &mut Output) -> Result<()> {
+        if let Frame::Video(v) = frame {
+            self.sync.push(pad, v);
+            self.give(out);
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, pad: usize, out: &mut Output) -> Result<()> {
+        self.sync.end(pad);
+        self.give(out);
+        Ok(())
+    }
+}
+
+/// Puts pictures side by side, on top of each other, or at given places.
+pub struct Stack {
+    count: usize,
+    /// 0 for a row, 1 for a column, 2 for a layout.
+    way: u32,
+    layout: String,
+    places: Vec<(usize, usize)>,
+    size: (usize, usize),
+    fill: Option<[u8; 4]>,
+    sync: Sync,
+}
+
+impl Stack {
+    pub fn new(a: &Args, way: u32) -> Result<Stack> {
+        let n = a.integer(&["inputs"], 2)?;
+        if n < 2 || n > 1000 {
+            return fail(format!("{}: invalid number of inputs {}", a.filter, n));
+        }
+        let mut layout = a.text(&["layout"], "");
+        if let Some(g) = a.get(&["grid"]) {
+            let (c, r) = avutil::text::parse_size(g)?;
+            let mut parts = Vec::new();
+            for y in 0..r {
+                for x in 0..c {
+                    let mut px = "0".to_string();
+                    for k in 0..x {
+                        px = if k == 0 { "w0".to_string() } else { format!("{}+w{}", px, k) };
+                    }
+                    let mut py = "0".to_string();
+                    for k in 0..y {
+                        py = if k == 0 { "h0".to_string() } else { format!("{}+h{}", py, k * c) };
+                    }
+                    parts.push(format!("{}_{}", px, py));
+                }
+            }
+            layout = parts.join("|");
+        }
+        if way == 2 && layout.is_empty() {
+            if n != 2 {
+                return fail("xstack: a layout is needed".to_string());
+            }
+            layout = "0_0|w0_0".to_string();
+        }
+        let mut sync = Sync::new(&vec![true; n as usize]);
+        sync.shortest = a.flag(&["shortest"], false)?;
+        let fill = match a.get(&["fill"]) {
+            Some("none") | None => None,
+            Some(_) => Some(a.color(&["fill"], "black")?),
+        };
+        Ok(Stack { count: n as usize, way, layout, places: Vec::new(), size: (0, 0), fill, sync })
+    }
+
+    fn give(&mut self, out: &mut Output) {
+        while let Some(t) = self.sync.next() {
+            let mut o: Option<VideoFrame> = None;
+            for (i, f) in t.frames.iter().enumerate() {
+                if let Some(f) = f {
+                    let c = match &mut o {
+                        Some(c) => c,
+                        None => {
+                            let mut c = f.like(self.size.0, self.size.1, f.fmt);
+                            c.pts = t.pts;
+                            if self.way == 2 {
+                                fill(&mut c, self.fill.unwrap_or([0, 0, 0, 255]));
+                            }
+                            o.insert(c)
+                        }
+                    };
+                    paste(c, f, self.places[i].0, self.places[i].1);
+                }
+            }
+            if let Some(o) = o {
+                out.send(Frame::Video(o));
+            }
+        }
+        if self.sync.over {
+            out.end(0);
+        }
+    }
+}
+
+impl Filter for Stack {
+    fn inputs(&self) -> usize {
+        self.count
+    }
+
+    fn accept(&self, _pad: usize, input: &StreamInfo) -> Accept {
+        let mut a = crate::geometry::whole_bytes();
+        a.pixels.retain(|f| *f != PixFmt::Pal8);
+        if self.places.len() == self.count {
+            a.pixels = vec![input.pix_fmt];
+        }
+        a
+    }
+
+    fn setup(&mut self, inputs: &[StreamInfo]) -> Result<Vec<StreamInfo>> {
+        let mut o = inputs[0].clone();
+        self.places.clear();
+        let (mut w, mut h) = (0usize, 0usize);
+        if self.way == 2 {
+            for part in self.layout.split('|') {
+                let mut at = [0usize; 2];
+                for (k, half) in part.split('_').enumerate() {
+                    if k > 1 {
+                        return fail(format!("bad layout '{}'", part));
+                    }
+                    for term in half.split('+') {
+                        let first = term.chars().next().unwrap_or('0');
+                        let v = if first == 'w' || first == 'h' {
+                            match term[1..].parse::<usize>() {
+                                Ok(i) if i < inputs.len() => {
+                                    if first == 'w' {
+                                        inputs[i].width
+                                    } else {
+                                        inputs[i].height
+                                    }
+                                }
+                                _ => return fail(format!("bad layout '{}'", part)),
+                            }
+                        } else {
+                            match term.parse::<usize>() {
+                                Ok(v) => v,
+                                Err(_) => return fail(format!("bad layout '{}'", part)),
+                            }
+                        };
+                        at[k] += v;
+                    }
+                }
+                self.places.push((at[0], at[1]));
+            }
+            if self.places.len() != inputs.len() {
+                return fail(format!("the layout has {} places for {} inputs", self.places.len(), inputs.len()));
+            }
+        } else {
+            for i in inputs {
+                if self.way == 0 && i.height != o.height || self.way == 1 && i.width != o.width {
+                    return fail("the inputs don't have the same size on the side where they meet".to_string());
+                }
+                self.places.push(if self.way == 0 { (w, 0) } else { (0, h) });
+                w += i.width;
+                h += i.height;
+            }
+        }
+        w = 0;
+        h = 0;
+        for (k, i) in inputs.iter().enumerate() {
+            let (x, y) = (self.places[k].0 + i.width, self.places[k].1 + i.height);
+            w = if x > w { x } else { w };
+            h = if y > h { y } else { h };
+            self.sync.set_time_base(k, i.time_base);
+        }
+        if w > 65536 || h > 65536 {
+            return fail(format!("{}x{} is too large", w, h));
+        }
+        self.size = (w, h);
+        o.width = w;
+        o.height = h;
+        Ok(vec![o])
+    }
+
+    fn push(&mut self, pad: usize, frame: Frame, out: &mut Output) -> Result<()> {
+        if let Frame::Video(v) = frame {
+            self.sync.push(pad, v);
+            self.give(out);
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, pad: usize, out: &mut Output) -> Result<()> {
+        self.sync.end(pad);
+        self.give(out);
+        Ok(())
+    }
+}
+
+/// Mixes two pictures of one size by a formula.
+pub struct Blend {
+    modes: [String; 4],
+    opacity: [f64; 4],
+    exprs: Vec<Option<Expr>>,
+    sync: Sync,
+    alone: bool,
+    before: Option<VideoFrame>,
+    tb: Rational,
+    n: f64,
+}
+
+const BLEND_NAMES: [&str; 12] = ["X", "Y", "W", "H", "SW", "SH", "T", "N", "A", "B", "TOP", "BOTTOM"];
+
+impl Blend {
+    /// `alone` blends each picture with the one before it.
+    pub fn new(a: &Args, alone: bool) -> Result<Blend> {
+        let all = a.text(&["all_mode"], "normal");
+        let mut modes: [String; 4] = [all.clone(), all.clone(), all.clone(), all.clone()];
+        let whole = a.number(&["all_opacity"], 1.0)?;
+        let mut opacity = [whole; 4];
+        let mut exprs = Vec::new();
+        for i in 0..4 {
+            let m = format!("c{}_mode", i);
+            modes[i] = a.text(&[&m], &modes[i]);
+            let o = format!("c{}_opacity", i);
+            opacity[i] = a.number(&[&o], opacity[i])?;
+            let e = format!("c{}_expr", i);
+            exprs.push(match a.get(&[&e, "all_expr"]) {
+                Some(t) => Some(Expr::parse(t, &BLEND_NAMES)?),
+                None => None,
+            });
+            if blend_one(&modes[i], 0, 0).is_none() {
+                return fail(format!("{}: unknown mode '{}'", a.filter, modes[i]));
+            }
+        }
+        let mut sync = Sync::new(&[true, true]);
+        sync.shortest = a.flag(&["shortest"], false)?;
+        Ok(Blend { modes, opacity, exprs, sync, alone, before: None, tb: Rational::new(1, 1), n: 0.0 })
+    }
+
+    fn mix(&mut self, a: &VideoFrame, b: &VideoFrame, pts: i64) -> VideoFrame {
+        let mut o = a.clone();
+        o.pts = pts;
+        let (w, h) = (a.width as f64, a.height as f64);
+        for p in 0..a.planes.len() {
+            let (sx, sy, _) = plane_shape(a.fmt, p);
+            let mut table: Vec<u8> = Vec::new();
+            if self.exprs[p].is_none() && self.modes[p] != "normal" {
+                for x in 0..256 {
+                    for y in 0..256 {
+                        table.push(blend_one(&self.modes[p], x, y).unwrap_or(0) as u8);
+                    }
+                }
+            }
+            for y in 0..a.planes[p].height {
+                let (ra, rb) = (a.planes[p].row(y), b.planes[p].row(y));
+                let to = o.planes[p].row_mut(y);
+                for x in 0..to.len() {
+                    let (va, vb) = (ra[x] as f64, rb[x] as f64);
+                    if let Some(e) = &mut self.exprs[p] {
+                        let v = [
+                            x as f64, y as f64, to_size(w, sx), to_size(h, sy), 1.0 / (1u32 << sx) as f64,
+                            1.0 / (1u32 << sy) as f64, seconds(pts, self.tb), self.n, va, vb, va, vb,
+                        ];
+                        let r = e.eval(&v);
+                        to[x] = if r.is_nan() || r < 0.0 { 0 } else if r > 255.0 { 255 } else { r as u8 };
+                        continue;
+                    }
+                    let k = self.opacity[p];
+                    to[x] = if self.modes[p] == "normal" {
+                        (va * k + vb * (1.0 - k)) as u8
+                    } else {
+                        let m = table[ra[x] as usize * 256 + rb[x] as usize] as f64;
+                        (va + (m - va) * k) as u8
+                    };
+                }
+            }
+        }
+        self.n += 1.0;
+        o
+    }
+
+    fn give(&mut self, out: &mut Output) {
+        while let Some(t) = self.sync.next() {
+            if let (Some(a), Some(b)) = (&t.frames[0], &t.frames[1]) {
+                let f = self.mix(a, b, t.pts);
+                out.send(Frame::Video(f));
+            }
+        }
+        if self.sync.over {
+            out.end(0);
+        }
+    }
+}
+
+fn to_size(v: f64, shift: u32) -> f64 {
+    (v / (1u32 << shift) as f64).ceil()
+}
+
+fn clip(v: i32) -> i32 {
+    if v < 0 {
+        0
+    } else if v > 255 {
+        255
+    } else {
+        v
+    }
+}
+
+/// One mode's value for a top and a bottom pixel.
+fn blend_one(mode: &str, a: i32, b: i32) -> Option<i32> {
+    let burn = |a: i32, b: i32| if a == 0 { a } else { clip(255 - ((255 - b) << 8) / a) };
+    let dodge = |a: i32, b: i32| if a == 255 { a } else { clip((b << 8) / (255 - a)) };
+    let multiply = |x: i32, a: i32, b: i32| x * (a * b / 255);
+    let screen = |x: i32, a: i32, b: i32| 255 - x * ((255 - a) * (255 - b) / 255);
+    Some(match mode {
+        "normal" => a,
+        "addition" | "add" => clip(a + b),
+        "addition128" | "grainmerge" => clip(a + b - 128),
+        "and" => a & b,
+        "average" => (a + b) / 2,
+        "burn" => burn(a, b),
+        "darken" => if a < b { a } else { b },
+        "difference" => (a - b).abs(),
+        "difference128" | "grainextract" => clip(128 + a - b),
+        "divide" => clip(if b == 0 { 255 } else { 255 * a / b }),
+        "dodge" => dodge(a, b),
+        "exclusion" => clip(a + b - 2 * a * b / 255),
+        "extremity" => (255 - a - b).abs(),
+        "freeze" => if b == 0 { 0 } else { clip(255 - (255 - a) * (255 - a) / b) },
+        "glow" => if a == 255 { a } else { clip(b * b / (255 - a)) },
+        "hardlight" => if b < 128 { multiply(2, b, a) } else { screen(2, b, a) },
+        "hardmix" => if a < 255 - b { 0 } else { 255 },
+        "heat" => if a == 0 { 0 } else { clip(255 - (255 - b) * (255 - b) / a) },
+        "lighten" => if a > b { a } else { b },
+        "linearlight" => clip(if b < 128 { b + 2 * a - 255 } else { b + 2 * (a - 128) }),
+        "multiply" => multiply(1, a, b),
+        "multiply128" => clip((a - 128) * b / 32 + 128),
+        "negation" => 255 - (255 - a - b).abs(),
+        "or" => a | b,
+        "overlay" => if a < 128 { multiply(2, a, b) } else { screen(2, a, b) },
+        "phoenix" => (if a < b { a } else { b }) - (if a > b { a } else { b }) + 255,
+        "pinlight" => {
+            if b < 128 {
+                if a < 2 * b { a } else { 2 * b }
+            } else if a > 2 * (b - 128) {
+                a
+            } else {
+                2 * (b - 128)
+            }
+        }
+        "reflect" => if b == 255 { b } else { clip(a * a / (255 - b)) },
+        "screen" => screen(1, a, b),
+        "softlight" => {
+            if a > 127 {
+                clip((b as f64 + (255 - b) as f64 * (a as f64 - 127.5) / 127.5 * (0.5 - (b as f64 - 127.5).abs() / 255.0)) as i32)
+            } else {
+                clip((b as f64 - b as f64 * ((127.5 - a as f64) / 127.5) * (0.5 - (b as f64 - 127.5).abs() / 255.0)) as i32)
+            }
+        }
+        "subtract" => clip(a - b),
+        "vividlight" => if a < 128 { burn(2 * a, b) } else { dodge(2 * (a - 128), b) },
+        "xor" => a ^ b,
+        _ => return None,
+    })
+}
+
+impl Filter for Blend {
+    fn inputs(&self) -> usize {
+        if self.alone { 1 } else { 2 }
+    }
+
+    fn accept(&self, _pad: usize, _input: &StreamInfo) -> Accept {
+        single_planes()
+    }
+
+    fn setup(&mut self, inputs: &[StreamInfo]) -> Result<Vec<StreamInfo>> {
+        self.tb = inputs[0].time_base;
+        for (k, i) in inputs.iter().enumerate() {
+            if i.width != inputs[0].width || i.height != inputs[0].height {
+                return fail("the inputs must have one size".to_string());
+            }
+            if i.pix_fmt != inputs[0].pix_fmt {
+                return fail("the inputs must have one pixel format; use format first".to_string());
+            }
+            self.sync.set_time_base(k, i.time_base);
+        }
+        Ok(vec![inputs[0].clone()])
+    }
+
+    fn push(&mut self, pad: usize, frame: Frame, out: &mut Output) -> Result<()> {
+        if let Frame::Video(v) = frame {
+            if self.alone {
+                if let Some(b) = self.before.take() {
+                    let f = self.mix(&v, &b, v.pts);
+                    out.send(Frame::Video(f));
+                }
+                self.before = Some(v);
+                return Ok(());
+            }
+            self.sync.push(pad, v);
+            self.give(out);
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, pad: usize, out: &mut Output) -> Result<()> {
+        if !self.alone {
+            self.sync.end(pad);
+            self.give(out);
+        }
+        Ok(())
+    }
+}
+
+/// Takes the alpha of its first input from the second, which is gray.
+pub struct AlphaMerge {
+    sync: Sync,
+}
+
+impl AlphaMerge {
+    pub fn new() -> AlphaMerge {
+        AlphaMerge { sync: Sync::new(&[true, true]) }
+    }
+
+    fn give(&mut self, out: &mut Output) {
+        while let Some(mut t) = self.sync.next() {
+            let gray = t.frames.pop().unwrap_or(None);
+            let main = t.frames.pop().unwrap_or(None);
+            if let (Some(mut m), Some(g)) = (main, gray) {
+                m.pts = t.pts;
+                if m.fmt == PixFmt::Yuva420p {
+                    m.planes[3] = g.planes[0].clone();
+                } else {
+                    for y in 0..m.height {
+                        let row = m.planes[0].row_mut(y);
+                        for (x, a) in g.planes[0].row(y).iter().enumerate() {
+                            row[x * 4 + 3] = *a;
+                        }
+                    }
+                }
+                out.send(Frame::Video(m));
+            }
+        }
+        if self.sync.over {
+            out.end(0);
+        }
+    }
+}
+
+impl Filter for AlphaMerge {
+    fn inputs(&self) -> usize {
+        2
+    }
+
+    fn accept(&self, pad: usize, _input: &StreamInfo) -> Accept {
+        if pad == 0 {
+            Accept::pixels(&[PixFmt::Yuva420p, PixFmt::Rgba, PixFmt::Bgra])
+        } else {
+            Accept::pixels(&[PixFmt::Gray8])
+        }
+    }
+
+    fn setup(&mut self, inputs: &[StreamInfo]) -> Result<Vec<StreamInfo>> {
+        if inputs[0].width != inputs[1].width || inputs[0].height != inputs[1].height {
+            return fail("the inputs must have one size".to_string());
+        }
+        self.sync.set_time_base(0, inputs[0].time_base);
+        self.sync.set_time_base(1, inputs[1].time_base);
+        Ok(vec![inputs[0].clone()])
+    }
+
+    fn push(&mut self, pad: usize, frame: Frame, out: &mut Output) -> Result<()> {
+        if let Frame::Video(v) = frame {
+            self.sync.push(pad, v);
+            self.give(out);
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, pad: usize, out: &mut Output) -> Result<()> {
+        self.sync.end(pad);
+        self.give(out);
+        Ok(())
+    }
+}
+
+/// Gives one component of a picture as gray.
+pub struct Extract {
+    plane: usize,
+}
+
+impl Extract {
+    pub fn alpha() -> Extract {
+        Extract { plane: 3 }
+    }
+
+    pub fn plane(a: &Args) -> Result<Extract> {
+        let plane = match a.text(&["planes"], "y").as_str() {
+            "y" | "g" => 0,
+            "u" | "b" => 1,
+            "v" | "r" => 2,
+            "a" => 3,
+            other => return fail(format!("extractplanes: '{}' isn't one plane", other)),
+        };
+        Ok(Extract { plane })
+    }
+}
+
+impl Filter for Extract {
+    fn accept(&self, _pad: usize, input: &StreamInfo) -> Accept {
+        if self.plane == 3 {
+            Accept::pixels(&[PixFmt::Yuva420p, PixFmt::Rgba, PixFmt::Bgra, PixFmt::Argb, PixFmt::Abgr, PixFmt::Ya8])
+        } else if input.pix_fmt.is_rgb() {
+            Accept::pixels(&[PixFmt::Gbrp])
+        } else {
+            single_planes()
+        }
+    }
+
+    fn setup(&mut self, inputs: &[StreamInfo]) -> Result<Vec<StreamInfo>> {
+        let mut o = inputs[0].clone();
+        let (w, h) = if o.pix_fmt.planes() > self.plane {
+            o.pix_fmt.plane_size(self.plane, o.width, o.height)
+        } else {
+            (o.width, o.height)
+        };
+        o.width = w;
+        o.height = h;
+        o.pix_fmt = PixFmt::Gray8;
+        Ok(vec![o])
+    }
+
+    fn push(&mut self, _pad: usize, frame: Frame, out: &mut Output) -> Result<()> {
+        if let Frame::Video(v) = frame {
+            let mut o = VideoFrame::new(1, 1, PixFmt::Gray8);
+            o.copy_props(&v);
+            if v.planes.len() > self.plane {
+                let p = v.planes[self.plane].clone();
+                o.width = p.width;
+                o.height = p.height;
+                o.planes = vec![p];
+            } else {
+                let step = v.fmt.pixel_bytes();
+                let at = match v.fmt {
+                    PixFmt::Argb | PixFmt::Abgr => 0,
+                    _ => step - 1,
+                };
+                let mut p = Plane::new(v.width, v.height, 0);
+                for y in 0..v.height {
+                    let from = v.planes[0].row(y);
+                    for (x, b) in p.row_mut(y).iter_mut().enumerate() {
+                        *b = from[x * step + at];
+                    }
+                }
+                o.width = v.width;
+                o.height = v.height;
+                o.planes = vec![p];
+            }
+            out.send(Frame::Video(o));
+        }
+        Ok(())
+    }
+}
+
+/// Works out each pixel by an expression that can look at the whole picture.
+pub struct Geq {
+    texts: Vec<Option<String>>,
+    rgb: bool,
+    exprs: Vec<Expr>,
+    tb: Rational,
+    n: f64,
+}
+
+struct Look<'a> {
+    frame: &'a VideoFrame,
+    plane: usize,
+    rgb: bool,
+}
+
+impl<'a> Lookup for Look<'a> {
+    fn look(&self, which: usize, x: f64, y: f64) -> f64 {
+        // p, then lum cb cr alpha, then r g b.
+        let plane = match which {
+            0 => self.plane,
+            1 => 0,
+            2 => 1,
+            3 => 2,
+            4 => 3,
+            5 => 2,
+            6 => 0,
+            _ => 1,
+        };
+        if plane >= self.frame.planes.len() || which > 0 && which < 4 && self.rgb {
+            return 0.0;
+        }
+        let p = &self.frame.planes[plane];
+        let limit = |v: f64, n: usize| {
+            if v.is_nan() || v < 0.0 {
+                0.0
+            } else if v > (n - 1) as f64 {
+                (n - 1) as f64
+            } else {
+                v
+            }
+        };
+        let (x, y) = (limit(x, p.width), limit(y, p.height));
+        let (x0, y0) = (x as usize, y as usize);
+        let x1 = if x0 + 1 < p.width { x0 + 1 } else { x0 };
+        let y1 = if y0 + 1 < p.height { y0 + 1 } else { y0 };
+        let (fx, fy) = (x - x0 as f64, y - y0 as f64);
+        if fx == 0.0 && fy == 0.0 {
+            return p.at(x0, y0) as f64;
+        }
+        let top = p.at(x0, y0) as f64 * (1.0 - fx) + p.at(x1, y0) as f64 * fx;
+        let low = p.at(x0, y1) as f64 * (1.0 - fx) + p.at(x1, y1) as f64 * fx;
+        top * (1.0 - fy) + low * fy
+    }
+}
+
+const GEQ_NAMES: [&str; 8] = ["X", "Y", "W", "H", "N", "SW", "SH", "T"];
+const GEQ_LOOKS: [&str; 8] = ["p", "lum", "cb", "cr", "alpha", "r", "g", "b"];
+
+impl Geq {
+    pub fn new(a: &Args) -> Result<Geq> {
+        let get = |names: &[&str]| a.get(names).map(|s| s.to_string());
+        let rgb = a.get(&["r", "g", "b", "red_expr", "green_expr", "blue_expr"]).is_some();
+        let texts = if rgb {
+            vec![
+                get(&["g", "green_expr"]).or(Some("g(X,Y)".to_string())),
+                get(&["b", "blue_expr"]).or(Some("b(X,Y)".to_string())),
+                get(&["r", "red_expr"]).or(Some("r(X,Y)".to_string())),
+            ]
+        } else {
+            let lum = get(&["lum", "lum_expr"]);
+            if lum.is_none() {
+                return fail("geq: a luma or RGB expression is needed".to_string());
+            }
+            let cb = get(&["cb", "cb_expr"]);
+            let cr = get(&["cr", "cr_expr"]);
+            // With only one chroma expression, both use it.
+            let both = cb.clone().or(cr.clone());
+            vec![
+                lum.clone(),
+                cb.or(both.clone()).or(lum.clone()),
+                cr.or(both).or(lum),
+                get(&["alpha_expr", "a"]),
+            ]
+        };
+        Ok(Geq { texts, rgb, exprs: Vec::new(), tb: Rational::new(1, 1), n: 0.0 })
+    }
+}
+
+impl Filter for Geq {
+    fn accept(&self, _pad: usize, _input: &StreamInfo) -> Accept {
+        if self.rgb {
+            return Accept::pixels(&[PixFmt::Gbrp]);
+        }
+        let mut a = single_planes();
+        a.pixels.retain(|f| *f != PixFmt::Gbrp);
+        if self.texts[3].is_some() {
+            a.pixels = vec![PixFmt::Yuva420p];
+        }
+        a
+    }
+
+    fn setup(&mut self, inputs: &[StreamInfo]) -> Result<Vec<StreamInfo>> {
+        self.tb = inputs[0].time_base;
+        self.exprs.clear();
+        for t in &self.texts {
+            let text = match t {
+                Some(t) => t.as_str(),
+                None => "alpha(X,Y)",
+            };
+            self.exprs.push(Expr::parse_with(text, &GEQ_NAMES, &GEQ_LOOKS)?);
+        }
+        Ok(vec![inputs[0].clone()])
+    }
+
+    fn push(&mut self, _pad: usize, frame: Frame, out: &mut Output) -> Result<()> {
+        if let Frame::Video(v) = frame {
+            let mut o = v.clone();
+            let t = if v.pts == NOPTS { f64::NAN } else { seconds(v.pts, self.tb) };
+            for p in 0..v.planes.len() {
+                let (sx, sy, _) = plane_shape(v.fmt, p);
+                let look = Look { frame: &v, plane: p, rgb: self.rgb };
+                let (w, h) = (v.planes[p].width, v.planes[p].height);
+                let mut vars = [
+                    0.0, 0.0, w as f64, h as f64, self.n, 1.0 / (1u32 << sx) as f64, 1.0 / (1u32 << sy) as f64, t,
+                ];
+                for y in 0..h {
+                    vars[1] = y as f64;
+                    for x in 0..w {
+                        vars[0] = x as f64;
+                        let r = self.exprs[p].eval_with(&vars, &look);
+                        let r = if r.is_nan() || r < 0.0 { 0.0 } else { r };
+                        // Values wrap, as they do when a number is cut to a byte.
+                        o.planes[p].set(x, y, (r as i64 & 255) as u8);
+                    }
+                }
+            }
+            self.n += 1.0;
+            out.send(Frame::Video(o));
+        }
+        Ok(())
+    }
+}

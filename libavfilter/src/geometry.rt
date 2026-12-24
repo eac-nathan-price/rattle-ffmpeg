@@ -1,0 +1,715 @@
+//! Filters that move pixels: scale, crop, pad, flips, transpose and rotate.
+
+use crate::filter::{to_components, Accept, Args, Filter, Output};
+use avutil::error::{fail, Result};
+use avutil::eval::{eval, Expr};
+use avutil::frame::{Frame, VideoFrame};
+use avutil::pixfmt::{self, PixFmt};
+use avutil::rational::{mul_div, Rational, Rounding, NOPTS};
+use avutil::stream::StreamInfo;
+use swscale::convert::{convert, Scaler};
+use swscale::quantize::Dither;
+use swscale::resample::Kernel;
+
+/// The formats in which each pixel of a plane is a whole number of bytes.
+pub fn whole_bytes() -> Accept {
+    let mut list = Vec::new();
+    for f in pixfmt::ALL {
+        if f != PixFmt::Yuyv422 && f != PixFmt::Uyvy422 && f != PixFmt::Monow && f != PixFmt::Monob {
+            list.push(f);
+        }
+    }
+    Accept::pixels(&list)
+}
+
+/// A plane's chroma shifts, and the bytes of each of its pixels.
+pub fn plane_shape(fmt: PixFmt, plane: usize) -> (u32, u32, usize) {
+    let (sx, sy) = if plane == 1 || plane == 2 { fmt.chroma_shift() } else { (0, 0) };
+    let step = if (fmt == PixFmt::Nv12 || fmt == PixFmt::Nv21) && plane == 1 {
+        2
+    } else if fmt.planes() > 1 {
+        1
+    } else {
+        fmt.pixel_bytes()
+    };
+    (sx, sy, step)
+}
+
+/// The bytes that fill a plane with one color.
+pub fn plane_color(fmt: PixFmt, plane: usize, rgba: [u8; 4]) -> Vec<u8> {
+    let c = to_components(rgba, fmt);
+    match fmt {
+        PixFmt::Rgb24 => vec![c[0], c[1], c[2]],
+        PixFmt::Bgr24 => vec![c[2], c[1], c[0]],
+        PixFmt::Rgba | PixFmt::Rgb0 => vec![c[0], c[1], c[2], c[3]],
+        PixFmt::Bgra | PixFmt::Bgr0 => vec![c[2], c[1], c[0], c[3]],
+        PixFmt::Argb => vec![c[3], c[0], c[1], c[2]],
+        PixFmt::Abgr => vec![c[3], c[2], c[1], c[0]],
+        PixFmt::Ya8 => {
+            let g = to_components(rgba, PixFmt::Gray8);
+            vec![g[0], c[3]]
+        }
+        PixFmt::Nv12 if plane == 1 => vec![c[1], c[2]],
+        PixFmt::Nv21 if plane == 1 => vec![c[2], c[1]],
+        _ => vec![c[plane]],
+    }
+}
+
+pub fn fill(f: &mut VideoFrame, rgba: [u8; 4]) {
+    for p in 0..f.planes.len() {
+        let c = plane_color(f.fmt, p, rgba);
+        let n = c.len();
+        for (i, b) in f.planes[p].bytes.iter_mut().enumerate() {
+            *b = c[i % n];
+        }
+    }
+}
+
+pub fn seconds(pts: i64, tb: Rational) -> f64 {
+    if pts == NOPTS {
+        f64::NAN
+    } else {
+        pts as f64 * tb.to_f64()
+    }
+}
+
+pub fn parse_scaler(flags: &str) -> Scaler {
+    let mut s = Scaler::new();
+    for f in flags.split(|c: char| c == '+' || c == '|') {
+        if let Some(k) = Kernel::parse(f) {
+            s.kernel = k;
+        }
+    }
+    s
+}
+
+pub struct Scale {
+    w: String,
+    h: String,
+    how: Scaler,
+    keep: String,
+    divisible: i64,
+    out: (usize, usize),
+    fmt: PixFmt,
+    sar: Rational,
+}
+
+const SCALE_NAMES: [&str; 14] =
+    ["in_w", "iw", "in_h", "ih", "out_w", "ow", "out_h", "oh", "a", "sar", "dar", "hsub", "vsub", "n"];
+
+impl Scale {
+    pub fn new(a: &Args) -> Result<Scale> {
+        let mut w = a.text(&["w", "width"], "iw");
+        let mut h = a.text(&["h", "height"], "ih");
+        if let Some(s) = a.get(&["s", "size"]) {
+            let (x, y) = avutil::text::parse_size(s)?;
+            w = format!("{}", x);
+            h = format!("{}", y);
+        } else if a.get(&["h", "height"]).is_none() && w.contains('x') {
+            if let Ok((x, y)) = avutil::text::parse_size(&w) {
+                w = format!("{}", x);
+                h = format!("{}", y);
+            }
+        }
+        let mut how = parse_scaler(&a.text(&["flags"], "bicubic"));
+        match a.get(&["sws_dither"]) {
+            Some("none") => how.dither = Dither::None,
+            Some("bayer") => how.dither = Dither::Bayer,
+            _ => {}
+        }
+        Ok(Scale {
+            w,
+            h,
+            how,
+            keep: a.text(&["force_original_aspect_ratio"], "disable"),
+            divisible: a.integer(&["force_divisible_by"], 1)?,
+            out: (0, 0),
+            fmt: PixFmt::None,
+            sar: Rational::new(0, 1),
+        })
+    }
+}
+
+impl Filter for Scale {
+    fn setup(&mut self, inputs: &[StreamInfo]) -> Result<Vec<StreamInfo>> {
+        let i = &inputs[0];
+        let (iw, ih) = (i.width as i64, i.height as i64);
+        let sar = if i.sar.is_valid() { i.sar.to_f64() } else { 1.0 };
+        let a = iw as f64 / ih as f64;
+        let (cx, cy) = i.pix_fmt.chroma_shift();
+        let mut v = [
+            iw as f64, iw as f64, ih as f64, ih as f64, f64::NAN, f64::NAN, f64::NAN, f64::NAN, a, sar, a * sar,
+            (1u32 << cx) as f64, (1u32 << cy) as f64, 0.0,
+        ];
+        // Either size can use the other, so the width is worked out twice.
+        let first = eval(&self.w, &SCALE_NAMES, &v)?;
+        v[4] = first;
+        v[5] = first;
+        let high = eval(&self.h, &SCALE_NAMES, &v)?;
+        v[6] = high;
+        v[7] = high;
+        let wide = eval(&self.w, &SCALE_NAMES, &v)?;
+        if wide.is_nan() || high.is_nan() {
+            return fail(format!("invalid size {}:{}", self.w, self.h));
+        }
+        let (mut w, mut h) = (wide as i64, high as i64);
+        if w == 0 {
+            w = iw;
+        }
+        if h == 0 {
+            h = ih;
+        }
+        let fw = if w < -1 { -w } else { 1 };
+        let fh = if h < -1 { -h } else { 1 };
+        if w < 0 && h < 0 {
+            w = iw;
+            h = ih;
+        }
+        if w < 0 {
+            w = mul_div(h, iw, ih * fw, Rounding::Near) * fw;
+        }
+        if h < 0 {
+            h = mul_div(w, ih, iw * fh, Rounding::Near) * fh;
+        }
+        let d = if self.divisible > 1 { self.divisible } else { 1 };
+        match self.keep.as_str() {
+            "decrease" | "1" | "increase" | "2" => {
+                let tw = mul_div(h, iw, ih * d, Rounding::Near) * d;
+                let th = mul_div(w, ih, iw * d, Rounding::Near) * d;
+                if self.keep == "decrease" || self.keep == "1" {
+                    w = if tw < w { tw } else { w };
+                    h = if th < h { th } else { h };
+                } else {
+                    w = if tw > w { tw } else { w };
+                    h = if th > h { th } else { h };
+                }
+            }
+            _ => {}
+        }
+        if w < 1 || h < 1 || w > 65536 || h > 65536 {
+            return fail(format!("invalid size {}x{}", w, h));
+        }
+        self.out = (w as usize, h as usize);
+        if self.fmt == PixFmt::None {
+            self.fmt = i.pix_fmt;
+        }
+        let mut o = i.clone();
+        o.width = self.out.0;
+        o.height = self.out.1;
+        o.pix_fmt = self.fmt;
+        if i.sar.is_valid() {
+            o.sar = Rational::new(h * iw, w * ih).reduced().times(i.sar);
+        }
+        self.sar = o.sar;
+        Ok(vec![o])
+    }
+
+    fn retarget(&mut self, fmt: PixFmt) -> bool {
+        self.fmt = fmt;
+        true
+    }
+
+    fn push(&mut self, _pad: usize, frame: Frame, out: &mut Output) -> Result<()> {
+        if let Frame::Video(v) = frame {
+            let mut o = if v.width == self.out.0 && v.height == self.out.1 && v.fmt == self.fmt {
+                v
+            } else {
+                convert(&v, self.out.0, self.out.1, self.fmt, self.how)
+            };
+            o.sar = self.sar;
+            out.send(Frame::Video(o));
+        }
+        Ok(())
+    }
+}
+
+pub struct Crop {
+    w: String,
+    h: String,
+    x: String,
+    y: String,
+    exact: bool,
+    keep: bool,
+    size: (usize, usize),
+    at: Option<(Expr, Expr)>,
+    vars: [f64; 16],
+    tb: Rational,
+    count: f64,
+}
+
+const CROP_NAMES: [&str; 16] =
+    ["in_w", "iw", "in_h", "ih", "out_w", "ow", "out_h", "oh", "a", "sar", "dar", "hsub", "vsub", "x", "n", "t"];
+
+impl Crop {
+    pub fn new(a: &Args) -> Result<Crop> {
+        Ok(Crop {
+            w: a.text(&["w", "out_w"], "iw"),
+            h: a.text(&["h", "out_h"], "ih"),
+            x: a.text(&["x"], "(in_w-out_w)/2"),
+            y: a.text(&["y"], "(in_h-out_h)/2"),
+            exact: a.flag(&["exact"], false)?,
+            keep: a.flag(&["keep_aspect"], false)?,
+            size: (0, 0),
+            at: None,
+            vars: [0.0; 16],
+            tb: Rational::new(1, 1),
+            count: 0.0,
+        })
+    }
+}
+
+/// Copies a part of a picture.
+pub fn cut(v: &VideoFrame, x: usize, y: usize, w: usize, h: usize) -> VideoFrame {
+    let mut o = v.like(w, h, v.fmt);
+    o.palette = v.palette.clone();
+    for p in 0..v.planes.len() {
+        let (sx, sy, step) = plane_shape(v.fmt, p);
+        let (px, py) = ((x >> sx) * step, y >> sy);
+        let width = o.planes[p].width;
+        for r in 0..o.planes[p].height {
+            let from = v.planes[p].row(py + r);
+            o.planes[p].row_mut(r).copy_from_slice(&from[px..px + width]);
+        }
+    }
+    o
+}
+
+impl Filter for Crop {
+    fn accept(&self, _pad: usize, _input: &StreamInfo) -> Accept {
+        whole_bytes()
+    }
+
+    fn setup(&mut self, inputs: &[StreamInfo]) -> Result<Vec<StreamInfo>> {
+        let i = &inputs[0];
+        let (iw, ih) = (i.width as f64, i.height as f64);
+        let (sx, sy) = i.pix_fmt.chroma_shift();
+        let sar = if i.sar.is_valid() { i.sar.to_f64() } else { 1.0 };
+        self.vars = [
+            iw, iw, ih, ih, f64::NAN, f64::NAN, f64::NAN, f64::NAN, iw / ih, sar, iw / ih * sar, (1u32 << sx) as f64,
+            (1u32 << sy) as f64, f64::NAN, 0.0, f64::NAN,
+        ];
+        let first = eval(&self.w, &CROP_NAMES, &self.vars)?;
+        self.vars[4] = first;
+        self.vars[5] = first;
+        let h = eval(&self.h, &CROP_NAMES, &self.vars)?;
+        self.vars[6] = h;
+        self.vars[7] = h;
+        let w = eval(&self.w, &CROP_NAMES, &self.vars)?;
+        let (mut w, mut h) = (w as i64, h as i64);
+        if !self.exact {
+            w &= !((1 << sx) - 1);
+            h &= !((1 << sy) - 1);
+        }
+        if w <= 0 || h <= 0 || w > i.width as i64 || h > i.height as i64 {
+            return fail(format!("the size {}x{} doesn't fit in {}x{}", w, h, i.width, i.height));
+        }
+        self.vars[4] = w as f64;
+        self.vars[5] = w as f64;
+        self.vars[6] = h as f64;
+        self.vars[7] = h as f64;
+        self.size = (w as usize, h as usize);
+        self.tb = i.time_base;
+        self.at = Some((Expr::parse(&self.x, &CROP_NAMES)?, Expr::parse(&self.y, &CROP_NAMES)?));
+        let mut o = i.clone();
+        o.width = self.size.0;
+        o.height = self.size.1;
+        if self.keep && i.sar.is_valid() {
+            let dar = Rational::new(i.width as i64, i.height as i64).times(i.sar);
+            o.sar = dar.times(Rational::new(h, w));
+        }
+        Ok(vec![o])
+    }
+
+    fn push(&mut self, _pad: usize, frame: Frame, out: &mut Output) -> Result<()> {
+        if let (Frame::Video(v), Some((ex, ey))) = (frame, &mut self.at) {
+            self.vars[14] = self.count;
+            self.vars[15] = seconds(v.pts, self.tb);
+            self.count += 1.0;
+            let x = ex.eval(&self.vars);
+            self.vars[13] = x;
+            let y = ey.eval(&self.vars);
+            let (sx, sy) = v.fmt.chroma_shift();
+            let place = |t: f64, most: usize, shift: u32| {
+                let t = if t.is_nan() || t < 0.0 { 0 } else { t as usize };
+                let t = if t > most { most } else { t };
+                t >> shift << shift
+            };
+            let x = place(x, v.width - self.size.0, sx);
+            let y = place(y, v.height - self.size.1, sy);
+            out.send(Frame::Video(cut(&v, x, y, self.size.0, self.size.1)));
+        }
+        Ok(())
+    }
+}
+
+pub struct Pad {
+    w: String,
+    h: String,
+    x: String,
+    y: String,
+    aspect: Option<Rational>,
+    color: [u8; 4],
+    size: (usize, usize),
+    at: (usize, usize),
+}
+
+const PAD_NAMES: [&str; 14] =
+    ["in_w", "iw", "in_h", "ih", "out_w", "ow", "out_h", "oh", "x", "y", "a", "sar", "dar", "hsub"];
+
+/// Copies one picture onto another of the same format.
+pub fn paste(o: &mut VideoFrame, v: &VideoFrame, x: usize, y: usize) {
+    for p in 0..v.planes.len() {
+        let (sx, sy, step) = plane_shape(v.fmt, p);
+        let (px, py) = ((x >> sx) * step, y >> sy);
+        let w = v.planes[p].width;
+        for r in 0..v.planes[p].height {
+            if py + r >= o.planes[p].height {
+                break;
+            }
+            let row = o.planes[p].row_mut(py + r);
+            let n = if px + w > row.len() { row.len() - px } else { w };
+            row[px..px + n].copy_from_slice(&v.planes[p].row(r)[..n]);
+        }
+    }
+}
+
+impl Pad {
+    pub fn new(a: &Args) -> Result<Pad> {
+        Ok(Pad {
+            w: a.text(&["width", "w"], "iw"),
+            h: a.text(&["height", "h"], "ih"),
+            x: a.text(&["x"], "0"),
+            y: a.text(&["y"], "0"),
+            aspect: match a.get(&["aspect"]) {
+                Some(v) => Rational::parse(v),
+                None => None,
+            },
+            color: a.color(&["color"], "black")?,
+            size: (0, 0),
+            at: (0, 0),
+        })
+    }
+}
+
+impl Filter for Pad {
+    fn accept(&self, _pad: usize, _input: &StreamInfo) -> Accept {
+        let mut a = whole_bytes();
+        a.pixels.retain(|f| *f != PixFmt::Pal8);
+        a
+    }
+
+    fn setup(&mut self, inputs: &[StreamInfo]) -> Result<Vec<StreamInfo>> {
+        let i = &inputs[0];
+        let (iw, ih) = (i.width as f64, i.height as f64);
+        let (sx, sy) = i.pix_fmt.chroma_shift();
+        let sar = if i.sar.is_valid() { i.sar.to_f64() } else { 1.0 };
+        let n = f64::NAN;
+        let mut v = [iw, iw, ih, ih, n, n, n, n, n, n, iw / ih, sar, iw / ih * sar, (1u32 << sx) as f64];
+        let first = eval(&self.w, &PAD_NAMES, &v)?;
+        v[4] = first;
+        v[5] = first;
+        let mut h = eval(&self.h, &PAD_NAMES, &v)?;
+        if h == 0.0 {
+            h = ih;
+        }
+        v[6] = h;
+        v[7] = h;
+        let mut w = eval(&self.w, &PAD_NAMES, &v)?;
+        if w == 0.0 {
+            w = iw;
+        }
+        if let Some(a) = self.aspect {
+            let a = a.over(if i.sar.is_valid() { i.sar } else { Rational::new(1, 1) }).to_f64();
+            if h * a < w {
+                h = (w / a).round();
+            } else {
+                w = (h * a).round();
+            }
+        }
+        v[4] = w;
+        v[5] = w;
+        v[6] = h;
+        v[7] = h;
+        let x = eval(&self.x, &PAD_NAMES, &v)?;
+        v[8] = x;
+        let y = eval(&self.y, &PAD_NAMES, &v)?;
+        v[9] = y;
+        let x = eval(&self.x, &PAD_NAMES, &v)?;
+        let (w, h) = (w as i64 >> sx << sx, h as i64 >> sy << sy);
+        let mut x = x as i64;
+        let mut y = y as i64;
+        if x < 0 || x + i.width as i64 > w {
+            x = (w - i.width as i64) / 2;
+        }
+        if y < 0 || y + i.height as i64 > h {
+            y = (h - i.height as i64) / 2;
+        }
+        if w < i.width as i64 || h < i.height as i64 || w > 65536 || h > 65536 {
+            return fail(format!("{}x{} doesn't fit in the padded size {}x{}", i.width, i.height, w, h));
+        }
+        self.size = (w as usize, h as usize);
+        self.at = ((x >> sx << sx) as usize, (y >> sy << sy) as usize);
+        let mut o = i.clone();
+        o.width = self.size.0;
+        o.height = self.size.1;
+        Ok(vec![o])
+    }
+
+    fn push(&mut self, _pad: usize, frame: Frame, out: &mut Output) -> Result<()> {
+        if let Frame::Video(v) = frame {
+            let mut o = v.like(self.size.0, self.size.1, v.fmt);
+            fill(&mut o, self.color);
+            paste(&mut o, &v, self.at.0, self.at.1);
+            out.send(Frame::Video(o));
+        }
+        Ok(())
+    }
+}
+
+pub struct Flip {
+    pub across: bool,
+}
+
+impl Filter for Flip {
+    fn accept(&self, _pad: usize, _input: &StreamInfo) -> Accept {
+        whole_bytes()
+    }
+
+    fn setup(&mut self, inputs: &[StreamInfo]) -> Result<Vec<StreamInfo>> {
+        Ok(vec![inputs[0].clone()])
+    }
+
+    fn push(&mut self, _pad: usize, frame: Frame, out: &mut Output) -> Result<()> {
+        if let Frame::Video(mut v) = frame {
+            for p in 0..v.planes.len() {
+                let (_, _, step) = plane_shape(v.fmt, p);
+                let h = v.planes[p].height;
+                if self.across {
+                    for y in 0..h {
+                        let row = v.planes[p].row_mut(y);
+                        if step == 1 {
+                            row.reverse();
+                            continue;
+                        }
+                        let n = row.len() / step;
+                        for x in 0..n / 2 {
+                            for k in 0..step {
+                                row.swap(x * step + k, (n - 1 - x) * step + k);
+                            }
+                        }
+                    }
+                } else {
+                    let old = v.planes[p].clone();
+                    for y in 0..h {
+                        v.planes[p].row_mut(y).copy_from_slice(old.row(h - 1 - y));
+                    }
+                }
+            }
+            out.send(Frame::Video(v));
+        }
+        Ok(())
+    }
+}
+
+pub struct Transpose {
+    dir: u32,
+    pass: String,
+}
+
+impl Transpose {
+    pub fn new(a: &Args) -> Result<Transpose> {
+        let dir = match a.text(&["dir"], "0").as_str() {
+            "0" | "4" | "cclock_flip" => 0,
+            "1" | "5" | "clock" => 1,
+            "2" | "6" | "cclock" => 2,
+            "3" | "7" | "clock_flip" => 3,
+            other => return fail(format!("transpose: unknown direction '{}'", other)),
+        };
+        Ok(Transpose { dir, pass: a.text(&["passthrough"], "none") })
+    }
+
+    pub fn turn(dir: u32) -> Transpose {
+        Transpose { dir, pass: "none".to_string() }
+    }
+
+    fn passes(&self, w: usize, h: usize) -> bool {
+        self.pass == "portrait" && w <= h || self.pass == "landscape" && w >= h
+    }
+}
+
+impl Filter for Transpose {
+    fn accept(&self, _pad: usize, _input: &StreamInfo) -> Accept {
+        let mut a = whole_bytes();
+        a.pixels.retain(|f| f.chroma_shift().0 == f.chroma_shift().1);
+        a
+    }
+
+    fn setup(&mut self, inputs: &[StreamInfo]) -> Result<Vec<StreamInfo>> {
+        let mut o = inputs[0].clone();
+        if self.passes(o.width, o.height) {
+            return Ok(vec![o]);
+        }
+        std::mem::swap(&mut o.width, &mut o.height);
+        if o.sar.is_valid() {
+            o.sar = o.sar.inverse();
+        }
+        Ok(vec![o])
+    }
+
+    fn push(&mut self, _pad: usize, frame: Frame, out: &mut Output) -> Result<()> {
+        if let Frame::Video(v) = frame {
+            if self.passes(v.width, v.height) {
+                out.send(Frame::Video(v));
+                return Ok(());
+            }
+            let mut o = v.like(v.height, v.width, v.fmt);
+            o.palette = v.palette.clone();
+            if v.sar.is_valid() {
+                o.sar = v.sar.inverse();
+            }
+            for p in 0..v.planes.len() {
+                let (_, _, step) = plane_shape(v.fmt, p);
+                let from = &v.planes[p];
+                let to = &mut o.planes[p];
+                let (w, h) = (to.width / step, to.height);
+                for y in 0..h {
+                    let sx = if self.dir & 2 != 0 { h - 1 - y } else { y } * step;
+                    let row = to.row_mut(y);
+                    for x in 0..w {
+                        let sy = if self.dir & 1 != 0 { w - 1 - x } else { x };
+                        for k in 0..step {
+                            row[x * step + k] = from.at(sx + k, sy);
+                        }
+                    }
+                }
+            }
+            out.send(Frame::Video(o));
+        }
+        Ok(())
+    }
+}
+
+pub struct Rotate {
+    angle: String,
+    ow: String,
+    oh: String,
+    color: Option<[u8; 4]>,
+    smooth: bool,
+    expr: Option<Expr>,
+    size: (usize, usize),
+    tb: Rational,
+    vars: [f64; 12],
+}
+
+const ROTATE_NAMES: [&str; 12] = ["in_w", "iw", "in_h", "ih", "out_w", "ow", "out_h", "oh", "hsub", "vsub", "n", "t"];
+
+impl Rotate {
+    pub fn new(a: &Args) -> Result<Rotate> {
+        let c = a.text(&["fillcolor", "c"], "black");
+        Ok(Rotate {
+            angle: a.text(&["angle", "a"], "0"),
+            ow: a.text(&["out_w", "ow"], "iw"),
+            oh: a.text(&["out_h", "oh"], "ih"),
+            color: if c == "none" { None } else { Some(a.color(&["fillcolor", "c"], "black")?) },
+            smooth: a.flag(&["bilinear"], true)?,
+            expr: None,
+            size: (0, 0),
+            tb: Rational::new(1, 1),
+            vars: [0.0; 12],
+        })
+    }
+
+    /// `rotw(a)` and `roth(a)` give the size that holds the whole turned picture.
+    fn size_of(&self, text: &str, iw: f64, ih: f64, vars: &[f64; 12]) -> Result<f64> {
+        for (name, a, b) in [("rotw(", iw, ih), ("roth(", ih, iw)] {
+            if text.starts_with(name) && text.ends_with(')') {
+                let r = eval(&text[5..text.len() - 1], &ROTATE_NAMES, vars)?;
+                return Ok((a * r.cos()).abs() + (b * r.sin()).abs());
+            }
+        }
+        eval(text, &ROTATE_NAMES, vars)
+    }
+}
+
+impl Filter for Rotate {
+    fn accept(&self, _pad: usize, _input: &StreamInfo) -> Accept {
+        let mut a = whole_bytes();
+        a.pixels.retain(|f| *f != PixFmt::Pal8);
+        a
+    }
+
+    fn setup(&mut self, inputs: &[StreamInfo]) -> Result<Vec<StreamInfo>> {
+        let i = &inputs[0];
+        let (iw, ih) = (i.width as f64, i.height as f64);
+        let (sx, sy) = i.pix_fmt.chroma_shift();
+        self.vars = [iw, iw, ih, ih, iw, iw, ih, ih, (1u32 << sx) as f64, (1u32 << sy) as f64, 0.0, 0.0];
+        let w = self.size_of(&self.ow, iw, ih, &self.vars)? as i64;
+        self.vars[4] = w as f64;
+        self.vars[5] = w as f64;
+        let h = self.size_of(&self.oh, iw, ih, &self.vars)? as i64;
+        self.vars[6] = h as f64;
+        self.vars[7] = h as f64;
+        if w < 1 || h < 1 || w > 65536 || h > 65536 {
+            return fail(format!("invalid size {}x{}", w, h));
+        }
+        self.size = (w as usize, h as usize);
+        self.tb = i.time_base;
+        self.expr = Some(Expr::parse(&self.angle, &ROTATE_NAMES)?);
+        let mut o = i.clone();
+        o.width = self.size.0;
+        o.height = self.size.1;
+        Ok(vec![o])
+    }
+
+    fn push(&mut self, _pad: usize, frame: Frame, out: &mut Output) -> Result<()> {
+        if let (Frame::Video(v), Some(e)) = (frame, &mut self.expr) {
+            self.vars[11] = seconds(v.pts, self.tb);
+            let angle = e.eval(&self.vars);
+            self.vars[10] += 1.0;
+            let mut o = v.like(self.size.0, self.size.1, v.fmt);
+            if let Some(c) = self.color {
+                fill(&mut o, c);
+            }
+            let (sin, cos) = (angle.sin(), angle.cos());
+            for p in 0..v.planes.len() {
+                let (_, _, step) = plane_shape(v.fmt, p);
+                let from = &v.planes[p];
+                let (iw, ih) = ((from.width / step) as i64, from.height as i64);
+                let to = &mut o.planes[p];
+                let (w, h) = (to.width / step, to.height);
+                let (sx, sy) = if p == 1 || p == 2 { v.fmt.chroma_shift() } else { (0, 0) };
+                // Chroma pixels may not be square, so each axis has a scale of its own.
+                let (kx, ky) = ((1u32 << sx) as f64, (1u32 << sy) as f64);
+                for y in 0..h {
+                    let dy = (y as f64 - (h as f64 - 1.0) / 2.0) * ky;
+                    for x in 0..w {
+                        let dx = (x as f64 - (w as f64 - 1.0) / 2.0) * kx;
+                        let fx = (dx * cos + dy * sin) / kx + (iw as f64 - 1.0) / 2.0;
+                        let fy = (-dx * sin + dy * cos) / ky + (ih as f64 - 1.0) / 2.0;
+                        let (x0, y0) = (fx.floor(), fy.floor());
+                        if !(x0 >= -1.0 && y0 >= -1.0 && x0 < iw as f64 && y0 < ih as f64) {
+                            continue;
+                        }
+                        let (ax, ay) = (fx - x0, fy - y0);
+                        let clamp = |v: i64, n: i64| if v < 0 { 0 } else if v >= n { n - 1 } else { v } as usize;
+                        let (x0, y0) = (x0 as i64, y0 as i64);
+                        let (xa, xb) = (clamp(x0, iw) * step, clamp(x0 + 1, iw) * step);
+                        let (ya, yb) = (clamp(y0, ih), clamp(y0 + 1, ih));
+                        for k in 0..step {
+                            let value = if self.smooth {
+                                let top = from.at(xa + k, ya) as f64 * (1.0 - ax) + from.at(xb + k, ya) as f64 * ax;
+                                let low = from.at(xa + k, yb) as f64 * (1.0 - ax) + from.at(xb + k, yb) as f64 * ax;
+                                (top * (1.0 - ay) + low * ay + 0.5) as u8
+                            } else {
+                                from.at(xa + k, ya)
+                            };
+                            to.set(x * step + k, y, value);
+                        }
+                    }
+                }
+            }
+            out.send(Frame::Video(o));
+        }
+        Ok(())
+    }
+}

@@ -1,0 +1,153 @@
+//! `-f lavfi`: a filter graph with no inputs, read as if it were a file.
+
+use avfilter::graph::Graph;
+use avformat::format::{Container, Demuxer};
+use avutil::error::{fail, Result};
+use avutil::frame::{Frame, Packet};
+use avutil::rational::{rescale, Rational, NOPTS};
+use avutil::samplefmt::SampleFmt;
+use avutil::stream::{CodecId, MediaType};
+
+pub struct LavfiDemuxer {
+    graph: Graph,
+    info: Container,
+    pos: i64,
+}
+
+fn pcm_for(fmt: SampleFmt) -> CodecId {
+    match fmt {
+        SampleFmt::U8 => CodecId::PcmU8,
+        SampleFmt::S32 => CodecId::PcmS32le,
+        SampleFmt::F32 => CodecId::PcmF32le,
+        SampleFmt::F64 => CodecId::PcmF64le,
+        _ => CodecId::PcmS16le,
+    }
+}
+
+impl LavfiDemuxer {
+    pub fn new(text: &str) -> Result<LavfiDemuxer> {
+        let mut graph = Graph::new(text)?;
+        if !graph.inputs.is_empty() {
+            return fail(format!("the graph '{}' has an input that nothing feeds", text));
+        }
+        graph.configure()?;
+        let mut info = Container::new("lavfi");
+        // Labels such as `out1` put the outputs in order.
+        for s in &graph.sinks {
+            let f = match &s.format {
+                Some(f) => f,
+                None => return fail("a filter's output has no format".to_string()),
+            };
+            let mut o = f.clone();
+            if f.kind == MediaType::Audio {
+                o.codec = pcm_for(f.sample_fmt);
+                o.bits_per_sample = o.codec.pcm_bits();
+                o.block_align = o.bits_per_sample as usize / 8 * o.channels;
+                o.bit_rate = o.block_align as i64 * 8 * o.sample_rate as i64;
+            } else {
+                o.codec = CodecId::RawVideo;
+            }
+            o.start_time = 0;
+            info.streams.push(o);
+        }
+        info.start_time = 0;
+        Ok(LavfiDemuxer { graph, info, pos: 0 })
+    }
+}
+
+impl Demuxer for LavfiDemuxer {
+    fn container(&self) -> &Container {
+        &self.info
+    }
+
+    fn next_packet(&mut self) -> Result<Option<Packet>> {
+        loop {
+            // The output whose next frame is the earliest, once every one has something.
+            let mut best: Option<(f64, usize)> = None;
+            let mut waiting = false;
+            for (i, s) in self.graph.sinks.iter().enumerate() {
+                match s.frames.front() {
+                    Some(f) => {
+                        let t = f.pts() as f64 * self.info.streams[i].time_base.to_f64();
+                        let first = match best {
+                            Some((b, _)) => t < b,
+                            None => true,
+                        };
+                        if first {
+                            best = Some((t, i));
+                        }
+                    }
+                    None => waiting |= !s.ended,
+                }
+            }
+            if let (false, Some((_, i))) = (waiting, best) {
+                if let Some(f) = self.graph.sinks[i].frames.pop_front() {
+                    return Ok(Some(self.packet(i, f)));
+                }
+            }
+            if self.graph.finished() || self.graph.source_time().is_none() {
+                if best.is_none() {
+                    return Ok(None);
+                }
+                if let Some((_, i)) = best {
+                    if let Some(f) = self.graph.sinks[i].frames.pop_front() {
+                        return Ok(Some(self.packet(i, f)));
+                    }
+                }
+            }
+            self.graph.pull()?;
+        }
+    }
+
+    fn seek_to(&mut self, us: i64) -> Result<bool> {
+        // What comes before is made and left out.
+        const MICROS: Rational = Rational::new(1, 1_000_000);
+        if us <= 0 {
+            return Ok(true);
+        }
+        loop {
+            let mut early = true;
+            for i in 0..self.graph.sinks.len() {
+                let tb = self.info.streams[i].time_base;
+                while let Some(f) = self.graph.sinks[i].frames.front() {
+                    let length = match f {
+                        Frame::Audio(a) => a.count() as i64,
+                        Frame::Video(v) => v.duration,
+                    };
+                    if f.pts() == NOPTS || rescale(f.pts() + length, tb, MICROS) > us {
+                        early = false;
+                        break;
+                    }
+                    self.graph.sinks[i].frames.pop_front();
+                }
+            }
+            if !early || self.graph.finished() || self.graph.source_time().is_none() {
+                return Ok(true);
+            }
+            self.graph.pull()?;
+        }
+    }
+}
+
+impl LavfiDemuxer {
+    fn packet(&mut self, stream: usize, frame: Frame) -> Packet {
+        let mut p = match &frame {
+            Frame::Video(v) => {
+                let mut p = Packet::new(v.to_bytes());
+                p.duration = v.duration;
+                p
+            }
+            Frame::Audio(a) => {
+                let mut p = Packet::new(a.samples.to_bytes());
+                p.duration = a.count() as i64;
+                p
+            }
+        };
+        p.pts = frame.pts();
+        p.dts = p.pts;
+        p.stream = stream;
+        p.pos = self.pos;
+        self.pos += p.bytes.len() as i64;
+        p
+    }
+}

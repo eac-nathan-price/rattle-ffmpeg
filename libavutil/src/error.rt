@@ -1,0 +1,40 @@
+//! The error type that every library returns.
+
+use std::fmt;
+
+#[derive(Debug, Clone)]
+pub struct Error {
+    pub message: String,
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+impl Error {
+    pub fn new(message: &str) -> Error {
+        Error { message: message.to_string() }
+    }
+
+    pub fn context(self, prefix: &str) -> Error {
+        Error { message: format!("{}: {}", prefix, self.message) }
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl From<std::io::Error> for Error {
+    fn from(e: std::io::Error) -> Error {
+        Error { message: format!("{}", e) }
+    }
+}
+
+pub fn err<T>(message: &str) -> Result<T> {
+    Err(Error::new(message))
+}
+
+pub fn fail<T>(message: String) -> Result<T> {
+    Err(Error { message })
+}

@@ -1,0 +1,260 @@
+//! Uncompressed sound, and the two companded forms of G.711.
+
+use crate::codec::{Decoder, Encoder, EncoderConfig};
+use avutil::error::{fail, Result};
+use avutil::frame::{AudioFrame, Frame, Packet};
+use avutil::samplefmt::{SampleFmt, Samples};
+use avutil::stream::{CodecId, StreamInfo};
+
+pub fn sample_fmt(codec: CodecId) -> SampleFmt {
+    match codec {
+        CodecId::PcmU8 | CodecId::PcmS8 => SampleFmt::U8,
+        CodecId::PcmS24le | CodecId::PcmS24be | CodecId::PcmS32le | CodecId::PcmS32be => SampleFmt::S32,
+        CodecId::PcmF32le | CodecId::PcmF32be => SampleFmt::F32,
+        CodecId::PcmF64le | CodecId::PcmF64be => SampleFmt::F64,
+        _ => SampleFmt::S16,
+    }
+}
+
+pub fn alaw_to_linear(code: u8) -> i16 {
+    let a = code ^ 0x55;
+    let mut t = ((a & 0x0f) as i32) << 4;
+    let seg = ((a & 0x70) >> 4) as i32;
+    if seg == 0 {
+        t += 8;
+    } else {
+        t = (t + 0x108) << (seg - 1);
+    }
+    if a & 0x80 != 0 {
+        t as i16
+    } else {
+        -t as i16
+    }
+}
+
+pub fn ulaw_to_linear(code: u8) -> i16 {
+    let u = !code;
+    let t = ((((u & 0x0f) as i32) << 3) + 0x84) << ((u & 0x70) >> 4);
+    if u & 0x80 != 0 {
+        (0x84 - t) as i16
+    } else {
+        (t - 0x84) as i16
+    }
+}
+
+/// For each of the 65,536 samples, the code whose value is nearest.
+fn compand_table(expand: fn(u8) -> i16) -> Vec<u8> {
+    let mut pairs: Vec<(i32, u8)> = Vec::new();
+    for c in 0..256 {
+        pairs.push((expand(c as u8) as i32, c as u8));
+    }
+    pairs.sort_by_key(|p| p.0 * 256 + p.1 as i32);
+    let mut out = Vec::with_capacity(65536);
+    let mut at = 0;
+    for s in -32768i32..32768 {
+        while at + 1 < 256 && (pairs[at + 1].0 - s).abs() <= (pairs[at].0 - s).abs() {
+            at += 1;
+        }
+        out.push(pairs[at].1);
+    }
+    out
+}
+
+pub struct PcmDecoder {
+    codec: CodecId,
+    channels: usize,
+    rate: u32,
+    table: Vec<i16>,
+}
+
+impl PcmDecoder {
+    pub fn new(info: &StreamInfo) -> Result<PcmDecoder> {
+        if info.channels == 0 || info.sample_rate == 0 {
+            return fail(format!("{} needs a sample rate and channels", info.codec.name()));
+        }
+        let mut table = Vec::new();
+        for c in 0..256 {
+            if info.codec == CodecId::PcmAlaw {
+                table.push(alaw_to_linear(c as u8));
+            } else if info.codec == CodecId::PcmMulaw {
+                table.push(ulaw_to_linear(c as u8));
+            }
+        }
+        Ok(PcmDecoder { codec: info.codec, channels: info.channels, rate: info.sample_rate, table })
+    }
+}
+
+/// Turns coded bytes into samples.
+pub fn unpack(codec: CodecId, b: &[u8], table: &[i16]) -> Samples {
+    let size = codec.pcm_bits() as usize / 8;
+    let n = if size == 0 { 0 } else { b.len() / size };
+    match codec {
+        CodecId::PcmU8 => Samples::U8(b.to_vec()),
+        CodecId::PcmS8 => {
+            let mut o = Vec::with_capacity(n);
+            for &x in b {
+                o.push(x ^ 0x80);
+            }
+            Samples::U8(o)
+        }
+        CodecId::PcmAlaw | CodecId::PcmMulaw => {
+            let mut o = Vec::with_capacity(n);
+            for &x in b {
+                o.push(table[x as usize]);
+            }
+            Samples::S16(o)
+        }
+        CodecId::PcmS24le | CodecId::PcmS24be | CodecId::PcmS32le | CodecId::PcmS32be => {
+            let mut o = Vec::with_capacity(n);
+            for i in 0..n {
+                let s = &b[i * size..i * size + size];
+                o.push(match codec {
+                    CodecId::PcmS24le => i32::from_le_bytes([0, s[0], s[1], s[2]]),
+                    CodecId::PcmS24be => i32::from_be_bytes([s[0], s[1], s[2], 0]),
+                    CodecId::PcmS32le => i32::from_le_bytes([s[0], s[1], s[2], s[3]]),
+                    _ => i32::from_be_bytes([s[0], s[1], s[2], s[3]]),
+                });
+            }
+            Samples::S32(o)
+        }
+        CodecId::PcmF32le | CodecId::PcmF32be => {
+            let mut o = Vec::with_capacity(n);
+            for i in 0..n {
+                let s = [b[4 * i], b[4 * i + 1], b[4 * i + 2], b[4 * i + 3]];
+                o.push(if codec == CodecId::PcmF32le { f32::from_le_bytes(s) } else { f32::from_be_bytes(s) });
+            }
+            Samples::F32(o)
+        }
+        CodecId::PcmF64le | CodecId::PcmF64be => {
+            let mut o = Vec::with_capacity(n);
+            for i in 0..n {
+                let mut s = [0u8; 8];
+                for k in 0..8 {
+                    s[k] = b[8 * i + k];
+                }
+                o.push(if codec == CodecId::PcmF64le { f64::from_le_bytes(s) } else { f64::from_be_bytes(s) });
+            }
+            Samples::F64(o)
+        }
+        _ => {
+            let mut o = Vec::with_capacity(n);
+            for i in 0..n {
+                let s = [b[2 * i], b[2 * i + 1]];
+                o.push(if codec == CodecId::PcmS16be { i16::from_be_bytes(s) } else { i16::from_le_bytes(s) });
+            }
+            Samples::S16(o)
+        }
+    }
+}
+
+impl Decoder for PcmDecoder {
+    fn decode(&mut self, packet: &Packet, out: &mut Vec<Frame>) -> Result<()> {
+        let unit = self.codec.pcm_bits() as usize / 8 * self.channels;
+        let whole = packet.bytes.len() / unit * unit;
+        if whole == 0 {
+            return Ok(());
+        }
+        let samples = unpack(self.codec, &packet.bytes[..whole], &self.table);
+        let mut f = AudioFrame::new(self.channels, self.rate, samples);
+        f.pts = packet.pts;
+        out.push(Frame::Audio(f));
+        Ok(())
+    }
+
+    fn flush(&mut self, _out: &mut Vec<Frame>) -> Result<()> {
+        Ok(())
+    }
+}
+
+pub struct PcmEncoder {
+    info: StreamInfo,
+    table: Vec<u8>,
+}
+
+impl PcmEncoder {
+    pub fn new(config: &EncoderConfig) -> Result<PcmEncoder> {
+        let mut info = StreamInfo::audio(config.input.codec, config.input.sample_rate, config.input.channels);
+        info.sample_fmt = sample_fmt(info.codec);
+        info.bits_per_sample = info.codec.pcm_bits();
+        info.block_align = info.bits_per_sample as usize / 8 * info.channels;
+        info.bit_rate = info.sample_rate as i64 * info.block_align as i64 * 8;
+        let table = match info.codec {
+            CodecId::PcmAlaw => compand_table(alaw_to_linear),
+            CodecId::PcmMulaw => compand_table(ulaw_to_linear),
+            _ => Vec::new(),
+        };
+        Ok(PcmEncoder { info, table })
+    }
+}
+
+pub fn pack(codec: CodecId, samples: &Samples, table: &[u8]) -> Vec<u8> {
+    let s = samples.convert(sample_fmt(codec));
+    let mut o = Vec::with_capacity(s.len() * codec.pcm_bits() as usize / 8);
+    match (&s, codec) {
+        (Samples::U8(v), CodecId::PcmS8) => {
+            for &x in v {
+                o.push(x ^ 0x80);
+            }
+        }
+        (Samples::S16(v), CodecId::PcmAlaw) | (Samples::S16(v), CodecId::PcmMulaw) => {
+            for &x in v {
+                o.push(table[(x as i32 + 32768) as usize]);
+            }
+        }
+        (Samples::S16(v), CodecId::PcmS16be) => {
+            for &x in v {
+                o.extend_from_slice(&x.to_be_bytes());
+            }
+        }
+        (Samples::S32(v), CodecId::PcmS24le) => {
+            for &x in v {
+                let b = x.to_le_bytes();
+                o.extend_from_slice(&b[1..4]);
+            }
+        }
+        (Samples::S32(v), CodecId::PcmS24be) => {
+            for &x in v {
+                let b = x.to_be_bytes();
+                o.extend_from_slice(&b[0..3]);
+            }
+        }
+        (Samples::S32(v), CodecId::PcmS32be) => {
+            for &x in v {
+                o.extend_from_slice(&x.to_be_bytes());
+            }
+        }
+        (Samples::F32(v), CodecId::PcmF32be) => {
+            for &x in v {
+                o.extend_from_slice(&x.to_be_bytes());
+            }
+        }
+        (Samples::F64(v), CodecId::PcmF64be) => {
+            for &x in v {
+                o.extend_from_slice(&x.to_be_bytes());
+            }
+        }
+        _ => o = s.to_bytes(),
+    }
+    o
+}
+
+impl Encoder for PcmEncoder {
+    fn info(&self) -> StreamInfo {
+        self.info.clone()
+    }
+
+    fn encode(&mut self, frame: &Frame, out: &mut Vec<Packet>) -> Result<()> {
+        if let Frame::Audio(a) = frame {
+            let mut p = Packet::new(pack(self.info.codec, &a.samples, &self.table));
+            p.pts = a.pts;
+            p.dts = a.pts;
+            p.duration = a.count() as i64;
+            out.push(p);
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self, _out: &mut Vec<Packet>) -> Result<()> {
+        Ok(())
+    }
+}

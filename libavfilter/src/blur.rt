@@ -1,0 +1,537 @@
+//! Filters in which each pixel depends on those around it: blurs, sharpening, edges and noise.
+
+use crate::filter::{single_planes, Accept, Args, Filter, Output};
+use avutil::error::{fail, Result};
+use avutil::eval::eval;
+use avutil::frame::{Frame, Plane};
+use avutil::pixfmt::PixFmt;
+use avutil::stream::StreamInfo;
+
+/// Averages `2r + 1` values along each line, with the edges mirrored.
+fn box_line(from: &[u8], to: &mut [u8], r: usize) {
+    let n = from.len();
+    let size = 2 * r + 1;
+    let inv = ((1u32 << 16) + size as u32 / 2) / size as u32;
+    let mirror = |i: i64| {
+        let i = if i < 0 { -i - 1 } else { i };
+        let n = n as i64;
+        let i = if i >= n { 2 * n - 1 - i } else { i };
+        if i < 0 { 0 } else { i as usize }
+    };
+    let mut sum = 0u32;
+    for i in -(r as i64)..r as i64 + 1 {
+        sum += from[mirror(i)] as u32;
+    }
+    for x in 0..n {
+        to[x] = ((sum * inv + (1 << 15)) >> 16) as u8;
+        sum += from[mirror(x as i64 + r as i64 + 1)] as u32;
+        sum -= from[mirror(x as i64 - r as i64)] as u32;
+    }
+}
+
+fn turned(p: &Plane) -> Plane {
+    let mut o = Plane::new(p.height, p.width, 0);
+    for y in 0..p.height {
+        let row = p.row(y);
+        for x in 0..p.width {
+            o.bytes[x * p.height + y] = row[x];
+        }
+    }
+    o
+}
+
+fn box_plane(p: &Plane, r: usize, power: usize) -> Plane {
+    let mut p = p.clone();
+    if r == 0 || power == 0 || p.width == 0 || p.height == 0 {
+        return p;
+    }
+    for _ in 0..2 {
+        let mut to = vec![0u8; p.width];
+        for y in 0..p.height {
+            for _ in 0..power {
+                box_line(p.row(y), &mut to, r);
+                p.row_mut(y).copy_from_slice(&to);
+            }
+        }
+        p = turned(&p);
+    }
+    p
+}
+
+pub struct BoxBlur {
+    /// Radius and power for luma, chroma and alpha.
+    texts: [String; 3],
+    powers: [usize; 3],
+    radii: [usize; 3],
+}
+
+impl BoxBlur {
+    pub fn new(a: &Args) -> Result<BoxBlur> {
+        let l = a.text(&["luma_radius", "lr"], "2");
+        let c = a.text(&["chroma_radius", "cr"], &l);
+        let al = a.text(&["alpha_radius", "ar"], &l);
+        let lp = a.integer(&["luma_power", "lp"], 2)?;
+        let cp = a.integer(&["chroma_power", "cp"], lp)?;
+        let ap = a.integer(&["alpha_power", "ap"], lp)?;
+        Ok(BoxBlur { texts: [l, c, al], powers: [lp as usize, cp as usize, ap as usize], radii: [0; 3] })
+    }
+}
+
+impl Filter for BoxBlur {
+    fn accept(&self, _pad: usize, _input: &StreamInfo) -> Accept {
+        single_planes()
+    }
+
+    fn setup(&mut self, inputs: &[StreamInfo]) -> Result<Vec<StreamInfo>> {
+        let i = &inputs[0];
+        let (cw, ch) = if i.pix_fmt.planes() > 1 { i.pix_fmt.plane_size(1, i.width, i.height) } else { (i.width, i.height) };
+        let names = ["w", "h", "cw", "ch", "hsub", "vsub"];
+        let (sx, sy) = i.pix_fmt.chroma_shift();
+        let v = [i.width as f64, i.height as f64, cw as f64, ch as f64, (1u32 << sx) as f64, (1u32 << sy) as f64];
+        for k in 0..3 {
+            let r = eval(&self.texts[k], &names, &v)?;
+            let least = if k == 1 { if cw < ch { cw } else { ch } } else if i.width < i.height { i.width } else { i.height };
+            if r.is_nan() || r < 0.0 || r as usize * 2 > least {
+                if k == 1 && i.pix_fmt.planes() == 1 {
+                    continue;
+                }
+                return fail(format!("the radius {} is too large, or isn't valid", self.texts[k]));
+            }
+            self.radii[k] = r as usize;
+        }
+        Ok(vec![i.clone()])
+    }
+
+    fn push(&mut self, _pad: usize, frame: Frame, out: &mut Output) -> Result<()> {
+        if let Frame::Video(mut v) = frame {
+            for p in 0..v.planes.len() {
+                let k = if v.fmt == PixFmt::Gbrp { 0 } else { [0, 1, 1, 2][p] };
+                v.planes[p] = box_plane(&v.planes[p], self.radii[k], self.powers[k]);
+            }
+            out.send(Frame::Video(v));
+        }
+        Ok(())
+    }
+}
+
+/// Convolves both ways with one symmetric kernel, whose middle comes first.
+fn convolve(p: &Plane, kernel: &[f32]) -> Vec<f32> {
+    let (w, h) = (p.width, p.height);
+    let r = kernel.len() - 1;
+    let mut mid = vec![0f32; w * h];
+    for y in 0..h {
+        let row = p.row(y);
+        for x in 0..w {
+            let mut s = row[x] as f32 * kernel[0];
+            for k in 1..r + 1 {
+                let a = if x >= k { x - k } else { 0 };
+                let b = if x + k < w { x + k } else { w - 1 };
+                s += (row[a] as f32 + row[b] as f32) * kernel[k];
+            }
+            mid[y * w + x] = s;
+        }
+    }
+    let mut out = vec![0f32; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            out[y * w + x] = mid[y * w + x] * kernel[0];
+        }
+        for k in 1..r + 1 {
+            let a = if y >= k { y - k } else { 0 } * w;
+            let b = if y + k < h { y + k } else { h - 1 } * w;
+            for x in 0..w {
+                out[y * w + x] += (mid[a + x] + mid[b + x]) * kernel[k];
+            }
+        }
+    }
+    out
+}
+
+fn gauss(sigma: f64) -> Vec<f32> {
+    let r = (sigma * 3.0).ceil() as usize;
+    let mut k = Vec::new();
+    let mut sum = 0.0;
+    for i in 0..r + 1 {
+        let v = (-(i as f64 * i as f64) / (2.0 * sigma * sigma)).exp();
+        sum += if i == 0 { v } else { 2.0 * v };
+        k.push(v);
+    }
+    k.iter().map(|v| (v / sum) as f32).collect()
+}
+
+pub struct GaussBlur {
+    sigma: f64,
+    planes: i64,
+}
+
+impl GaussBlur {
+    pub fn new(a: &Args) -> Result<GaussBlur> {
+        let sigma = a.number(&["sigma"], 0.5)?;
+        if sigma.is_nan() || sigma < 0.0 || sigma > 1024.0 {
+            return fail(format!("gblur: invalid sigma {}", sigma));
+        }
+        Ok(GaussBlur { sigma, planes: a.integer(&["planes"], 15)? })
+    }
+}
+
+impl Filter for GaussBlur {
+    fn accept(&self, _pad: usize, _input: &StreamInfo) -> Accept {
+        single_planes()
+    }
+
+    fn setup(&mut self, inputs: &[StreamInfo]) -> Result<Vec<StreamInfo>> {
+        Ok(vec![inputs[0].clone()])
+    }
+
+    fn push(&mut self, _pad: usize, frame: Frame, out: &mut Output) -> Result<()> {
+        if let Frame::Video(mut v) = frame {
+            if self.sigma > 0.0 {
+                for p in 0..v.planes.len() {
+                    if self.planes >> p & 1 == 0 {
+                        continue;
+                    }
+                    let k = gauss(self.sigma);
+                    let o = convolve(&v.planes[p], &k);
+                    let w = v.planes[p].width;
+                    for y in 0..v.planes[p].height {
+                        for (x, b) in v.planes[p].row_mut(y).iter_mut().enumerate() {
+                            *b = (o[y * w + x] + 0.5) as u8;
+                        }
+                    }
+                }
+            }
+            out.send(Frame::Video(v));
+        }
+        Ok(())
+    }
+}
+
+/// Adds back what a small blur takes away, or removes more of it.
+pub struct Unsharp {
+    /// Width, height and amount for luma and chroma.
+    luma: (usize, usize, f64),
+    chroma: (usize, usize, f64),
+}
+
+impl Unsharp {
+    pub fn new(a: &Args) -> Result<Unsharp> {
+        let one = |x: &[&str], y: &[&str], z: &[&str], amount: f64| -> Result<(usize, usize, f64)> {
+            let (w, h) = (a.integer(x, 5)?, a.integer(y, 5)?);
+            if w < 3 || h < 3 || w > 23 || h > 23 || w & 1 == 0 || h & 1 == 0 {
+                return fail(format!("unsharp: the size {}x{} must be odd, and from 3 to 23", w, h));
+            }
+            Ok((w as usize, h as usize, a.number(z, amount)?))
+        };
+        Ok(Unsharp {
+            luma: one(&["luma_msize_x", "lx"], &["luma_msize_y", "ly"], &["luma_amount", "la"], 1.0)?,
+            chroma: one(&["chroma_msize_x", "cx"], &["chroma_msize_y", "cy"], &["chroma_amount", "ca"], 0.0)?,
+        })
+    }
+}
+
+/// Repeated averages of neighbors, which give binomial weights.
+fn binomial(n: usize) -> Vec<u32> {
+    let mut v = vec![1u32];
+    for _ in 0..n {
+        let mut next = vec![1u32];
+        for i in 1..v.len() {
+            next.push(v[i - 1] + v[i]);
+        }
+        next.push(1);
+        v = next;
+    }
+    v
+}
+
+fn sharpen(p: &Plane, size: (usize, usize, f64)) -> Plane {
+    let (sx, sy) = (size.0 / 2, size.1 / 2);
+    let amount = (size.2 * 65536.0) as i64;
+    let (kx, ky) = (binomial(size.0 - 1), binomial(size.1 - 1));
+    let shift = 2 * (sx + sy);
+    let (w, h) = (p.width, p.height);
+    let edge = |i: i64, n: usize| if i < 0 { 0 } else if i >= n as i64 { n - 1 } else { i as usize };
+    let mut mid = vec![0u64; w * h];
+    for y in 0..h {
+        let row = p.row(y);
+        for x in 0..w {
+            let mut s = 0u64;
+            for k in 0..kx.len() {
+                s += row[edge(x as i64 + k as i64 - sx as i64, w)] as u64 * kx[k] as u64;
+            }
+            mid[y * w + x] = s;
+        }
+    }
+    let mut o = p.clone();
+    for y in 0..h {
+        for x in 0..w {
+            let mut s = 0u64;
+            for k in 0..ky.len() {
+                s += mid[edge(y as i64 + k as i64 - sy as i64, h) * w + x] * ky[k] as u64;
+            }
+            let v = p.at(x, y) as i64;
+            let blurred = ((s + (1 << (shift - 1))) >> shift) as i64;
+            let r = v + (((v - blurred) * amount) >> 16);
+            o.set(x, y, if r < 0 { 0 } else if r > 255 { 255 } else { r as u8 });
+        }
+    }
+    o
+}
+
+impl Filter for Unsharp {
+    fn accept(&self, _pad: usize, _input: &StreamInfo) -> Accept {
+        single_planes()
+    }
+
+    fn setup(&mut self, inputs: &[StreamInfo]) -> Result<Vec<StreamInfo>> {
+        Ok(vec![inputs[0].clone()])
+    }
+
+    fn push(&mut self, _pad: usize, frame: Frame, out: &mut Output) -> Result<()> {
+        if let Frame::Video(mut v) = frame {
+            for p in 0..v.planes.len() {
+                let s = if p == 0 || v.fmt == PixFmt::Gbrp { self.luma } else { self.chroma };
+                if p < 3 && s.2 != 0.0 {
+                    v.planes[p] = sharpen(&v.planes[p], s);
+                }
+            }
+            out.send(Frame::Video(v));
+        }
+        Ok(())
+    }
+}
+
+/// Finds edges by the slope of the brightness.
+pub struct Edges {
+    low: f64,
+    high: f64,
+    canny: bool,
+}
+
+impl Edges {
+    pub fn canny(a: &Args) -> Result<Edges> {
+        Ok(Edges { high: a.number(&["high"], 50.0 / 255.0)?, low: a.number(&["low"], 20.0 / 255.0)?, canny: true })
+    }
+
+    pub fn sobel() -> Edges {
+        Edges { high: 0.0, low: 0.0, canny: false }
+    }
+}
+
+impl Filter for Edges {
+    fn accept(&self, _pad: usize, _input: &StreamInfo) -> Accept {
+        if self.canny {
+            Accept::pixels(&[PixFmt::Gray8])
+        } else {
+            single_planes()
+        }
+    }
+
+    fn setup(&mut self, inputs: &[StreamInfo]) -> Result<Vec<StreamInfo>> {
+        Ok(vec![inputs[0].clone()])
+    }
+
+    fn push(&mut self, _pad: usize, frame: Frame, out: &mut Output) -> Result<()> {
+        if let Frame::Video(mut v) = frame {
+            for p in 0..v.planes.len() {
+                let mut from = v.planes[p].clone();
+                let (w, h) = (from.width, from.height);
+                if self.canny {
+                    let o = convolve(&from, &gauss(1.4));
+                    for i in 0..w * h {
+                        from.bytes[i / w * from.stride + i % w] = (o[i] + 0.5) as u8;
+                    }
+                }
+                let at = |x: i64, y: i64| {
+                    let x = if x < 0 { 0 } else if x >= w as i64 { w - 1 } else { x as usize };
+                    let y = if y < 0 { 0 } else if y >= h as i64 { h - 1 } else { y as usize };
+                    from.at(x, y) as i32
+                };
+                let mut size = vec![0i32; w * h];
+                let mut way = vec![0u8; w * h];
+                for y in 0..h as i64 {
+                    for x in 0..w as i64 {
+                        let gx = at(x + 1, y - 1) + 2 * at(x + 1, y) + at(x + 1, y + 1)
+                            - at(x - 1, y - 1)
+                            - 2 * at(x - 1, y)
+                            - at(x - 1, y + 1);
+                        let gy = at(x - 1, y + 1) + 2 * at(x, y + 1) + at(x + 1, y + 1)
+                            - at(x - 1, y - 1)
+                            - 2 * at(x, y - 1)
+                            - at(x + 1, y - 1);
+                        let i = (y * w as i64 + x) as usize;
+                        if !self.canny {
+                            let m = ((gx * gx + gy * gy) as f64).sqrt();
+                            size[i] = if m > 255.0 { 255 } else { m as i32 };
+                            continue;
+                        }
+                        size[i] = gx.abs() + gy.abs();
+                        let t = (gy as f64).atan2(gx as f64) * 4.0 / std::f64::consts::PI;
+                        way[i] = ((t.round() as i32 + 8) % 4) as u8;
+                    }
+                }
+                if !self.canny {
+                    for i in 0..w * h {
+                        v.planes[p].set(i % w, i / w, size[i] as u8);
+                    }
+                    continue;
+                }
+                // Only the top of each slope stays, if it is strong or touches one that is.
+                let mut thin = vec![0i32; w * h];
+                let get = |s: &Vec<i32>, x: i64, y: i64| {
+                    if x < 0 || y < 0 || x >= w as i64 || y >= h as i64 { 0 } else { s[(y * w as i64 + x) as usize] }
+                };
+                for y in 0..h as i64 {
+                    for x in 0..w as i64 {
+                        let i = (y * w as i64 + x) as usize;
+                        let (dx, dy) = [(1, 0), (1, 1), (0, 1), (-1, 1)][way[i] as usize];
+                        if size[i] > get(&size, x + dx, y + dy) && size[i] >= get(&size, x - dx, y - dy) {
+                            thin[i] = if size[i] > 255 { 255 } else { size[i] };
+                        }
+                    }
+                }
+                let (low, high) = ((self.low * 255.0) as i32, (self.high * 255.0) as i32);
+                for y in 0..h as i64 {
+                    for x in 0..w as i64 {
+                        let i = (y * w as i64 + x) as usize;
+                        let mut keep = thin[i] > high;
+                        if !keep && thin[i] > low {
+                            for (dx, dy) in [(-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)] {
+                                keep |= get(&thin, x + dx, y + dy) > high;
+                            }
+                        }
+                        v.planes[p].set(x as usize, y as usize, if keep { thin[i] as u8 } else { 0 });
+                    }
+                }
+            }
+            out.send(Frame::Video(v));
+        }
+        Ok(())
+    }
+}
+
+/// Adds random changes that differ in each picture.
+pub struct Noise {
+    strength: i64,
+    uniform: bool,
+    moving: bool,
+    seed: u64,
+}
+
+impl Noise {
+    pub fn new(a: &Args) -> Result<Noise> {
+        let flags = a.text(&["all_flags", "allf", "c0_flags", "c0f"], "");
+        Ok(Noise {
+            strength: a.integer(&["all_strength", "alls", "c0_strength", "c0s"], 0)?,
+            uniform: flags.contains('u'),
+            moving: flags.contains('t'),
+            seed: a.integer(&["all_seed"], 123457)? as u64,
+        })
+    }
+}
+
+pub fn random(state: &mut u64) -> f64 {
+    // The splitmix64 generator.
+    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut z = *state;
+    z = (z ^ z >> 30).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ z >> 27).wrapping_mul(0x94d0_49bb_1331_11eb);
+    ((z ^ z >> 31) >> 11) as f64 / (1u64 << 53) as f64
+}
+
+impl Filter for Noise {
+    fn accept(&self, _pad: usize, _input: &StreamInfo) -> Accept {
+        single_planes()
+    }
+
+    fn setup(&mut self, inputs: &[StreamInfo]) -> Result<Vec<StreamInfo>> {
+        Ok(vec![inputs[0].clone()])
+    }
+
+    fn push(&mut self, _pad: usize, frame: Frame, out: &mut Output) -> Result<()> {
+        if let Frame::Video(mut v) = frame {
+            let mut state = self.seed;
+            for p in 0..v.planes.len() {
+                for y in 0..v.planes[p].height {
+                    for b in v.planes[p].row_mut(y) {
+                        let r = if self.uniform {
+                            random(&mut state) - 0.5
+                        } else {
+                            // A sum of uniform values comes close to a normal one.
+                            (random(&mut state) + random(&mut state) + random(&mut state) - 1.5) / 1.5
+                        };
+                        let n = *b as f64 + r * self.strength as f64;
+                        *b = if n < 0.0 { 0 } else if n > 255.0 { 255 } else { n as u8 };
+                    }
+                }
+            }
+            if self.moving {
+                self.seed = state;
+            }
+            out.send(Frame::Video(v));
+        }
+        Ok(())
+    }
+}
+
+/// Fills in the lines of one field from the lines around them.
+pub struct Deinterlace {
+    bottom: bool,
+}
+
+impl Deinterlace {
+    pub fn new(a: &Args) -> Result<Deinterlace> {
+        Ok(Deinterlace { bottom: a.text(&["parity"], "tff") == "bff" })
+    }
+}
+
+impl Filter for Deinterlace {
+    fn accept(&self, _pad: usize, _input: &StreamInfo) -> Accept {
+        single_planes()
+    }
+
+    fn setup(&mut self, inputs: &[StreamInfo]) -> Result<Vec<StreamInfo>> {
+        Ok(vec![inputs[0].clone()])
+    }
+
+    fn push(&mut self, _pad: usize, frame: Frame, out: &mut Output) -> Result<()> {
+        if let Frame::Video(mut v) = frame {
+            for p in 0..v.planes.len() {
+                let from = v.planes[p].clone();
+                let (w, h) = (from.width as i64, from.height);
+                let mut y = if self.bottom { 0 } else { 1 };
+                while y < h {
+                    let up = if y > 0 { y - 1 } else { y + 1 };
+                    let down = if y + 1 < h { y + 1 } else { up };
+                    if up >= h {
+                        break;
+                    }
+                    for x in 0..w {
+                        let at = |x: i64, y: usize| from.at(if x < 0 { 0 } else if x >= w { w - 1 } else { x } as usize, y) as i32;
+                        // The way along which the lines above and below agree best.
+                        let mut best = (at(x, up) + at(x, down)) / 2;
+                        let score = |d: i64| {
+                            (at(x + d - 1, up) - at(x - d - 1, down)).abs()
+                                + (at(x + d, up) - at(x - d, down)).abs()
+                                + (at(x + d + 1, up) - at(x - d + 1, down)).abs()
+                        };
+                        let mut least = score(0) - 1;
+                        for way in [-1i64, 1] {
+                            for d in 1..3 {
+                                let s = score(way * d);
+                                if s >= least {
+                                    break;
+                                }
+                                least = s;
+                                best = (at(x + way * d, up) + at(x - way * d, down)) / 2;
+                            }
+                        }
+                        v.planes[p].set(x as usize, y, best as u8);
+                    }
+                    y += 2;
+                }
+            }
+            out.send(Frame::Video(v));
+        }
+        Ok(())
+    }
+}

@@ -1,0 +1,384 @@
+//! The headers that WAV and AVI share.
+
+use avutil::bytes::{le16, le32, put_le16, put_le32};
+use avutil::dict::Dict;
+use avutil::error::{fail, Result};
+use avutil::pixfmt::PixFmt;
+use avutil::rational::Rational;
+use avutil::stream::{CodecId, StreamInfo};
+
+const TAGS: [(u32, CodecId, u32); 16] = [
+    (1, CodecId::PcmU8, 8),
+    (1, CodecId::PcmS16le, 16),
+    (1, CodecId::PcmS24le, 24),
+    (1, CodecId::PcmS32le, 32),
+    (3, CodecId::PcmF32le, 32),
+    (3, CodecId::PcmF64le, 64),
+    (6, CodecId::PcmAlaw, 0),
+    (7, CodecId::PcmMulaw, 0),
+    (2, CodecId::AdpcmMs, 0),
+    (0x11, CodecId::AdpcmImaWav, 0),
+    (0x55, CodecId::Mp3, 0),
+    (0xff, CodecId::Aac, 0),
+    (0x1602, CodecId::Aac, 0),
+    (0x2000, CodecId::Ac3, 0),
+    (0xf1ac, CodecId::Flac, 0),
+    (0x566f, CodecId::Vorbis, 0),
+];
+
+pub fn wave_tag(codec: CodecId) -> Option<u32> {
+    for &(tag, c, _) in TAGS.iter() {
+        if c == codec {
+            return Some(tag);
+        }
+    }
+    None
+}
+
+/// The GUID that follows the tag in the extensible form.
+const SUBFORMAT: [u8; 12] = [0, 0, 0x10, 0, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71];
+
+pub fn channel_mask(channels: usize) -> u32 {
+    match channels {
+        1 => 0x4,
+        2 => 0x3,
+        3 => 0xb,
+        4 => 0x107,
+        5 => 0x37,
+        6 => 0x3f,
+        7 => 0x70f,
+        8 => 0x63f,
+        _ => 0,
+    }
+}
+
+pub fn read_wave_format(b: &[u8]) -> Result<StreamInfo> {
+    if b.len() < 14 {
+        return fail("the sound format's header is too short".to_string());
+    }
+    let mut tag = le16(b, 0);
+    let channels = le16(b, 2) as usize;
+    let rate = le32(b, 4);
+    let mut bits = if b.len() >= 16 { le16(b, 14) } else { 8 };
+    let mut extra: Vec<u8> = Vec::new();
+    if b.len() >= 18 {
+        let n = le16(b, 16) as usize;
+        let end = if 18 + n < b.len() { 18 + n } else { b.len() };
+        extra = b[18..end].to_vec();
+    }
+    if tag == 0xfffe && extra.len() >= 22 {
+        let valid = le16(&extra, 0);
+        if valid > 0 && valid <= bits {
+            bits = (valid + 7) / 8 * 8;
+        }
+        tag = le32(&extra, 6);
+        extra.drain(..22);
+    }
+    let mut codec = CodecId::None;
+    for &(t, c, w) in TAGS.iter() {
+        if t == tag && (w == 0 || w == bits) {
+            codec = c;
+            break;
+        }
+    }
+    if codec == CodecId::None {
+        return fail(format!("unknown sound format {:#x} with {} bits", tag, bits));
+    }
+    if channels == 0 || rate == 0 {
+        return fail("the sound format has no channels or no rate".to_string());
+    }
+    let mut s = StreamInfo::audio(codec, rate, channels);
+    s.bit_rate = le32(b, 8) as i64 * 8;
+    s.block_align = le16(b, 12) as usize;
+    s.bits_per_sample = bits;
+    s.extradata = extra;
+    if codec.is_pcm() {
+        s.bits_per_sample = codec.pcm_bits();
+        s.block_align = channels * codec.pcm_bits() as usize / 8;
+        s.bit_rate = s.block_align as i64 * 8 * rate as i64;
+    }
+    if (codec == CodecId::AdpcmImaWav || codec == CodecId::AdpcmMs) && s.extradata.len() >= 2 {
+        s.frame_size = le16(&s.extradata, 0) as usize;
+    }
+    s.tag = format!("[{}][{}][0][0]", tag & 255, tag >> 8);
+    Ok(s)
+}
+
+pub fn write_wave_format(s: &StreamInfo) -> Result<Vec<u8>> {
+    let tag = match wave_tag(s.codec) {
+        Some(t) => t,
+        None => return fail(format!("{} can't be kept in WAV or AVI", s.codec.name())),
+    };
+    let pcm = s.codec.is_pcm();
+    let bits = if pcm {
+        s.codec.pcm_bits()
+    } else if s.codec == CodecId::AdpcmImaWav || s.codec == CodecId::AdpcmMs {
+        4
+    } else if s.codec == CodecId::Flac {
+        s.bits_per_sample
+    } else {
+        0
+    };
+    let align = if pcm {
+        s.channels * bits as usize / 8
+    } else if s.block_align > 0 {
+        s.block_align
+    } else {
+        1
+    };
+    let bytes_a_second = if pcm { align as i64 * s.sample_rate as i64 } else { s.bit_rate / 8 };
+    let extensible = pcm && (s.channels > 2 || s.sample_rate > 48000 || bits > 16);
+    let mut o = Vec::new();
+    put_le16(&mut o, if extensible { 0xfffe } else { tag });
+    put_le16(&mut o, s.channels as u32);
+    put_le32(&mut o, s.sample_rate);
+    put_le32(&mut o, bytes_a_second as u32);
+    put_le16(&mut o, align as u32);
+    put_le16(&mut o, bits);
+    if s.codec == CodecId::Mp3 {
+        put_le16(&mut o, 12);
+        put_le16(&mut o, 1);
+        put_le32(&mut o, 2);
+        put_le16(&mut o, if s.frame_size > 0 { s.frame_size as u32 } else { 1152 });
+        put_le16(&mut o, 1);
+        put_le16(&mut o, 0);
+    } else if extensible {
+        put_le16(&mut o, 22);
+        put_le16(&mut o, bits);
+        put_le32(&mut o, channel_mask(s.channels));
+        put_le32(&mut o, tag);
+        o.extend_from_slice(&SUBFORMAT);
+    } else if !pcm {
+        put_le16(&mut o, s.extradata.len() as u32);
+        o.extend_from_slice(&s.extradata);
+    }
+    Ok(o)
+}
+
+const INFO_KEYS: [(&[u8; 4], &str); 12] = [
+    (b"IART", "artist"),
+    (b"ICMT", "comment"),
+    (b"ICOP", "copyright"),
+    (b"ICRD", "date"),
+    (b"IGNR", "genre"),
+    (b"ILNG", "language"),
+    (b"INAM", "title"),
+    (b"IPRD", "album"),
+    (b"IPRT", "track"),
+    (b"ITRK", "track"),
+    (b"ISFT", "encoder"),
+    (b"ITCH", "encoded_by"),
+];
+
+/// Reads the body of a `LIST` chunk of kind `INFO`, after the kind.
+pub fn read_info(b: &[u8], meta: &mut Dict) {
+    let mut at = 0;
+    while at + 8 <= b.len() {
+        let n = le32(b, at + 4) as usize;
+        if n > b.len() - at - 8 {
+            break;
+        }
+        let mut body = &b[at + 8..at + 8 + n];
+        while !body.is_empty() && body[body.len() - 1] == 0 {
+            body = &body[..body.len() - 1];
+        }
+        for &(tag, key) in INFO_KEYS.iter() {
+            if &b[at..at + 4] == &tag[..] {
+                meta.set(key, &String::from_utf8_lossy(body));
+            }
+        }
+        at += 8 + n + (n & 1);
+    }
+}
+
+/// Writes a whole `LIST` chunk, or nothing if no key has a place in it.
+pub fn write_info(meta: &Dict) -> Vec<u8> {
+    let mut body = b"INFO".to_vec();
+    for &(tag, key) in INFO_KEYS.iter() {
+        if tag == b"IPRT" && meta.get("track").is_some() || tag == b"ITRK" {
+            if tag == b"ITRK" {
+                continue;
+            }
+        }
+        if let Some(v) = meta.get(key) {
+            body.extend_from_slice(tag);
+            put_le32(&mut body, v.len() as u32 + 1);
+            body.extend_from_slice(v.as_bytes());
+            body.push(0);
+            if (v.len() + 1) & 1 == 1 {
+                body.push(0);
+            }
+        }
+    }
+    if body.len() == 4 {
+        return Vec::new();
+    }
+    let mut o = b"LIST".to_vec();
+    put_le32(&mut o, body.len() as u32);
+    o.extend_from_slice(&body);
+    o
+}
+
+const VIDEO_TAGS: [(&[u8; 4], CodecId); 22] = [
+    (b"H264", CodecId::H264),
+    (b"h264", CodecId::H264),
+    (b"X264", CodecId::H264),
+    (b"x264", CodecId::H264),
+    (b"avc1", CodecId::H264),
+    (b"AVC1", CodecId::H264),
+    (b"MJPG", CodecId::Mjpeg),
+    (b"mjpg", CodecId::Mjpeg),
+    (b"AVRn", CodecId::Mjpeg),
+    (b"MPNG", CodecId::Png),
+    (b"PNG1", CodecId::Png),
+    (b"FMP4", CodecId::Mpeg4),
+    (b"XVID", CodecId::Mpeg4),
+    (b"xvid", CodecId::Mpeg4),
+    (b"DIVX", CodecId::Mpeg4),
+    (b"DX50", CodecId::Mpeg4),
+    (b"mp4v", CodecId::Mpeg4),
+    (b"HEVC", CodecId::Hevc),
+    (b"H265", CodecId::Hevc),
+    (b"VP80", CodecId::Vp8),
+    (b"VP90", CodecId::Vp9),
+    (b"AV01", CodecId::Av1),
+];
+
+const RAW_TAGS: [(&[u8; 4], PixFmt); 14] = [
+    (b"I420", PixFmt::Yuv420p),
+    (b"IYUV", PixFmt::Yuv420p),
+    (b"Y42B", PixFmt::Yuv422p),
+    (b"444P", PixFmt::Yuv444p),
+    (b"Y41B", PixFmt::Yuv411p),
+    (b"YUY2", PixFmt::Yuyv422),
+    (b"UYVY", PixFmt::Uyvy422),
+    (b"NV12", PixFmt::Nv12),
+    (b"NV21", PixFmt::Nv21),
+    (b"Y800", PixFmt::Gray8),
+    (b"Y8  ", PixFmt::Gray8),
+    (b"GREY", PixFmt::Gray8),
+    (b"RGBA", PixFmt::Rgba),
+    (b"BGRA", PixFmt::Bgra),
+];
+
+pub fn video_codec(tag: &[u8]) -> CodecId {
+    for &(t, c) in VIDEO_TAGS.iter() {
+        if &t[..] == tag {
+            return c;
+        }
+    }
+    CodecId::None
+}
+
+pub fn raw_format(tag: &[u8]) -> PixFmt {
+    for &(t, f) in RAW_TAGS.iter() {
+        if &t[..] == tag {
+            return f;
+        }
+    }
+    PixFmt::None
+}
+
+pub fn raw_tag(fmt: PixFmt) -> Option<[u8; 4]> {
+    for &(t, f) in RAW_TAGS.iter() {
+        if f == fmt {
+            return Some(*t);
+        }
+    }
+    None
+}
+
+/// Whether a raw format is kept as a Windows bitmap, with rows padded to 4 bytes.
+pub fn is_bitmap(fmt: PixFmt) -> bool {
+    fmt == PixFmt::Bgr24 || fmt == PixFmt::Bgr0 || fmt == PixFmt::Bgra
+}
+
+pub struct BitmapHeader {
+    pub info: StreamInfo,
+    /// Raw rows that are padded to 4 bytes.
+    pub bitmap: bool,
+    pub bottom_up: bool,
+}
+
+/// Reads a `BITMAPINFOHEADER` and what follows it.
+pub fn read_bitmap_header(b: &[u8], rate: Rational) -> Result<BitmapHeader> {
+    if b.len() < 40 {
+        return fail("the picture format's header is too short".to_string());
+    }
+    let width = le32(b, 4) as i32;
+    let height = le32(b, 8) as i32;
+    let bits = le16(b, 14);
+    let tag = [b[16], b[17], b[18], b[19]];
+    if width <= 0 || height == 0 || width > 65536 || height.unsigned_abs() > 65536 {
+        return fail(format!("bad picture size {}x{}", width, height));
+    }
+    let (w, h) = (width as usize, height.unsigned_abs() as usize);
+    let mut s = StreamInfo::video(CodecId::None, w, h, rate);
+    let mut bitmap = false;
+    if tag == [0, 0, 0, 0] || &tag == b"DIB " {
+        s.codec = CodecId::RawVideo;
+        s.pix_fmt = match bits {
+            24 => PixFmt::Bgr24,
+            32 => PixFmt::Bgr0,
+            8 => PixFmt::Gray8,
+            n => return fail(format!("raw pictures with {} bits aren't supported", n)),
+        };
+        bitmap = true;
+    } else {
+        s.tag = String::from_utf8_lossy(&tag).to_string();
+        s.codec = video_codec(&tag);
+        if s.codec == CodecId::None {
+            s.pix_fmt = raw_format(&tag);
+            if s.pix_fmt != PixFmt::None {
+                s.codec = CodecId::RawVideo;
+            }
+        }
+        s.extradata = b[40..].to_vec();
+    }
+    s.bits_per_sample = bits;
+    Ok(BitmapHeader { info: s, bitmap, bottom_up: height > 0 })
+}
+
+pub fn write_bitmap_header(s: &StreamInfo) -> Result<Vec<u8>> {
+    let mut o = Vec::new();
+    let raw = s.codec == CodecId::RawVideo;
+    let mut bits = 24;
+    let mut tag = [0u8; 4];
+    let mut height = s.height as i32;
+    if raw {
+        bits = s.pix_fmt.bits_per_pixel();
+        if is_bitmap(s.pix_fmt) {
+            height = -height;
+        } else {
+            match raw_tag(s.pix_fmt) {
+                Some(t) => tag = t,
+                None => return fail(format!("AVI can't hold raw {}", s.pix_fmt.name())),
+            }
+        }
+    } else {
+        let mut found = false;
+        for &(t, c) in VIDEO_TAGS.iter() {
+            if c == s.codec {
+                tag = *t;
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            return fail(format!("{} can't be kept in AVI", s.codec.name()));
+        }
+    }
+    let extra: &[u8] = if s.codec == CodecId::H264 { &[] } else { &s.extradata };
+    put_le32(&mut o, 40 + extra.len() as u32);
+    put_le32(&mut o, s.width as u32);
+    put_le32(&mut o, height as u32);
+    put_le16(&mut o, 1);
+    put_le16(&mut o, bits);
+    o.extend_from_slice(&tag);
+    put_le32(&mut o, ((s.width * bits as usize).div_ceil(32) * 4 * s.height) as u32);
+    for _ in 0..4 {
+        put_le32(&mut o, 0);
+    }
+    o.extend_from_slice(extra);
+    Ok(o)
+}

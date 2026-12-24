@@ -1,0 +1,273 @@
+//! Files with nothing around a codec's own bytes: raw video, H.264, and pictures in a row.
+
+use crate::format::{Container, Demuxer, Muxer};
+use avcodec::nal;
+use avutil::dict::Dict;
+use avutil::error::{err, Result};
+use avutil::frame::Packet;
+use avutil::io::{Sink, Source};
+use avutil::pixfmt::PixFmt;
+use avutil::rational::{rescale, Rational, NOPTS};
+use avutil::stream::{CodecId, MediaType, StreamInfo};
+
+pub struct RawVideoDemuxer {
+    source: Source,
+    container: Container,
+    size: usize,
+    next: i64,
+}
+
+impl RawVideoDemuxer {
+    pub fn new(source: Source, w: usize, h: usize, fmt: PixFmt, rate: Rational) -> Result<RawVideoDemuxer> {
+        if w == 0 || h == 0 {
+            return err("raw video needs -video_size (-s)");
+        }
+        let size = fmt.image_size(w, h);
+        let mut s = StreamInfo::video(CodecId::RawVideo, w, h, rate);
+        s.pix_fmt = fmt;
+        s.frames = (source.len() / size as u64) as i64;
+        s.duration = s.frames;
+        s.start_time = 0;
+        s.bit_rate = (size as f64 * 8.0 * rate.to_f64()) as i64;
+        let mut c = Container::new("rawvideo");
+        c.start_time = 0;
+        c.duration = rescale(s.duration, s.time_base, Rational::new(1, 1_000_000));
+        c.bit_rate = s.bit_rate;
+        c.streams.push(s);
+        Ok(RawVideoDemuxer { source, container: c, size, next: 0 })
+    }
+}
+
+impl Demuxer for RawVideoDemuxer {
+    fn container(&self) -> &Container {
+        &self.container
+    }
+
+    fn next_packet(&mut self) -> Result<Option<Packet>> {
+        let pos = self.source.pos() as i64;
+        let bytes = self.source.read_up_to(self.size)?;
+        if bytes.len() < self.size {
+            return Ok(None);
+        }
+        let mut p = Packet::new(bytes);
+        p.pts = self.next;
+        p.dts = self.next;
+        p.duration = 1;
+        p.pos = pos;
+        self.next += 1;
+        Ok(Some(p))
+    }
+
+    fn seek_to(&mut self, us: i64) -> Result<bool> {
+        let at = rescale(us, Rational::new(1, 1_000_000), self.container.streams[0].time_base);
+        self.next = if at < 0 { 0 } else { at };
+        self.source.seek(self.next as u64 * self.size as u64);
+        Ok(true)
+    }
+}
+
+/// Packets that were all found when the file was opened.
+pub struct ListDemuxer {
+    container: Container,
+    bytes: Vec<u8>,
+    parts: Vec<(usize, usize, bool)>,
+    next: usize,
+    /// Whether the order of decoding is the order of showing.
+    in_order: bool,
+}
+
+impl ListDemuxer {
+    pub fn h264(mut source: Source, rate: Option<Rational>) -> Result<ListDemuxer> {
+        let bytes = source.read_all()?;
+        let units = nal::split(&bytes);
+        let mut parts: Vec<(usize, usize, bool)> = Vec::new();
+        let mut start = usize::MAX;
+        let mut has_picture = false;
+        let mut key = false;
+        for &(s, e) in &units {
+            let kind = bytes[s] & 31;
+            // The start code belongs to the unit, with a zero before it if there is one.
+            let from = if s >= 4 && bytes[s - 4] == 0 { s - 4 } else { s - 3 };
+            if start == usize::MAX {
+                start = from;
+            } else if has_picture && nal::starts_picture(&bytes[s..e]) {
+                parts.push((start, from, key));
+                start = from;
+                has_picture = false;
+                key = false;
+            }
+            if kind == 1 || kind == 5 {
+                has_picture = true;
+                key |= kind == 5;
+            }
+        }
+        if has_picture {
+            parts.push((start, bytes.len(), key));
+        }
+        if parts.is_empty() {
+            return err("the H.264 stream has no pictures");
+        }
+        let c = nal::config_of(&bytes[..parts[0].1]);
+        let mut extra = Vec::new();
+        for u in c.sps.iter().chain(c.pps.iter()) {
+            extra.extend_from_slice(&[0, 0, 0, 1]);
+            extra.extend_from_slice(u);
+        }
+        let mut s = StreamInfo::new(MediaType::Video, CodecId::H264);
+        if let Some(r) = rate {
+            s.frame_rate = r;
+        }
+        nal::describe(&extra, &mut s);
+        if !s.frame_rate.is_valid() {
+            s.frame_rate = Rational::new(25, 1);
+        }
+        s.time_base = s.frame_rate.inverse();
+        s.extradata = extra;
+        let in_order = s.has_b_frames == 0;
+        let mut l = ListDemuxer { container: Container::new("h264"), bytes, parts, next: 0, in_order };
+        l.container.streams.push(s);
+        Ok(l)
+    }
+
+    /// JPEG or PNG pictures, one after another.
+    pub fn pictures(mut source: Source, codec: CodecId, rate: Option<Rational>) -> Result<ListDemuxer> {
+        let b = source.read_all()?;
+        let mut parts = Vec::new();
+        let mut at = 0;
+        while at < b.len() {
+            let n = if codec == CodecId::Mjpeg { jpeg_length(&b[at..]) } else { png_length(&b[at..]) };
+            if n == 0 {
+                break;
+            }
+            parts.push((at, at + n, true));
+            at += n;
+        }
+        if parts.is_empty() {
+            return err("there are no pictures");
+        }
+        let rate = match rate {
+            Some(r) => r,
+            None => Rational::new(25, 1),
+        };
+        let mut s = StreamInfo::video(codec, 0, 0, rate);
+        crate::image2::describe_picture(&b[parts[0].0..parts[0].1], codec, &mut s)?;
+        let name = if codec == CodecId::Mjpeg { "mjpeg" } else { "png_pipe" };
+        let mut l = ListDemuxer { container: Container::new(name), bytes: b, parts, next: 0, in_order: true };
+        l.container.streams.push(s);
+        Ok(l)
+    }
+}
+
+fn jpeg_length(b: &[u8]) -> usize {
+    let mut i = 2;
+    while i + 1 < b.len() {
+        if b[i] != 0xff || b[i + 1] == 0 || b[i + 1] == 0xff || (b[i + 1] >= 0xd0 && b[i + 1] <= 0xd8) {
+            i += 1;
+            continue;
+        }
+        if b[i + 1] == 0xd9 {
+            return i + 2;
+        }
+        if i + 4 > b.len() {
+            break;
+        }
+        i += 2 + avutil::bytes::be16(b, i + 2) as usize;
+    }
+    b.len()
+}
+
+fn png_length(b: &[u8]) -> usize {
+    let mut i = 8;
+    while i + 12 <= b.len() {
+        let n = avutil::bytes::be32(b, i) as usize;
+        let last = &b[i + 4..i + 8] == b"IEND";
+        i += 12 + n;
+        if last && i <= b.len() {
+            return i;
+        }
+    }
+    b.len()
+}
+
+impl Demuxer for ListDemuxer {
+    fn container(&self) -> &Container {
+        &self.container
+    }
+
+    fn next_packet(&mut self) -> Result<Option<Packet>> {
+        if self.next >= self.parts.len() {
+            return Ok(None);
+        }
+        let (s, e, key) = self.parts[self.next];
+        let mut p = Packet::new(self.bytes[s..e].to_vec());
+        p.dts = self.next as i64;
+        p.pts = if self.in_order { p.dts } else { NOPTS };
+        p.duration = 1;
+        p.key = key;
+        p.pos = s as i64;
+        self.next += 1;
+        Ok(Some(p))
+    }
+
+    fn seek_to(&mut self, us: i64) -> Result<bool> {
+        let at = rescale(us, Rational::new(1, 1_000_000), self.container.streams[0].time_base);
+        self.next = 0;
+        for i in 0..self.parts.len() {
+            if i as i64 > at {
+                break;
+            }
+            if self.parts[i].2 {
+                self.next = i;
+            }
+        }
+        Ok(true)
+    }
+}
+
+/// Writes packets with nothing between them.
+pub struct RawMuxer {
+    sink: Sink,
+    config: Option<nal::AvcConfig>,
+}
+
+impl RawMuxer {
+    pub fn new(sink: Sink) -> RawMuxer {
+        RawMuxer { sink, config: None }
+    }
+}
+
+impl Muxer for RawMuxer {
+    fn start(&mut self, streams: &mut Vec<StreamInfo>, _metadata: &Dict) -> Result<()> {
+        if streams.len() != 1 {
+            return err("this format holds exactly one stream");
+        }
+        let s = &mut streams[0];
+        if s.codec == CodecId::H264 {
+            self.config = nal::read_avcc(&s.extradata);
+        }
+        if s.kind == MediaType::Video && s.frame_rate.is_valid() {
+            s.time_base = s.frame_rate.inverse();
+        } else if s.sample_rate > 0 {
+            s.time_base = Rational::new(1, s.sample_rate as i64);
+        }
+        Ok(())
+    }
+
+    fn put(&mut self, p: &Packet) -> Result<()> {
+        match &self.config {
+            Some(c) => {
+                let b = nal::to_start_codes(&p.bytes, c);
+                self.sink.write(&b)
+            }
+            None => self.sink.write(&p.bytes),
+        }
+    }
+
+    fn end(&mut self, _streams: &[StreamInfo]) -> Result<()> {
+        self.sink.finish()
+    }
+
+    fn size(&self) -> u64 {
+        self.sink.pos()
+    }
+}

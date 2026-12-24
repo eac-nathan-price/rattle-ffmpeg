@@ -1,0 +1,42 @@
+//! What every decoder and encoder does.
+
+use avutil::dict::Dict;
+use avutil::error::Result;
+use avutil::frame::{Frame, Packet};
+use avutil::stream::StreamInfo;
+
+pub trait Decoder {
+    /// Decodes one packet, and adds each picture or stretch of sound that is ready.
+    fn decode(&mut self, packet: &Packet, out: &mut Vec<Frame>) -> Result<()>;
+
+    /// Gives what the decoder still holds at the end, or before a seek.
+    fn flush(&mut self, out: &mut Vec<Frame>) -> Result<()>;
+}
+
+pub trait Encoder {
+    /// The coded stream's parameters, with its extradata.
+    fn info(&self) -> StreamInfo;
+
+    fn encode(&mut self, frame: &Frame, out: &mut Vec<Packet>) -> Result<()>;
+
+    fn flush(&mut self, out: &mut Vec<Packet>) -> Result<()>;
+}
+
+/// What an encoder is asked for.
+pub struct EncoderConfig {
+    /// The input's format, and the codec to write.
+    pub input: StreamInfo,
+    pub bit_rate: i64,
+    /// `-q`, or a negative number if none was given.
+    pub quality: f64,
+    pub gop: usize,
+    /// The container keeps headers apart from the packets.
+    pub global_header: bool,
+    pub options: Dict,
+}
+
+impl EncoderConfig {
+    pub fn new(input: StreamInfo) -> EncoderConfig {
+        EncoderConfig { input, bit_rate: 0, quality: -1.0, gop: 0, global_header: false, options: Dict::new() }
+    }
+}

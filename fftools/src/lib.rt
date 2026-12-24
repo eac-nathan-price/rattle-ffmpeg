@@ -1,0 +1,13 @@
+//! What the `ffmpeg` and `ffprobe` programs share.
+
+#![dialect(Rust)]
+
+pub mod describe;
+pub mod lavfi;
+pub mod listing;
+pub mod options;
+pub mod output;
+pub mod probe;
+pub mod transcode;
+
+pub const VERSION: &str = "0.1.0";

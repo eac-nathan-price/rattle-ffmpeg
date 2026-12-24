@@ -1,0 +1,655 @@
+//! Filters that draw on a picture: boxes, grids, text and fades.
+
+use crate::filter::{to_components, Accept, Args, Filter, Output};
+use crate::geometry::{plane_shape, seconds, whole_bytes};
+use avutil::error::{fail, Result};
+use avutil::eval::Expr;
+use avutil::frame::{Frame, VideoFrame};
+use avutil::pixfmt::PixFmt;
+use avutil::rational::{rescale, Rational, NOPTS};
+use avutil::stream::StreamInfo;
+
+fn drawable() -> Accept {
+    let mut a = whole_bytes();
+    a.pixels.retain(|f| *f != PixFmt::Pal8);
+    a
+}
+
+/// The components of a color in the order of a plane's bytes, without alpha.
+fn plane_bytes(fmt: PixFmt, plane: usize, rgba: [u8; 4]) -> Vec<Option<u8>> {
+    let c = to_components(rgba, fmt);
+    if let Some(o) = swscale::pack::rgb_order(fmt) {
+        let mut v: Vec<Option<u8>> = vec![None; fmt.pixel_bytes()];
+        for k in 0..3 {
+            v[o[k]] = Some(c[k]);
+        }
+        return v;
+    }
+    match fmt {
+        PixFmt::Nv12 if plane == 1 => vec![Some(c[1]), Some(c[2])],
+        PixFmt::Nv21 if plane == 1 => vec![Some(c[2]), Some(c[1])],
+        PixFmt::Ya8 => vec![Some(to_components(rgba, PixFmt::Gray8)[0]), None],
+        _ if plane == 3 => vec![None],
+        _ => vec![Some(c[plane])],
+    }
+}
+
+/// Mixes a color into a picture. `cover` says how much of each pixel is covered, from 0 to 255.
+fn paint(f: &mut VideoFrame, x: i64, y: i64, w: usize, h: usize, rgba: [u8; 4], cover: &dyn Fn(usize, usize) -> u32) {
+    for p in 0..f.planes.len() {
+        let (sx, sy, step) = plane_shape(f.fmt, p);
+        let color = plane_bytes(f.fmt, p, rgba);
+        let (px0, py0) = (x >> sx, y >> sy);
+        let px1 = (x + w as i64 + (1 << sx) - 1) >> sx;
+        let py1 = (y + h as i64 + (1 << sy) - 1) >> sy;
+        let plane = &mut f.planes[p];
+        let (pw, ph) = ((plane.width / step) as i64, plane.height as i64);
+        for py in if py0 < 0 { 0 } else { py0 }..if py1 > ph { ph } else { py1 } {
+            let row = plane.row_mut(py as usize);
+            for px in if px0 < 0 { 0 } else { px0 }..if px1 > pw { pw } else { px1 } {
+                // A chroma pixel takes the mean of what covers its area.
+                let mut sum = 0;
+                for j in 0..1i64 << sy {
+                    for i in 0..1i64 << sx {
+                        let (cx, cy) = ((px << sx) + i - x, (py << sy) + j - y);
+                        if cx >= 0 && cy >= 0 && cx < w as i64 && cy < h as i64 {
+                            sum += cover(cx as usize, cy as usize);
+                        }
+                    }
+                }
+                let a = (sum >> (sx + sy)) * rgba[3] as u32;
+                if a == 0 {
+                    continue;
+                }
+                for k in 0..step {
+                    if let Some(c) = color[k] {
+                        let at = px as usize * step + k;
+                        let d = row[at] as u32;
+                        row[at] = ((d * (65025 - a) + c as u32 * a + 32512) / 65025) as u8;
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub struct DrawBox {
+    x: String,
+    y: String,
+    w: String,
+    h: String,
+    t: String,
+    color: [u8; 4],
+    grid: bool,
+    exprs: Vec<Expr>,
+    size: (f64, f64),
+    sar: f64,
+    tb: Rational,
+}
+
+const BOX_NAMES: [&str; 17] = [
+    "dar", "hsub", "vsub", "in_h", "ih", "in_w", "iw", "sar", "x", "y", "w", "h", "t", "fill", "max", "thickness", "time",
+];
+
+impl DrawBox {
+    pub fn new(a: &Args, grid: bool) -> Result<DrawBox> {
+        Ok(DrawBox {
+            x: a.text(&["x"], "0"),
+            y: a.text(&["y"], "0"),
+            w: a.text(&["width", "w"], "0"),
+            h: a.text(&["height", "h"], "0"),
+            t: a.text(&["thickness", "t"], if grid { "1" } else { "3" }),
+            color: a.color(&["color", "c"], "black")?,
+            grid,
+            exprs: Vec::new(),
+            size: (0.0, 0.0),
+            sar: 1.0,
+            tb: Rational::new(1, 1),
+        })
+    }
+}
+
+impl Filter for DrawBox {
+    fn accept(&self, _pad: usize, _input: &StreamInfo) -> Accept {
+        drawable()
+    }
+
+    fn setup(&mut self, inputs: &[StreamInfo]) -> Result<Vec<StreamInfo>> {
+        let i = &inputs[0];
+        self.exprs.clear();
+        for t in [&self.x, &self.y, &self.w, &self.h, &self.t] {
+            self.exprs.push(Expr::parse(t, &BOX_NAMES)?);
+        }
+        self.size = (i.width as f64, i.height as f64);
+        self.sar = if i.sar.is_valid() { i.sar.to_f64() } else { 1.0 };
+        self.tb = i.time_base;
+        Ok(vec![i.clone()])
+    }
+
+    fn push(&mut self, _pad: usize, frame: Frame, out: &mut Output) -> Result<()> {
+        if let Frame::Video(mut v) = frame {
+            let (iw, ih) = self.size;
+            let (sx, sy) = v.fmt.chroma_shift();
+            let n = f64::NAN;
+            let mut vars = [
+                iw / ih * self.sar, (1u32 << sx) as f64, (1u32 << sy) as f64, ih, ih, iw, iw, self.sar, n, n, n, n, n,
+                2147483647.0, 2147483647.0, n, seconds(v.pts, self.tb),
+            ];
+            // Each can use the others, so they are worked out more than once.
+            for _ in 0..3 {
+                for k in 0..5 {
+                    let r = self.exprs[k].eval(&vars);
+                    vars[8 + k] = r;
+                }
+            }
+            let mut r = [0i64; 5];
+            for k in 0..5 {
+                r[k] = if vars[8 + k].is_nan() { 0 } else { vars[8 + k] as i64 };
+            }
+            let w = if r[2] <= 0 { iw as i64 } else { r[2] };
+            let h = if r[3] <= 0 { ih as i64 } else { r[3] };
+            let (x, y, t) = (r[0], r[1], r[4]);
+            if self.grid {
+                let cover = |cx: usize, cy: usize| {
+                    let gx = (cx as i64 - x).rem_euclid(w);
+                    let gy = (cy as i64 - y).rem_euclid(h);
+                    if gx < t || gy < t { 255 } else { 0 }
+                };
+                let (fw, fh) = (v.width, v.height);
+                paint(&mut v, 0, 0, fw, fh, self.color, &cover);
+            } else {
+                let cover = |cx: usize, cy: usize| {
+                    let (cx, cy) = (cx as i64, cy as i64);
+                    if cx < t || cy < t || cx >= w - t || cy >= h - t { 255 } else { 0 }
+                };
+                paint(&mut v, x, y, w as usize, h as usize, self.color, &cover);
+            }
+            out.send(Frame::Video(v));
+        }
+        Ok(())
+    }
+}
+
+/// The characters from space to `~`, each as five columns of eight pixels with the top in the lowest bit.
+const FONT: [[u8; 5]; 95] = [
+    [0, 0, 0, 0, 0],
+    [0, 0, 0x5f, 0, 0],
+    [0, 7, 0, 7, 0],
+    [0x14, 0x7f, 0x14, 0x7f, 0x14],
+    [0x24, 0x2a, 0x7f, 0x2a, 0x12],
+    [0x23, 0x13, 8, 0x64, 0x62],
+    [0x36, 0x49, 0x56, 0x20, 0x50],
+    [0, 8, 7, 3, 0],
+    [0, 0x1c, 0x22, 0x41, 0],
+    [0, 0x41, 0x22, 0x1c, 0],
+    [0x2a, 0x1c, 0x7f, 0x1c, 0x2a],
+    [8, 8, 0x3e, 8, 8],
+    [0, 0x80, 0x70, 0x30, 0],
+    [8, 8, 8, 8, 8],
+    [0, 0, 0x60, 0x60, 0],
+    [0x20, 0x10, 8, 4, 2],
+    [0x3e, 0x51, 0x49, 0x45, 0x3e],
+    [0, 0x42, 0x7f, 0x40, 0],
+    [0x72, 0x49, 0x49, 0x49, 0x46],
+    [0x21, 0x41, 0x49, 0x4d, 0x33],
+    [0x18, 0x14, 0x12, 0x7f, 0x10],
+    [0x27, 0x45, 0x45, 0x45, 0x39],
+    [0x3c, 0x4a, 0x49, 0x49, 0x31],
+    [0x41, 0x21, 0x11, 9, 7],
+    [0x36, 0x49, 0x49, 0x49, 0x36],
+    [0x46, 0x49, 0x49, 0x29, 0x1e],
+    [0, 0, 0x14, 0, 0],
+    [0, 0x40, 0x34, 0, 0],
+    [0, 8, 0x14, 0x22, 0x41],
+    [0x14, 0x14, 0x14, 0x14, 0x14],
+    [0, 0x41, 0x22, 0x14, 8],
+    [2, 1, 0x59, 9, 6],
+    [0x3e, 0x41, 0x5d, 0x59, 0x4e],
+    [0x7c, 0x12, 0x11, 0x12, 0x7c],
+    [0x7f, 0x49, 0x49, 0x49, 0x36],
+    [0x3e, 0x41, 0x41, 0x41, 0x22],
+    [0x7f, 0x41, 0x41, 0x41, 0x3e],
+    [0x7f, 0x49, 0x49, 0x49, 0x41],
+    [0x7f, 9, 9, 9, 1],
+    [0x3e, 0x41, 0x41, 0x51, 0x73],
+    [0x7f, 8, 8, 8, 0x7f],
+    [0, 0x41, 0x7f, 0x41, 0],
+    [0x20, 0x40, 0x41, 0x3f, 1],
+    [0x7f, 8, 0x14, 0x22, 0x41],
+    [0x7f, 0x40, 0x40, 0x40, 0x40],
+    [0x7f, 2, 0x1c, 2, 0x7f],
+    [0x7f, 4, 8, 0x10, 0x7f],
+    [0x3e, 0x41, 0x41, 0x41, 0x3e],
+    [0x7f, 9, 9, 9, 6],
+    [0x3e, 0x41, 0x51, 0x21, 0x5e],
+    [0x7f, 9, 0x19, 0x29, 0x46],
+    [0x26, 0x49, 0x49, 0x49, 0x32],
+    [3, 1, 0x7f, 1, 3],
+    [0x3f, 0x40, 0x40, 0x40, 0x3f],
+    [0x1f, 0x20, 0x40, 0x20, 0x1f],
+    [0x3f, 0x40, 0x38, 0x40, 0x3f],
+    [0x63, 0x14, 8, 0x14, 0x63],
+    [3, 4, 0x78, 4, 3],
+    [0x61, 0x59, 0x49, 0x4d, 0x43],
+    [0, 0x7f, 0x41, 0x41, 0x41],
+    [2, 4, 8, 0x10, 0x20],
+    [0, 0x41, 0x41, 0x41, 0x7f],
+    [4, 2, 1, 2, 4],
+    [0x40, 0x40, 0x40, 0x40, 0x40],
+    [0, 3, 7, 8, 0],
+    [0x20, 0x54, 0x54, 0x78, 0x40],
+    [0x7f, 0x28, 0x44, 0x44, 0x38],
+    [0x38, 0x44, 0x44, 0x44, 0x28],
+    [0x38, 0x44, 0x44, 0x28, 0x7f],
+    [0x38, 0x54, 0x54, 0x54, 0x18],
+    [0, 8, 0x7e, 9, 2],
+    [0x18, 0xa4, 0xa4, 0x9c, 0x78],
+    [0x7f, 8, 4, 4, 0x78],
+    [0, 0x44, 0x7d, 0x40, 0],
+    [0x20, 0x40, 0x40, 0x3d, 0],
+    [0x7f, 0x10, 0x28, 0x44, 0],
+    [0, 0x41, 0x7f, 0x40, 0],
+    [0x7c, 4, 0x78, 4, 0x78],
+    [0x7c, 8, 4, 4, 0x78],
+    [0x38, 0x44, 0x44, 0x44, 0x38],
+    [0xfc, 0x18, 0x24, 0x24, 0x18],
+    [0x18, 0x24, 0x24, 0x18, 0xfc],
+    [0x7c, 8, 4, 4, 8],
+    [0x48, 0x54, 0x54, 0x54, 0x24],
+    [4, 4, 0x3f, 0x44, 0x24],
+    [0x3c, 0x40, 0x40, 0x20, 0x7c],
+    [0x1c, 0x20, 0x40, 0x20, 0x1c],
+    [0x3c, 0x40, 0x30, 0x40, 0x3c],
+    [0x44, 0x28, 0x10, 0x28, 0x44],
+    [0x4c, 0x90, 0x90, 0x90, 0x7c],
+    [0x44, 0x64, 0x54, 0x4c, 0x44],
+    [0, 8, 0x36, 0x41, 0],
+    [0, 0, 0x77, 0, 0],
+    [0, 0x41, 0x36, 8, 0],
+    [2, 1, 2, 4, 2],
+];
+
+fn dot(c: char, x: usize, y: usize) -> bool {
+    let n = c as u32;
+    let shape = if n >= 32 && n < 127 { FONT[n as usize - 32] } else { FONT[31] };
+    x < 5 && shape[x] >> y & 1 != 0
+}
+
+pub struct DrawText {
+    text: String,
+    expand: bool,
+    size: String,
+    x: String,
+    y: String,
+    alpha: String,
+    color: [u8; 4],
+    boxed: Option<[u8; 4]>,
+    box_width: i64,
+    border: i64,
+    border_color: [u8; 4],
+    shadow: (i64, i64),
+    shadow_color: [u8; 4],
+    spacing: i64,
+    exprs: Vec<Expr>,
+    tb: Rational,
+    n: f64,
+}
+
+const TEXT_NAMES: [&str; 22] = [
+    "w", "W", "main_w", "h", "H", "main_h", "tw", "text_w", "th", "text_h", "lh", "line_h", "t", "n", "max_glyph_h",
+    "max_glyph_w", "ascent", "descent", "x", "y", "sar", "dar",
+];
+
+impl DrawText {
+    pub fn new(a: &Args) -> Result<DrawText> {
+        let text = match a.get(&["textfile"]) {
+            Some(name) => std::fs::read_to_string(name)?,
+            None => a.text(&["text"], ""),
+        };
+        if text.is_empty() {
+            return fail("drawtext: there is no text".to_string());
+        }
+        Ok(DrawText {
+            text,
+            expand: a.text(&["expansion"], "normal") != "none",
+            size: a.text(&["fontsize"], "16"),
+            x: a.text(&["x"], "0"),
+            y: a.text(&["y"], "0"),
+            alpha: a.text(&["alpha"], "1"),
+            color: a.color(&["fontcolor"], "black")?,
+            boxed: if a.flag(&["box"], false)? { Some(a.color(&["boxcolor"], "white")?) } else { None },
+            box_width: a.integer(&["boxborderw"], 0)?,
+            border: a.integer(&["borderw"], 0)?,
+            border_color: a.color(&["bordercolor"], "black")?,
+            shadow: (a.integer(&["shadowx"], 0)?, a.integer(&["shadowy"], 0)?),
+            shadow_color: a.color(&["shadowcolor"], "black")?,
+            spacing: a.integer(&["line_spacing"], 0)?,
+            exprs: Vec::new(),
+            tb: Rational::new(1, 1),
+            n: 0.0,
+        })
+    }
+
+    /// Replaces `%{pts}`, `%{n}`, `%{e:...}` and others.
+    fn expanded(&self, t: f64, v: &VideoFrame) -> Result<String> {
+        if !self.expand {
+            return Ok(self.text.clone());
+        }
+        let c: Vec<char> = self.text.chars().collect();
+        let mut o = String::new();
+        let mut i = 0;
+        while i < c.len() {
+            if c[i] == '\\' && i + 1 < c.len() {
+                o.push(c[i + 1]);
+                i += 2;
+                continue;
+            }
+            if c[i] != '%' {
+                o.push(c[i]);
+                i += 1;
+                continue;
+            }
+            if i + 1 < c.len() && c[i + 1] == '%' {
+                o.push('%');
+                i += 2;
+                continue;
+            }
+            if i + 1 >= c.len() || c[i + 1] != '{' {
+                return fail(format!("stray % in '{}'", self.text));
+            }
+            let mut k = i + 2;
+            while k < c.len() && c[k] != '}' {
+                k += 1;
+            }
+            let inside: String = c[i + 2..k].iter().collect();
+            i = k + 1;
+            let parts: Vec<&str> = inside.split(|c: char| c == ':' || c == '\\').filter(|p| !p.is_empty()).collect();
+            let name = if parts.is_empty() { "" } else { parts[0] };
+            match name {
+                "n" | "frame_num" => o.push_str(&format!("{}", self.n as i64)),
+                "pts" => {
+                    if parts.len() > 1 && parts[1] == "hms" {
+                        let ms = (t.abs() * 1000.0).round() as i64;
+                        let sign = if t < 0.0 { "-" } else { "" };
+                        o.push_str(&format!(
+                            "{}{:02}:{:02}:{:02}.{:03}",
+                            sign,
+                            ms / 3_600_000,
+                            ms / 60_000 % 60,
+                            ms / 1000 % 60,
+                            ms % 1000
+                        ));
+                    } else {
+                        o.push_str(&format!("{:.6}", t));
+                    }
+                }
+                "pict_type" => o.push(match v.kind {
+                    avutil::frame::PictureType::I => 'I',
+                    avutil::frame::PictureType::P => 'P',
+                    avutil::frame::PictureType::B => 'B',
+                    _ => '?',
+                }),
+                "e" | "eif" | "expr" | "expr_int_format" => {
+                    if parts.len() < 2 {
+                        return fail(format!("'{}' needs an expression", inside));
+                    }
+                    let r = avutil::eval::eval(
+                        parts[1],
+                        &["n", "t", "w", "h"],
+                        &[self.n, t, v.width as f64, v.height as f64],
+                    )?;
+                    if name == "e" || name == "expr" {
+                        o.push_str(&format!("{:.6}", r));
+                    } else {
+                        let width = if parts.len() > 3 { parts[3].parse::<usize>().unwrap_or(0) } else { 0 };
+                        let n = r as i64;
+                        o.push_str(&match if parts.len() > 2 { parts[2] } else { "d" } {
+                            "x" => format!("{:0w$x}", n, w = width),
+                            "X" => format!("{:0w$X}", n, w = width),
+                            _ => format!("{:0w$}", n, w = width),
+                        });
+                    }
+                }
+                other => return fail(format!("unknown function '{}'", other)),
+            }
+        }
+        Ok(o)
+    }
+}
+
+impl Filter for DrawText {
+    fn accept(&self, _pad: usize, _input: &StreamInfo) -> Accept {
+        drawable()
+    }
+
+    fn setup(&mut self, inputs: &[StreamInfo]) -> Result<Vec<StreamInfo>> {
+        self.exprs.clear();
+        for t in [&self.size, &self.x, &self.y, &self.alpha] {
+            self.exprs.push(Expr::parse(t, &TEXT_NAMES)?);
+        }
+        self.tb = inputs[0].time_base;
+        Ok(vec![inputs[0].clone()])
+    }
+
+    fn push(&mut self, _pad: usize, frame: Frame, out: &mut Output) -> Result<()> {
+        if let Frame::Video(mut v) = frame {
+            let t = seconds(v.pts, self.tb);
+            let text = self.expanded(t, &v)?;
+            let lines: Vec<Vec<char>> = text.trim_end_matches('\n').split('\n').map(|l| l.chars().collect()).collect();
+            let (w, h) = (v.width as f64, v.height as f64);
+            let mut vars = [0.0; 22];
+            for k in 0..3 {
+                vars[k] = w;
+                vars[3 + k] = h;
+            }
+            vars[12] = t;
+            vars[13] = self.n;
+            vars[20] = 1.0;
+            vars[21] = w / h;
+            let size = self.exprs[0].eval(&vars);
+            let size = if size.is_nan() || size < 1.0 { 16.0 } else { size };
+            // The letters are 8 dots high with their tails, and 6 wide with the space after.
+            let unit = size / 8.0;
+            let mut longest = 0;
+            for l in &lines {
+                longest = if l.len() > longest { l.len() } else { longest };
+            }
+            let line = size.ceil() as i64 + self.spacing;
+            let tw = (longest as f64 * 6.0 * unit).ceil() as i64;
+            let th = line * lines.len() as i64 - self.spacing;
+            for (k, value) in [(6, tw), (7, tw), (8, th), (9, th), (10, line), (11, line), (14, size as i64)] {
+                vars[k] = value as f64;
+            }
+            vars[15] = 6.0 * unit;
+            vars[16] = 7.0 * unit;
+            vars[17] = -unit;
+            for _ in 0..2 {
+                vars[18] = self.exprs[1].eval(&vars);
+                vars[19] = self.exprs[2].eval(&vars);
+            }
+            let (x, y) = (vars[18] as i64, vars[19] as i64);
+            let alpha = self.exprs[3].eval(&vars);
+            let alpha = if alpha.is_nan() || alpha > 1.0 { 1.0 } else if alpha < 0.0 { 0.0 } else { alpha };
+            let fade = |c: [u8; 4]| [c[0], c[1], c[2], (c[3] as f64 * alpha + 0.5) as u8];
+            self.n += 1.0;
+            if let Some(c) = self.boxed {
+                let b = self.box_width;
+                paint(&mut v, x - b, y - b, (tw + 2 * b) as usize, (th + 2 * b) as usize, fade(c), &|_, _| 255);
+            }
+            // How much of each pixel the letters cover, from 4 by 4 points in it.
+            let (cw, ch) = (tw as usize + 1, th as usize + 1);
+            let mut cover = vec![0u8; cw * ch];
+            for (n, l) in lines.iter().enumerate() {
+                let top = n * line as usize;
+                for py in 0..size.ceil() as usize {
+                    for px in 0..cw {
+                        let mut sum = 0u32;
+                        for j in 0..4 {
+                            for i in 0..4 {
+                                let dx = (px as f64 + (i as f64 + 0.5) / 4.0) / unit;
+                                let dy = (py as f64 + (j as f64 + 0.5) / 4.0) / unit;
+                                let at = dx as usize / 6;
+                                if at < l.len() && dy < 8.0 && dot(l[at], dx as usize % 6, dy as usize) {
+                                    sum += 1;
+                                }
+                            }
+                        }
+                        if top + py < ch {
+                            cover[(top + py) * cw + px] = (sum * 255 / 16) as u8;
+                        }
+                    }
+                }
+            }
+            if self.shadow != (0, 0) {
+                let at = |cx: usize, cy: usize| cover[cy * cw + cx] as u32;
+                paint(&mut v, x + self.shadow.0, y + self.shadow.1, cw, ch, fade(self.shadow_color), &at);
+            }
+            if self.border > 0 {
+                let b = self.border as usize;
+                let mut wide = vec![0u8; (cw + 2 * b) * (ch + 2 * b)];
+                for cy in 0..ch {
+                    for cx in 0..cw {
+                        let c = cover[cy * cw + cx];
+                        if c == 0 {
+                            continue;
+                        }
+                        for j in 0..2 * b + 1 {
+                            for i in 0..2 * b + 1 {
+                                let (dx, dy) = (i as i64 - b as i64, j as i64 - b as i64);
+                                if dx * dx + dy * dy <= (b * b + b) as i64 {
+                                    let o = &mut wide[(cy + j) * (cw + 2 * b) + cx + i];
+                                    *o = if c > *o { c } else { *o };
+                                }
+                            }
+                        }
+                    }
+                }
+                let at = |cx: usize, cy: usize| wide[cy * (cw + 2 * b) + cx] as u32;
+                let c = fade(self.border_color);
+                paint(&mut v, x - b as i64, y - b as i64, cw + 2 * b, ch + 2 * b, c, &at);
+            }
+            let at = |cx: usize, cy: usize| cover[cy * cw + cx] as u32;
+            paint(&mut v, x, y, cw, ch, fade(self.color), &at);
+            out.send(Frame::Video(v));
+        }
+        Ok(())
+    }
+}
+
+/// Goes from a color to the picture, or from the picture to a color.
+pub struct Fade {
+    away: bool,
+    start_n: i64,
+    count: i64,
+    start: Option<i64>,
+    length: Option<i64>,
+    color: [u8; 4],
+    alpha: bool,
+    tb: Rational,
+    rate: Rational,
+    n: i64,
+}
+
+impl Fade {
+    pub fn new(a: &Args) -> Result<Fade> {
+        Ok(Fade {
+            away: a.text(&["type", "t"], "in") == "out",
+            start_n: a.integer(&["start_frame", "s"], 0)?,
+            count: a.integer(&["nb_frames", "n"], 25)?,
+            start: a.duration(&["start_time", "st"])?,
+            length: a.duration(&["duration", "d"])?,
+            color: a.color(&["color", "c"], "black")?,
+            alpha: a.flag(&["alpha"], false)?,
+            tb: Rational::new(1, 1),
+            rate: Rational::new(25, 1),
+            n: 0,
+        })
+    }
+}
+
+impl Filter for Fade {
+    fn accept(&self, _pad: usize, _input: &StreamInfo) -> Accept {
+        if self.alpha {
+            Accept::pixels(&[PixFmt::Yuva420p, PixFmt::Rgba, PixFmt::Bgra, PixFmt::Argb, PixFmt::Abgr])
+        } else {
+            drawable()
+        }
+    }
+
+    fn setup(&mut self, inputs: &[StreamInfo]) -> Result<Vec<StreamInfo>> {
+        self.tb = inputs[0].time_base;
+        if inputs[0].frame_rate.is_valid() {
+            self.rate = inputs[0].frame_rate;
+        }
+        Ok(vec![inputs[0].clone()])
+    }
+
+    fn push(&mut self, _pad: usize, frame: Frame, out: &mut Output) -> Result<()> {
+        if let Frame::Video(mut v) = frame {
+            const MICROS: Rational = Rational::new(1, 1_000_000);
+            // How far the fade is, in 65536ths.
+            let part = if self.start.is_some() || self.length.is_some() {
+                let start = self.start.unwrap_or(0);
+                let length = match self.length {
+                    Some(l) => l,
+                    None => rescale(self.count, self.rate.inverse(), MICROS),
+                };
+                let t = if v.pts == NOPTS { 0 } else { rescale(v.pts, self.tb, MICROS) } - start;
+                if t <= 0 {
+                    0
+                } else if t >= length {
+                    65536
+                } else {
+                    (t as i128 * 65535 / length as i128) as i64
+                }
+            } else {
+                let per = 65536 / if self.count > 0 { self.count } else { 1 };
+                let d = self.n - self.start_n;
+                let f = if d < 0 { 0 } else { (d + if self.away { 1 } else { 0 }) * per };
+                if f > 65536 { 65536 } else { f }
+            };
+            self.n += 1;
+            let factor = if self.away { 65536 - part } else { part } as i32;
+            if factor < 65536 {
+                self.shade(&mut v, factor);
+            }
+            out.send(Frame::Video(v));
+        }
+        Ok(())
+    }
+}
+
+impl Fade {
+    fn shade(&self, v: &mut VideoFrame, factor: i32) {
+        let black = self.color[0] == 0 && self.color[1] == 0 && self.color[2] == 0;
+        for p in 0..v.planes.len() {
+            let (_, _, step) = plane_shape(v.fmt, p);
+            let color = plane_bytes(v.fmt, p, self.color);
+            for y in 0..v.planes[p].height {
+                let fmt = v.fmt;
+                for (x, b) in v.planes[p].row_mut(y).iter_mut().enumerate() {
+                    let d = *b as i32;
+                    if self.alpha {
+                        if color[x % step].is_none() {
+                            *b = ((d * factor + 32768) >> 16) as u8;
+                        }
+                        continue;
+                    }
+                    let c = match color[x % step] {
+                        Some(c) => c as i32,
+                        None => continue,
+                    };
+                    *b = if black && fmt.is_yuv() && p == 0 {
+                        // Luma goes toward black with the rounding that ffmpeg has.
+                        let level = if fmt.is_full_range() { 0 } else { 16 };
+                        ((d * factor + (level << 16) - level * factor + 32768) >> 16) as u8
+                    } else if fmt.is_yuv() && (p == 1 || p == 2) && black {
+                        ((d * factor + 8421367 - 128 * factor) >> 16) as u8
+                    } else {
+                        ((d * factor + c * (65536 - factor) + 32768) >> 16) as u8
+                    };
+                }
+            }
+        }
+    }
+}

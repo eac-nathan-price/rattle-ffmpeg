@@ -1,0 +1,443 @@
+//! GIF pictures and animations.
+//!
+//! A packet holds one picture: its control block, its descriptor and its coded pixels. The screen's
+//! descriptor and the global colors are the extradata.
+
+use crate::codec::{Decoder, Encoder, EncoderConfig};
+use avutil::bits::{LsbReader, LsbWriter};
+use avutil::bytes::{le16, put_le16, ByteReader};
+use avutil::error::{err, fail, Result};
+use avutil::frame::{Frame, Packet, PictureType, Plane, VideoFrame};
+use avutil::pixfmt::PixFmt;
+use avutil::stream::{CodecId, StreamInfo};
+
+fn read_colors(b: &[u8]) -> Vec<u32> {
+    let mut o = Vec::new();
+    for c in b.chunks(3) {
+        if c.len() == 3 {
+            o.push(0xff00_0000 | (c[0] as u32) << 16 | (c[1] as u32) << 8 | c[2] as u32);
+        }
+    }
+    o
+}
+
+fn unlzw(b: &[u8], size: u32, want: usize) -> Result<Vec<u8>> {
+    if size < 1 || size > 11 {
+        return err("gif: bad code size");
+    }
+    let clear = 1usize << size;
+    let end = clear + 1;
+    let mut r = LsbReader::new(b);
+    let mut out: Vec<u8> = Vec::with_capacity(want);
+    // Each code is an earlier stretch of the output, and one more byte.
+    let mut starts = vec![0usize; 4096];
+    let mut lens = vec![0usize; 4096];
+    let mut next = end + 1;
+    let mut width = size + 1;
+    let mut last: Option<usize> = None;
+    let mut last_at = 0;
+    while out.len() < want {
+        if r.pos + width as usize > b.len() * 8 {
+            break;
+        }
+        let code = r.get(width) as usize;
+        if code == clear {
+            next = end + 1;
+            width = size + 1;
+            last = None;
+            continue;
+        }
+        if code == end {
+            break;
+        }
+        let at = out.len();
+        if code < clear {
+            out.push(code as u8);
+        } else if code < next {
+            let (s, n) = (starts[code], lens[code]);
+            for i in 0..n {
+                let v = out[s + i];
+                out.push(v);
+            }
+        } else if code == next && last.is_some() {
+            let n = at - last_at;
+            for i in 0..n {
+                let v = out[last_at + i];
+                out.push(v);
+            }
+            let v = out[at];
+            out.push(v);
+        } else {
+            return err("gif: invalid code");
+        }
+        if last.is_some() && next < 4096 {
+            starts[next] = last_at;
+            lens[next] = at - last_at + 1;
+            next += 1;
+            if next == 1 << width && width < 12 {
+                width += 1;
+            }
+        }
+        last = Some(code);
+        last_at = at;
+    }
+    out.resize(want, 0);
+    Ok(out)
+}
+
+fn lzw(pixels: &[u8], size: u32) -> Vec<u8> {
+    let clear = 1u32 << size;
+    let mut w = LsbWriter::new();
+    // An open hash table from a prefix and a byte to a code.
+    let mut keys = vec![u32::MAX; 1 << 13];
+    let mut codes = vec![0u16; 1 << 13];
+    let mut next = clear + 2;
+    let mut width = size + 1;
+    w.put(width, clear);
+    let mut prefix = u32::MAX;
+    for &p in pixels {
+        if prefix == u32::MAX {
+            prefix = p as u32;
+            continue;
+        }
+        let key = prefix << 8 | p as u32;
+        let mut at = (key.wrapping_mul(0x9E37_79B1) >> 19) as usize;
+        let mut hit = false;
+        while keys[at] != u32::MAX {
+            if keys[at] == key {
+                hit = true;
+                break;
+            }
+            at = (at + 1) & 0x1fff;
+        }
+        if hit {
+            prefix = codes[at] as u32;
+            continue;
+        }
+        w.put(width, prefix);
+        prefix = p as u32;
+        if next < 4096 {
+            keys[at] = key;
+            codes[at] = next as u16;
+            if next == 1 << width {
+                width += 1;
+            }
+            next += 1;
+        } else {
+            w.put(width, clear);
+            for k in &mut keys {
+                *k = u32::MAX;
+            }
+            next = clear + 2;
+            width = size + 1;
+        }
+    }
+    if prefix != u32::MAX {
+        w.put(width, prefix);
+        if next == 1 << width && width < 12 {
+            width += 1;
+        }
+    }
+    w.put(width, clear + 1);
+    w.finish()
+}
+
+pub struct GifDecoder {
+    width: usize,
+    height: usize,
+    global: Vec<u32>,
+    canvas: Vec<u32>,
+    /// What to do with the last picture's area: its disposal, its place and the canvas before it.
+    dispose: u8,
+    area: (usize, usize, usize, usize),
+    before: Vec<u32>,
+}
+
+impl GifDecoder {
+    pub fn new(info: &StreamInfo) -> Result<GifDecoder> {
+        let e = &info.extradata;
+        if e.len() < 13 {
+            return err("gif: no header");
+        }
+        let width = le16(e, 6) as usize;
+        let height = le16(e, 8) as usize;
+        if width == 0 || height == 0 {
+            return err("gif: bad size");
+        }
+        let global = if e[10] & 0x80 != 0 { read_colors(&e[13..]) } else { Vec::new() };
+        Ok(GifDecoder {
+            width,
+            height,
+            global,
+            canvas: vec![0; width * height],
+            dispose: 0,
+            area: (0, 0, 0, 0),
+            before: Vec::new(),
+        })
+    }
+
+    fn clean_up(&mut self) {
+        let (x0, y0, w, h) = self.area;
+        if self.dispose == 2 {
+            for y in y0..y0 + h {
+                for x in x0..x0 + w {
+                    if x < self.width && y < self.height {
+                        self.canvas[y * self.width + x] = 0;
+                    }
+                }
+            }
+        } else if self.dispose == 3 && self.before.len() == self.canvas.len() {
+            self.canvas = std::mem::take(&mut self.before);
+        }
+        self.dispose = 0;
+    }
+}
+
+impl Decoder for GifDecoder {
+    fn decode(&mut self, packet: &Packet, out: &mut Vec<Frame>) -> Result<()> {
+        let mut r = ByteReader::new(&packet.bytes);
+        self.clean_up();
+        let mut clear: Option<u8> = None;
+        let mut dispose = 0;
+        loop {
+            let tag = r.u8()?;
+            if tag == 0x21 {
+                let kind = r.u8()?;
+                loop {
+                    let n = r.u8()? as usize;
+                    if n == 0 {
+                        break;
+                    }
+                    let b = r.take(n)?;
+                    if kind == 0xf9 && n >= 4 {
+                        dispose = b[0] >> 2 & 7;
+                        clear = if b[0] & 1 != 0 { Some(b[3]) } else { None };
+                    }
+                }
+                continue;
+            }
+            if tag != 0x2c {
+                return err("gif: unknown block");
+            }
+            break;
+        }
+        let x0 = r.le16()? as usize;
+        let y0 = r.le16()? as usize;
+        let w = r.le16()? as usize;
+        let h = r.le16()? as usize;
+        let flags = r.u8()?;
+        let colors = if flags & 0x80 != 0 { read_colors(r.take(3 << ((flags & 7) + 1))?) } else { self.global.clone() };
+        let size = r.u8()?;
+        let mut coded = Vec::new();
+        while r.left() > 0 {
+            let n = r.u8()? as usize;
+            if n == 0 {
+                break;
+            }
+            let n = if n > r.left() { r.left() } else { n };
+            coded.extend_from_slice(r.take(n)?);
+        }
+        if w * h > 1 << 28 {
+            return err("gif: picture is too large");
+        }
+        let pixels = unlzw(&coded, size, w * h)?;
+        if dispose == 3 {
+            self.before = self.canvas.clone();
+        }
+        let mut rows: Vec<usize> = Vec::with_capacity(h);
+        if flags & 0x40 != 0 {
+            for (start, step) in [(0, 8), (4, 8), (2, 4), (1, 2)] {
+                let mut y = start;
+                while y < h {
+                    rows.push(y);
+                    y += step;
+                }
+            }
+        } else {
+            for y in 0..h {
+                rows.push(y);
+            }
+        }
+        for i in 0..h {
+            let y = y0 + rows[i];
+            if y >= self.height {
+                continue;
+            }
+            for x in 0..w {
+                if x0 + x >= self.width {
+                    break;
+                }
+                let v = pixels[i * w + x];
+                if clear == Some(v) {
+                    continue;
+                }
+                let c = if (v as usize) < colors.len() { colors[v as usize] } else { 0xff00_0000 };
+                self.canvas[y * self.width + x0 + x] = c;
+            }
+        }
+        self.dispose = dispose;
+        self.area = (x0, y0, w, h);
+
+        let mut bytes = Vec::with_capacity(self.canvas.len() * 4);
+        for &c in &self.canvas {
+            bytes.extend_from_slice(&c.to_le_bytes());
+        }
+        let mut f = VideoFrame::new(1, 1, PixFmt::Gray8);
+        f.width = self.width;
+        f.height = self.height;
+        f.fmt = PixFmt::Bgra;
+        f.planes = vec![Plane { bytes, stride: self.width * 4, width: self.width * 4, height: self.height }];
+        f.pts = packet.pts;
+        f.duration = packet.duration;
+        f.key = packet.key;
+        f.kind = if packet.key { PictureType::I } else { PictureType::P };
+        out.push(Frame::Video(f));
+        Ok(())
+    }
+
+    fn flush(&mut self, _out: &mut Vec<Frame>) -> Result<()> {
+        Ok(())
+    }
+}
+
+pub struct GifEncoder {
+    info: StreamInfo,
+    /// The colors that a viewer has on screen, which later pictures only change in part.
+    shown: Vec<u32>,
+}
+
+impl GifEncoder {
+    pub fn new(config: &EncoderConfig) -> Result<GifEncoder> {
+        let mut info = config.input.clone();
+        if info.width > 65535 || info.height > 65535 {
+            return err("gif: picture is too large");
+        }
+        info.codec = CodecId::Gif;
+        let mut e = b"GIF89a".to_vec();
+        put_le16(&mut e, info.width as u32);
+        put_le16(&mut e, info.height as u32);
+        e.extend_from_slice(&[0x70, 0, 0]);
+        info.extradata = e;
+        Ok(GifEncoder { info, shown: Vec::new() })
+    }
+}
+
+impl Encoder for GifEncoder {
+    fn info(&self) -> StreamInfo {
+        self.info.clone()
+    }
+
+    fn encode(&mut self, frame: &Frame, out: &mut Vec<Packet>) -> Result<()> {
+        let v = match frame {
+            Frame::Video(v) => v,
+            _ => return Ok(()),
+        };
+        if v.fmt != PixFmt::Pal8 && v.fmt != PixFmt::Gray8 {
+            return fail(format!("gif can't hold {}", v.fmt.name()));
+        }
+        let (w, h) = (v.width, v.height);
+        let mut palette = v.palette.clone();
+        if v.fmt == PixFmt::Gray8 {
+            palette.clear();
+            for i in 0..256u32 {
+                palette.push(0xff00_0000 | i * 0x01_0101);
+            }
+        }
+        palette.resize(256, 0xff00_0000);
+        let mut now: Vec<u32> = Vec::with_capacity(w * h);
+        let mut used = [false; 256];
+        let mut has_clear = false;
+        for y in 0..h {
+            for &i in v.planes[0].row(y) {
+                let c = palette[i as usize];
+                used[i as usize] = true;
+                has_clear |= c >> 24 < 128;
+                now.push(c);
+            }
+        }
+        let key = self.shown.len() != now.len();
+        // The part that changed. A picture with holes is sent whole.
+        let (mut x0, mut y0, mut x1, mut y1) = (0, 0, w, h);
+        if !key && !has_clear {
+            x0 = w;
+            y0 = h;
+            x1 = 0;
+            y1 = 0;
+            for y in 0..h {
+                for x in 0..w {
+                    if now[y * w + x] != self.shown[y * w + x] {
+                        x0 = if x < x0 { x } else { x0 };
+                        y0 = if y < y0 { y } else { y0 };
+                        x1 = if x + 1 > x1 { x + 1 } else { x1 };
+                        y1 = y + 1;
+                    }
+                }
+            }
+            if x1 == 0 {
+                (x0, y0, x1, y1) = (0, 0, 1, 1);
+            }
+        }
+        // A color that means "as before" makes unchanged pixels cheap.
+        let mut spare: Option<u8> = None;
+        for i in 0..256 {
+            if palette[i] >> 24 < 128 {
+                spare = Some(i as u8);
+            }
+        }
+        if spare.is_none() && !key {
+            for i in 0..256 {
+                if !used[i] {
+                    spare = Some(i as u8);
+                }
+            }
+        }
+        let mut pixels = Vec::with_capacity((x1 - x0) * (y1 - y0));
+        for y in y0..y1 {
+            let row = v.planes[0].row(y);
+            for x in x0..x1 {
+                let same = !key && !has_clear && now[y * w + x] == self.shown[y * w + x];
+                match spare {
+                    Some(s) if same || now[y * w + x] >> 24 < 128 => pixels.push(s),
+                    _ => pixels.push(row[x]),
+                }
+            }
+        }
+        let mut o: Vec<u8> = vec![0x21, 0xf9, 4];
+        let dispose = if has_clear { 2 } else { 1 };
+        o.push(dispose << 2 | spare.is_some() as u8);
+        put_le16(&mut o, 0);
+        o.push(match spare {
+            Some(s) => s,
+            None => 0,
+        });
+        o.push(0);
+        o.push(0x2c);
+        put_le16(&mut o, x0 as u32);
+        put_le16(&mut o, y0 as u32);
+        put_le16(&mut o, (x1 - x0) as u32);
+        put_le16(&mut o, (y1 - y0) as u32);
+        o.push(0x87);
+        for &c in &palette {
+            o.extend_from_slice(&[(c >> 16 & 255) as u8, (c >> 8 & 255) as u8, (c & 255) as u8]);
+        }
+        o.push(8);
+        for part in lzw(&pixels, 8).chunks(255) {
+            o.push(part.len() as u8);
+            o.extend_from_slice(part);
+        }
+        o.push(0);
+        // After a picture with holes the screen is cleared, so the next one is sent whole.
+        self.shown = if has_clear { Vec::new() } else { now };
+        let mut p = Packet::new(o);
+        p.pts = v.pts;
+        p.dts = v.pts;
+        p.duration = v.duration;
+        p.key = key;
+        out.push(p);
+        Ok(())
+    }
+
+    fn flush(&mut self, _out: &mut Vec<Packet>) -> Result<()> {
+        Ok(())
+    }
+}

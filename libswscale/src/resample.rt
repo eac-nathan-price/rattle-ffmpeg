@@ -1,0 +1,258 @@
+//! Resizes one plane with a separable filter.
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kernel {
+    Neighbor,
+    Bilinear,
+    Bicubic,
+    Area,
+    Lanczos,
+    Gauss,
+}
+
+impl Kernel {
+    pub fn parse(name: &str) -> Option<Kernel> {
+        match name {
+            "neighbor" => Some(Kernel::Neighbor),
+            "bilinear" | "fast_bilinear" => Some(Kernel::Bilinear),
+            "bicubic" | "bicublin" => Some(Kernel::Bicubic),
+            "area" => Some(Kernel::Area),
+            "lanczos" | "sinc" | "spline" => Some(Kernel::Lanczos),
+            "gauss" => Some(Kernel::Gauss),
+            _ => None,
+        }
+    }
+
+    fn radius(self) -> f64 {
+        match self {
+            Kernel::Neighbor | Kernel::Area => 0.5,
+            Kernel::Bilinear => 1.0,
+            Kernel::Bicubic | Kernel::Gauss => 2.0,
+            Kernel::Lanczos => 3.0,
+        }
+    }
+
+    fn weight(self, x: f64) -> f64 {
+        let x = x.abs();
+        match self {
+            Kernel::Neighbor | Kernel::Area => {
+                if x <= 0.5 {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+            Kernel::Bilinear => {
+                if x < 1.0 {
+                    1.0 - x
+                } else {
+                    0.0
+                }
+            }
+            // B = 0 and C = 0.6, which is swscale's default.
+            Kernel::Bicubic => {
+                let c = 0.6;
+                if x < 1.0 {
+                    (2.0 - c) * x * x * x + (c - 3.0) * x * x + 1.0
+                } else if x < 2.0 {
+                    -c * x * x * x + 5.0 * c * x * x - 8.0 * c * x + 4.0 * c
+                } else {
+                    0.0
+                }
+            }
+            Kernel::Gauss => {
+                if x < 2.0 {
+                    (-2.0 * x * x).exp()
+                } else {
+                    0.0
+                }
+            }
+            Kernel::Lanczos => {
+                if x < 1e-9 {
+                    1.0
+                } else if x < 3.0 {
+                    let p = std::f64::consts::PI * x;
+                    3.0 * p.sin() * (p / 3.0).sin() / (p * p)
+                } else {
+                    0.0
+                }
+            }
+        }
+    }
+}
+
+const BITS: u32 = 14;
+
+/// For each output sample, the first input sample and `taps` weights that add up to `1 << BITS`.
+struct Taps {
+    taps: usize,
+    first: Vec<usize>,
+    weights: Vec<i32>,
+}
+
+/// `offset` is how far the output grid is moved, in input samples.
+fn plan(from: usize, to: usize, kernel: Kernel, offset: f64) -> Taps {
+    let ratio = from as f64 / to as f64;
+    if kernel == Kernel::Neighbor {
+        let mut first = Vec::with_capacity(to);
+        for i in 0..to {
+            let at = ((i as f64 + 0.5) * ratio + offset).floor();
+            let at = if at < 0.0 { 0 } else { at as usize };
+            first.push(if at >= from { from - 1 } else { at });
+        }
+        return Taps { taps: 1, first, weights: vec![1 << BITS; to] };
+    }
+    let stretch = if ratio > 1.0 { ratio } else { 1.0 };
+    let radius = kernel.radius() * stretch;
+    let mut taps = (radius * 2.0).ceil() as usize + 1;
+    if taps > from {
+        taps = from;
+    }
+    let mut first = Vec::with_capacity(to);
+    let mut weights = Vec::with_capacity(to * taps);
+    let mut raw: Vec<f64> = Vec::new();
+    for i in 0..to {
+        let center = (i as f64 + 0.5) * ratio - 0.5 + offset;
+        let start = (center - radius).ceil() as i64;
+        let mut low = start;
+        if low < 0 {
+            low = 0;
+        }
+        let last = (from - taps) as i64;
+        if low > last {
+            low = last;
+        }
+        raw.clear();
+        raw.resize(taps, 0.0);
+        let mut sum = 0.0;
+        // What falls outside the picture goes to its edge.
+        let end = (center + radius).floor() as i64;
+        let mut j = start;
+        while j <= end {
+            let mut w = 0.0;
+            if kernel == Kernel::Area && stretch > 1.0 {
+                // The share of the output sample that this input sample covers.
+                let left = if center - radius > j as f64 - 0.5 { center - radius } else { j as f64 - 0.5 };
+                let right = if center + radius < j as f64 + 0.5 { center + radius } else { j as f64 + 0.5 };
+                if right > left {
+                    w = right - left;
+                }
+            } else if kernel == Kernel::Area {
+                w = Kernel::Bilinear.weight(j as f64 - center);
+            } else {
+                w = kernel.weight((j as f64 - center) / stretch);
+            }
+            let mut k = j - low;
+            if k < 0 {
+                k = 0;
+            }
+            if k >= taps as i64 {
+                k = taps as i64 - 1;
+            }
+            raw[k as usize] += w;
+            sum += w;
+            j += 1;
+        }
+        if sum.abs() < 1e-9 {
+            let k = center.round() as i64 - low;
+            let k = if k < 0 { 0 } else { k as usize };
+            let k = if k >= taps { taps - 1 } else { k };
+            raw[k] = 1.0;
+            sum = 1.0;
+        }
+        let one = (1i32 << BITS) as f64;
+        let mut total = 0;
+        let mut best = 0;
+        let base = weights.len();
+        for k in 0..taps {
+            let w = (raw[k] / sum * one).round() as i32;
+            total += w;
+            weights.push(w);
+            if raw[k] > raw[best] {
+                best = k;
+            }
+        }
+        weights[base + best] += (1 << BITS) - total;
+        first.push(low as usize);
+    }
+    Taps { taps, first, weights }
+}
+
+#[inline]
+fn clip(v: i32) -> u8 {
+    if v < 0 {
+        0
+    } else if v > 255 {
+        255
+    } else {
+        v as u8
+    }
+}
+
+/// Resizes a plane of `sw` by `sh` bytes with no padding. The offsets move the output grid, in input samples.
+pub fn resize(
+    src: &[u8],
+    sw: usize,
+    sh: usize,
+    dw: usize,
+    dh: usize,
+    kernel: Kernel,
+    offset_x: f64,
+    offset_y: f64,
+) -> Vec<u8> {
+    if sw == dw && sh == dh && offset_x == 0.0 && offset_y == 0.0 {
+        return src.to_vec();
+    }
+    // Across first, which keeps 6 bits below the point.
+    let same_x = sw == dw && offset_x == 0.0;
+    let mut mid: Vec<i32> = Vec::with_capacity(dw * sh);
+    if same_x {
+        for &v in src {
+            mid.push((v as i32) << 6);
+        }
+    } else {
+        let t = plan(sw, dw, kernel, offset_x);
+        for y in 0..sh {
+            let row = &src[y * sw..y * sw + sw];
+            for x in 0..dw {
+                let at = t.first[x];
+                let w = &t.weights[x * t.taps..x * t.taps + t.taps];
+                let s = &row[at..at + t.taps];
+                let mut sum = 0i32;
+                for k in 0..t.taps {
+                    sum += w[k] * s[k] as i32;
+                }
+                mid.push((sum + 128) >> 8);
+            }
+        }
+    }
+    let mut out: Vec<u8> = Vec::with_capacity(dw * dh);
+    if sh == dh && offset_y == 0.0 {
+        for &v in &mid {
+            out.push(clip((v + 32) >> 6));
+        }
+        return out;
+    }
+    let t = plan(sh, dh, kernel, offset_y);
+    let mut acc = vec![0i32; dw];
+    for y in 0..dh {
+        for a in &mut acc {
+            *a = 1 << 19;
+        }
+        let at = t.first[y];
+        for k in 0..t.taps {
+            let w = t.weights[y * t.taps + k];
+            if w == 0 {
+                continue;
+            }
+            let row = &mid[(at + k) * dw..(at + k) * dw + dw];
+            for x in 0..dw {
+                acc[x] += w * row[x];
+            }
+        }
+        for &a in &acc {
+            out.push(clip(a >> 20));
+        }
+    }
+    out
+}

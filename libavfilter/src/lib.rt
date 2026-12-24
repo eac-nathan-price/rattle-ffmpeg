@@ -1,0 +1,18 @@
+//! Filters for pictures and sound, and the graphs that join them.
+
+#![dialect(Rust)]
+
+pub mod asource;
+pub mod audio;
+pub mod blur;
+pub mod draw;
+pub mod filter;
+pub mod geometry;
+pub mod graph;
+pub mod lut;
+pub mod multi;
+pub mod palette;
+pub mod registry;
+pub mod sync;
+pub mod timing;
+pub mod vsource;

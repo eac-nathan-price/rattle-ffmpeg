@@ -1,0 +1,113 @@
+//! `-formats`, `-codecs`, `-filters` and the other lists, and the help.
+
+use crate::VERSION;
+use avcodec::registry::{has_decoder, has_encoder};
+use avfilter::registry::FILTERS;
+use avformat::registry::FORMATS;
+use avutil::pixfmt;
+use avutil::stream::{layout_name, MediaType, CODECS};
+
+pub fn banner(program: &str) {
+    eprintln!("{} version {} (Rattle)", program, VERSION);
+    eprintln!("  written from scratch in Rattle, with no other libraries");
+}
+
+fn letter(kind: MediaType) -> char {
+    match kind {
+        MediaType::Video => 'V',
+        MediaType::Audio => 'A',
+        MediaType::Subtitle => 'S',
+        MediaType::Other => 'D',
+    }
+}
+
+pub fn formats(reads: bool, writes: bool) {
+    println!("File formats:\n D. = Demuxing supported\n .E = Muxing supported\n --");
+    let mut list: Vec<(&str, &str, bool, bool)> = Vec::new();
+    for f in FORMATS.iter() {
+        if f.reads && reads || f.writes && writes {
+            list.push((f.name, f.long_name, f.reads && reads, f.writes && writes));
+        }
+    }
+    if reads {
+        list.push(("lavfi", "Libavfilter virtual input device", true, false));
+    }
+    list.sort_unstable();
+    for (name, long, r, w) in list {
+        println!(" {}{} {:<15} {}", if r { 'D' } else { ' ' }, if w { 'E' } else { ' ' }, name, long);
+    }
+}
+
+pub fn codecs() {
+    println!("Codecs:\n D..... = Decoding supported\n .E.... = Encoding supported\n ..V... = Video codec");
+    println!(" ..A... = Audio codec\n ..S... = Subtitle codec\n -------");
+    for c in CODECS.iter() {
+        let d = if has_decoder(c.id) { 'D' } else { '.' };
+        let e = if has_encoder(c.id) { 'E' } else { '.' };
+        println!(" {}{}{}... {:<20} {}", d, e, letter(c.kind), c.name, c.long_name);
+    }
+}
+
+pub fn coders(encoders: bool) {
+    println!("{}:\n V..... = Video\n A..... = Audio\n S..... = Subtitle\n ------", if encoders { "Encoders" } else { "Decoders" });
+    for c in CODECS.iter() {
+        if if encoders { has_encoder(c.id) } else { has_decoder(c.id) } {
+            println!(" {}..... {:<20} {}", letter(c.kind), c.name, c.long_name);
+        }
+    }
+}
+
+pub fn filters() {
+    println!("Filters:\n  A = Audio input/output\n  V = Video input/output\n  N = Dynamic number and/or type of input/output");
+    println!("  | = Source or sink filter");
+    for f in FILTERS.iter() {
+        println!(" ... {:<17} {:<10} {}", f.name, f.shape, f.about);
+    }
+}
+
+pub fn pixel_formats() {
+    println!("Pixel formats:\nFLAGS NAME            NB_COMPONENTS BITS_PER_PIXEL\n-----");
+    for f in pixfmt::ALL.iter() {
+        println!("IO... {:<16}       {}             {:>2}", f.name(), f.components(), f.bits_per_pixel());
+    }
+}
+
+pub fn sample_formats() {
+    println!("name   depth");
+    for (n, d) in [("u8", 8), ("s16", 16), ("s32", 32), ("flt", 32), ("dbl", 64)] {
+        println!("{:<6} {:>4} ", n, d);
+    }
+}
+
+pub fn layouts() {
+    println!("Standard channel layouts:\nNAME           CHANNELS");
+    for n in 1..9 {
+        println!("{:<14} {}", layout_name(n), n);
+    }
+}
+
+pub fn help() {
+    println!("Universal media converter, written in Rattle");
+    println!("usage: ffmpeg [options] [[infile options] -i infile]... {{[outfile options] outfile}}...\n");
+    println!("Lists:");
+    println!("  -formats -muxers -demuxers -codecs -encoders -decoders -filters -pix_fmts -sample_fmts -layouts\n");
+    println!("Global options:");
+    println!("  -y / -n                overwrite output files, or never overwrite");
+    println!("  -v loglevel            quiet, error, warning, info, verbose or debug");
+    println!("  -hide_banner -nostats  print less");
+    println!("  -progress url          write progress for programs to read");
+    println!("  -filter_complex graph  a filter graph with any number of inputs and outputs\n");
+    println!("Per-file options:");
+    println!("  -f fmt                 the format; -f lavfi reads a filter graph as an input");
+    println!("  -c codec               the codec, or 'copy' to pass packets on as they are");
+    println!("  -ss time -t time -to time -sseof time  where to start and stop");
+    println!("  -itsoffset time -stream_loop n         shift or repeat an input");
+    println!("  -map [-]file[:spec][?] or [label]      choose streams");
+    println!("  -metadata key=value -map_metadata n    set or copy metadata");
+    println!("  -fs bytes -shortest                    limit the output\n");
+    println!("Video options:");
+    println!("  -r rate -s size -aspect a -pix_fmt fmt -vf graph -frames:v n -vn");
+    println!("  -b:v rate -q:v n -crf n -g n -fps_mode passthrough|cfr|vfr\n");
+    println!("Audio options:");
+    println!("  -ar rate -ac channels -sample_fmt fmt -af graph -b:a rate -an");
+}

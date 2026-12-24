@@ -1,0 +1,1142 @@
+//! Filters that change when frames are shown, or which ones are: fps, setpts, trim, select, fade and others.
+
+use crate::filter::{Accept, Args, Filter, Output};
+use avutil::error::{fail, Result};
+use avutil::eval::Expr;
+use avutil::frame::{AudioFrame, Frame, PictureType, VideoFrame};
+use avutil::pixfmt::PixFmt;
+use avutil::rational::{rescale, rescale_with, Rational, Rounding, NOPTS};
+use avutil::samplefmt::SampleFmt;
+use avutil::stream::{parse_layout, MediaType, StreamInfo};
+
+const MICROS: Rational = Rational::new(1, 1_000_000);
+
+/// Passes everything. `format` and `aformat` are this with a limit on what comes in.
+pub struct Pass {
+    accept: Accept,
+}
+
+impl Pass {
+    pub fn new() -> Pass {
+        Pass { accept: Accept::any() }
+    }
+
+    pub fn format(a: &Args) -> Result<Pass> {
+        let mut accept = Accept::any();
+        for name in a.text(&["pix_fmts"], "").split('|') {
+            match PixFmt::parse(name) {
+                Some(f) => accept.pixels.push(f),
+                None => return fail(format!("format: unknown pixel format '{}'", name)),
+            }
+        }
+        Ok(Pass { accept })
+    }
+
+    pub fn aformat(a: &Args) -> Result<Pass> {
+        let mut accept = Accept::any();
+        if let Some(v) = a.get(&["sample_fmts", "f"]) {
+            for name in v.split('|') {
+                match SampleFmt::parse(name) {
+                    Some(f) => accept.samples.push(f),
+                    None => return fail(format!("aformat: unknown sample format '{}'", name)),
+                }
+            }
+        }
+        if let Some(v) = a.get(&["sample_rates", "r"]) {
+            for name in v.split('|') {
+                match name.parse::<u32>() {
+                    Ok(f) if f > 0 => accept.rates.push(f),
+                    _ => return fail(format!("aformat: invalid rate '{}'", name)),
+                }
+            }
+        }
+        if let Some(v) = a.get(&["channel_layouts", "cl"]) {
+            for name in v.split('|') {
+                match parse_layout(name) {
+                    Some(f) => accept.channels.push(f),
+                    None => return fail(format!("aformat: unknown layout '{}'", name)),
+                }
+            }
+        }
+        Ok(Pass { accept })
+    }
+
+    pub fn aresample(a: &Args) -> Result<Pass> {
+        let mut accept = Accept::any();
+        let rate = a.integer(&["sample_rate", "osr", "out_sample_rate"], 0)?;
+        if rate > 0 && rate < 1 << 30 {
+            accept.rates.push(rate as u32);
+        }
+        if let Some(v) = a.get(&["osf", "out_sample_fmt"]) {
+            match SampleFmt::parse(v) {
+                Some(f) => accept.samples.push(f),
+                None => return fail(format!("aresample: unknown sample format '{}'", v)),
+            }
+        }
+        if let Some(v) = a.get(&["ocl", "out_chlayout", "out_channel_layout"]) {
+            match parse_layout(v) {
+                Some(f) => accept.channels.push(f),
+                None => return fail(format!("aresample: unknown layout '{}'", v)),
+            }
+        }
+        Ok(Pass { accept })
+    }
+}
+
+impl Filter for Pass {
+    fn accept(&self, _pad: usize, _input: &StreamInfo) -> Accept {
+        self.accept.clone()
+    }
+
+    fn setup(&mut self, inputs: &[StreamInfo]) -> Result<Vec<StreamInfo>> {
+        Ok(vec![inputs[0].clone()])
+    }
+
+    fn push(&mut self, _pad: usize, frame: Frame, out: &mut Output) -> Result<()> {
+        out.send(frame);
+        Ok(())
+    }
+}
+
+/// Takes frames and gives nothing.
+pub struct Drain {}
+
+impl Filter for Drain {
+    fn outputs(&self) -> usize {
+        0
+    }
+
+    fn setup(&mut self, _inputs: &[StreamInfo]) -> Result<Vec<StreamInfo>> {
+        Ok(Vec::new())
+    }
+
+    fn push(&mut self, _pad: usize, _frame: Frame, _out: &mut Output) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// Gives a steady rate, by repeating and dropping pictures.
+pub struct Fps {
+    rate: Rational,
+    start: Option<i64>,
+    rounding: Rounding,
+    from: Rational,
+    held: Option<VideoFrame>,
+    /// The time after the last picture given.
+    next: i64,
+    last_end: i64,
+}
+
+impl Fps {
+    pub fn new(a: &Args) -> Result<Fps> {
+        let rounding = match a.text(&["round"], "near").as_str() {
+            "near" | "4" => Rounding::Near,
+            "down" | "2" | "zero" | "0" => Rounding::Down,
+            "up" | "3" | "inf" | "1" => Rounding::Up,
+            other => return fail(format!("fps: unknown rounding '{}'", other)),
+        };
+        let rate = a.rate(&["fps"], Rational::new(25, 1))?;
+        let start = a.duration(&["start_time"])?.map(|us| rescale(us, MICROS, rate.inverse()));
+        Ok(Fps { rate, start, rounding, from: Rational::new(1, 1), held: None, next: NOPTS, last_end: NOPTS })
+    }
+
+    /// Gives the held picture until a time.
+    fn give(&mut self, until: i64, out: &mut Output) {
+        if let Some(h) = &self.held {
+            while self.next < until {
+                let mut f = h.clone();
+                f.pts = self.next;
+                f.duration = 1;
+                self.next += 1;
+                out.send(Frame::Video(f));
+            }
+        }
+    }
+}
+
+impl Filter for Fps {
+    fn setup(&mut self, inputs: &[StreamInfo]) -> Result<Vec<StreamInfo>> {
+        let mut o = inputs[0].clone();
+        self.from = o.time_base;
+        o.time_base = self.rate.inverse();
+        o.frame_rate = self.rate;
+        Ok(vec![o])
+    }
+
+    fn push(&mut self, _pad: usize, frame: Frame, out: &mut Output) -> Result<()> {
+        if let Frame::Video(v) = frame {
+            if v.pts == NOPTS {
+                return Ok(());
+            }
+            let to = self.rate.inverse();
+            let at = rescale_with(v.pts, self.from, to, self.rounding);
+            if self.next == NOPTS {
+                self.next = match self.start {
+                    Some(s) => s,
+                    None => at,
+                };
+                if self.start.is_some() && at > self.next {
+                    self.held = Some(v.clone());
+                }
+            }
+            self.give(at, out);
+            self.last_end = rescale_with(v.pts + v.duration, self.from, to, self.rounding);
+            if v.duration == 0 {
+                self.last_end = NOPTS;
+            }
+            self.held = Some(v);
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, _pad: usize, out: &mut Output) -> Result<()> {
+        // The last picture is given at least once, unless its slot was taken.
+        let end = if self.last_end == NOPTS { self.next.saturating_add(1) } else { self.last_end };
+        self.give(end, out);
+        Ok(())
+    }
+}
+
+pub const PTS_NAMES: [&str; 24] = [
+    "PTS", "STARTPTS", "TB", "T", "STARTT", "N", "PREV_INPTS", "PREV_INT", "PREV_OUTPTS", "PREV_OUTT", "FRAME_RATE",
+    "FR", "SAMPLE_RATE", "SR", "NB_SAMPLES", "S", "NB_CONSUMED_SAMPLES", "RTCTIME", "RTCSTART", "INTERLACED", "POS",
+    "W", "H", "DURATION",
+];
+
+/// Sets each frame's time by an expression.
+pub struct SetPts {
+    expr: Expr,
+    vars: [f64; 24],
+    tb: Rational,
+}
+
+impl SetPts {
+    pub fn new(a: &Args) -> Result<SetPts> {
+        Ok(SetPts { expr: Expr::parse(&a.text(&["expr"], "PTS"), &PTS_NAMES)?, vars: [f64::NAN; 24], tb: MICROS })
+    }
+}
+
+impl Filter for SetPts {
+    fn setup(&mut self, inputs: &[StreamInfo]) -> Result<Vec<StreamInfo>> {
+        let i = &inputs[0];
+        self.tb = i.time_base;
+        self.vars[2] = i.time_base.to_f64();
+        self.vars[5] = 0.0;
+        self.vars[16] = 0.0;
+        let r = if i.frame_rate.is_valid() { i.frame_rate.to_f64() } else { f64::NAN };
+        self.vars[10] = r;
+        self.vars[11] = r;
+        self.vars[12] = i.sample_rate as f64;
+        self.vars[13] = i.sample_rate as f64;
+        self.vars[21] = i.width as f64;
+        self.vars[22] = i.height as f64;
+        Ok(vec![i.clone()])
+    }
+
+    fn push(&mut self, _pad: usize, mut frame: Frame, out: &mut Output) -> Result<()> {
+        let pts = frame.pts();
+        let p = if pts == NOPTS { f64::NAN } else { pts as f64 };
+        let v = &mut self.vars;
+        if v[1].is_nan() {
+            v[1] = p;
+            v[4] = p * v[2];
+        }
+        v[0] = p;
+        v[3] = p * v[2];
+        let mut n = 0.0;
+        if let Frame::Audio(a) = &frame {
+            n = a.count() as f64;
+        } else if let Frame::Video(f) = &frame {
+            v[23] = f.duration as f64;
+        }
+        v[14] = n;
+        v[15] = n;
+        let t = self.expr.eval(&v[..]);
+        v[6] = p;
+        v[7] = p * v[2];
+        v[8] = t;
+        v[9] = t * v[2];
+        v[5] += 1.0;
+        v[16] += n;
+        frame.set_pts(if t.is_nan() { NOPTS } else { t as i64 });
+        out.send(frame);
+        Ok(())
+    }
+}
+
+/// Changes the time base, and moves the times to it.
+pub struct SetTb {
+    text: String,
+    from: Rational,
+    to: Rational,
+}
+
+impl SetTb {
+    pub fn new(a: &Args) -> Result<SetTb> {
+        Ok(SetTb { text: a.text(&["expr", "tb"], "intb"), from: MICROS, to: MICROS })
+    }
+}
+
+impl Filter for SetTb {
+    fn setup(&mut self, inputs: &[StreamInfo]) -> Result<Vec<StreamInfo>> {
+        let mut o = inputs[0].clone();
+        self.from = o.time_base;
+        self.to = match self.text.as_str() {
+            "AVTB" => MICROS,
+            "intb" => o.time_base,
+            "1/SR" | "1/sr" if o.sample_rate > 0 => Rational::new(1, o.sample_rate as i64),
+            t => match Rational::parse(t) {
+                Some(r) if r.is_valid() => r,
+                _ => return fail(format!("invalid time base '{}'", t)),
+            },
+        };
+        o.time_base = self.to;
+        Ok(vec![o])
+    }
+
+    fn push(&mut self, _pad: usize, mut frame: Frame, out: &mut Output) -> Result<()> {
+        frame.set_pts(rescale(frame.pts(), self.from, self.to));
+        if let Frame::Video(v) = &mut frame {
+            v.duration = rescale(v.duration, self.from, self.to);
+        }
+        out.send(frame);
+        Ok(())
+    }
+}
+
+/// Keeps one part of a stream.
+pub struct Trim {
+    start: Option<i64>,
+    end: Option<i64>,
+    duration: Option<i64>,
+    start_n: i64,
+    end_n: i64,
+    start_pts: i64,
+    end_pts: i64,
+    first: i64,
+    n: i64,
+    tb: Rational,
+    begun: bool,
+}
+
+impl Trim {
+    pub fn new(a: &Args) -> Result<Trim> {
+        Ok(Trim {
+            start: a.duration(&["start", "starti"])?,
+            end: a.duration(&["end", "endi"])?,
+            duration: a.duration(&["duration", "durationi"])?,
+            start_n: a.integer(&["start_frame", "start_sample"], -1)?,
+            end_n: a.integer(&["end_frame", "end_sample"], i64::MAX)?,
+            start_pts: a.integer(&["start_pts"], NOPTS)?,
+            end_pts: a.integer(&["end_pts"], NOPTS)?,
+            first: NOPTS,
+            n: 0,
+            tb: MICROS,
+            begun: false,
+        })
+    }
+}
+
+impl Filter for Trim {
+    fn setup(&mut self, inputs: &[StreamInfo]) -> Result<Vec<StreamInfo>> {
+        self.tb = inputs[0].time_base;
+        if let Some(s) = self.start {
+            let t = rescale(s, MICROS, self.tb);
+            if self.start_pts == NOPTS || t < self.start_pts {
+                self.start_pts = t;
+            }
+        }
+        if let Some(s) = self.end {
+            let t = rescale(s, MICROS, self.tb);
+            if self.end_pts == NOPTS || t > self.end_pts {
+                self.end_pts = t;
+            }
+        }
+        Ok(vec![inputs[0].clone()])
+    }
+
+    fn push(&mut self, _pad: usize, frame: Frame, out: &mut Output) -> Result<()> {
+        match frame {
+            Frame::Video(v) => {
+                let n = self.n;
+                self.n += 1;
+                if !self.begun && (self.start_n >= 0 || self.start_pts != NOPTS) {
+                    let by_n = self.start_n >= 0 && n >= self.start_n;
+                    let by_t = self.start_pts != NOPTS && v.pts != NOPTS && v.pts >= self.start_pts;
+                    if !(by_n || by_t) {
+                        return Ok(());
+                    }
+                }
+                self.begun = true;
+                if self.first == NOPTS {
+                    self.first = v.pts;
+                }
+                let mut over = n >= self.end_n;
+                if self.end_pts != NOPTS && v.pts != NOPTS && v.pts >= self.end_pts {
+                    over = true;
+                }
+                if let Some(d) = self.duration {
+                    if v.pts - self.first >= rescale(d, MICROS, self.tb) {
+                        over = true;
+                    }
+                }
+                if over {
+                    out.end(0);
+                } else {
+                    out.send(Frame::Video(v));
+                }
+            }
+            Frame::Audio(a) => {
+                let count = a.count() as i64;
+                let pts = if a.pts == NOPTS { self.n } else { a.pts };
+                let mut from = 0i64;
+                if !self.begun && (self.start_n >= 0 || self.start_pts != NOPTS) {
+                    from = i64::MAX;
+                    if self.start_n >= 0 {
+                        from = self.start_n - self.n;
+                    }
+                    if self.start_pts != NOPTS && self.start_pts - pts < from {
+                        from = self.start_pts - pts;
+                    }
+                }
+                let from = if from < 0 { 0 } else { from };
+                if from >= count {
+                    self.n += count;
+                    return Ok(());
+                }
+                self.begun = true;
+                if self.first == NOPTS {
+                    self.first = pts + from;
+                }
+                let mut to = count;
+                if self.end_n != i64::MAX && self.end_n - self.n < to {
+                    to = self.end_n - self.n;
+                }
+                if self.end_pts != NOPTS && self.end_pts - pts < to {
+                    to = self.end_pts - pts;
+                }
+                if let Some(d) = self.duration {
+                    let t = self.first + rescale(d, MICROS, self.tb) - pts;
+                    if t < to {
+                        to = t;
+                    }
+                }
+                self.n += count;
+                if to > from {
+                    let c = a.channels as i64;
+                    let mut o =
+                        AudioFrame::new(a.channels, a.sample_rate, a.samples.slice((from * c) as usize, (to * c) as usize));
+                    o.pts = pts + from;
+                    out.send(Frame::Audio(o));
+                }
+                if to < count {
+                    out.end(0);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+pub const SELECT_NAMES: [&str; 32] = [
+    "TB", "pts", "start_pts", "prev_pts", "prev_selected_pts", "t", "start_t", "prev_t", "prev_selected_t", "pict_type",
+    "PICT_TYPE_I", "PICT_TYPE_P", "PICT_TYPE_B", "n", "selected_n", "prev_selected_n", "key", "scene", "samples_n",
+    "I", "P", "B", "consumed_samples_n", "sample_rate", "concatdec_select", "pos", "w", "h", "interlace_type",
+    "PROGRESSIVE", "TOPFIRST", "BOTTOMFIRST",
+];
+
+/// Passes the frames for which an expression isn't zero.
+pub struct Select {
+    expr: Expr,
+    outputs: usize,
+    wants_scene: bool,
+    vars: [f64; 32],
+    before: Option<VideoFrame>,
+    last_difference: f64,
+}
+
+impl Select {
+    pub fn new(a: &Args) -> Result<Select> {
+        let text = a.text(&["expr", "e"], "1");
+        let mut vars = [f64::NAN; 32];
+        for (i, v) in [(10, 1.0), (11, 2.0), (12, 3.0), (13, 0.0), (14, 0.0), (19, 1.0), (20, 2.0), (21, 3.0), (22, 0.0)] {
+            vars[i] = v;
+        }
+        for i in 28..32 {
+            vars[i] = (i - 28) as f64;
+        }
+        vars[17] = 0.0;
+        Ok(Select {
+            expr: Expr::parse(&text, &SELECT_NAMES)?,
+            outputs: a.integer(&["outputs", "n"], 1)? as usize,
+            wants_scene: text.contains("scene"),
+            vars,
+            before: None,
+            last_difference: 0.0,
+        })
+    }
+
+    fn scene(&mut self, v: &VideoFrame) -> f64 {
+        let mut score = 0.0;
+        if let Some(b) = &self.before {
+            let mut sum = 0u64;
+            let mut n = 0u64;
+            let planes = if v.fmt.is_yuv() { 1 } else { v.planes.len() };
+            for p in 0..planes {
+                for y in 0..v.planes[p].height {
+                    let (a, b) = (v.planes[p].row(y), b.planes[p].row(y));
+                    for x in 0..a.len() {
+                        sum += a[x].abs_diff(b[x]) as u64;
+                    }
+                    n += a.len() as u64;
+                }
+            }
+            let mean = sum as f64 / n as f64 * 100.0 / 256.0;
+            let change = (mean - self.last_difference).abs();
+            let least = if mean < change { mean } else { change };
+            score = if least > 100.0 { 1.0 } else { least / 100.0 };
+            self.last_difference = mean;
+        }
+        self.before = Some(v.clone());
+        score
+    }
+}
+
+impl Filter for Select {
+    fn outputs(&self) -> usize {
+        self.outputs
+    }
+
+    fn setup(&mut self, inputs: &[StreamInfo]) -> Result<Vec<StreamInfo>> {
+        let i = &inputs[0];
+        self.vars[0] = i.time_base.to_f64();
+        self.vars[23] = i.sample_rate as f64;
+        self.vars[26] = i.width as f64;
+        self.vars[27] = i.height as f64;
+        Ok(vec![i.clone(); self.outputs])
+    }
+
+    fn push(&mut self, _pad: usize, frame: Frame, out: &mut Output) -> Result<()> {
+        let tb = self.vars[0];
+        let p = if frame.pts() == NOPTS { f64::NAN } else { frame.pts() as f64 };
+        if self.vars[2].is_nan() {
+            self.vars[2] = p;
+            self.vars[6] = p * tb;
+        }
+        self.vars[1] = p;
+        self.vars[5] = p * tb;
+        let mut samples = 0.0;
+        match &frame {
+            Frame::Video(v) => {
+                self.vars[9] = match v.kind {
+                    PictureType::Unknown => 0.0,
+                    PictureType::I => 1.0,
+                    PictureType::P => 2.0,
+                    PictureType::B => 3.0,
+                };
+                self.vars[16] = v.key as u8 as f64;
+                if self.wants_scene {
+                    self.vars[17] = self.scene(v);
+                }
+            }
+            Frame::Audio(a) => samples = a.count() as f64,
+        }
+        self.vars[18] = samples;
+        let r = self.expr.eval(&self.vars);
+        self.vars[3] = p;
+        self.vars[7] = p * tb;
+        let n = self.vars[13];
+        self.vars[13] += 1.0;
+        if r != 0.0 && !r.is_nan() {
+            self.vars[4] = p;
+            self.vars[8] = p * tb;
+            self.vars[15] = n;
+            self.vars[14] += 1.0;
+            self.vars[22] += samples;
+            let k = if r < 0.0 { 0 } else { r.ceil() as usize - 1 };
+            let k = if k < self.outputs { k } else { self.outputs - 1 };
+            out.frames.push((k, frame));
+        }
+        Ok(())
+    }
+}
+
+/// Gives the frames backward, which needs all of them in memory.
+pub struct Reverse {
+    frames: Vec<Frame>,
+}
+
+impl Reverse {
+    pub fn new() -> Reverse {
+        Reverse { frames: Vec::new() }
+    }
+}
+
+impl Filter for Reverse {
+    fn setup(&mut self, inputs: &[StreamInfo]) -> Result<Vec<StreamInfo>> {
+        Ok(vec![inputs[0].clone()])
+    }
+
+    fn push(&mut self, _pad: usize, frame: Frame, _out: &mut Output) -> Result<()> {
+        self.frames.push(frame);
+        Ok(())
+    }
+
+    fn finish(&mut self, _pad: usize, out: &mut Output) -> Result<()> {
+        let times: Vec<i64> = self.frames.iter().map(|f| f.pts()).collect();
+        let first = if times.is_empty() { 0 } else { times[0] };
+        let mut at = first;
+        for (i, mut f) in std::mem::take(&mut self.frames).into_iter().rev().enumerate() {
+            match &mut f {
+                Frame::Video(v) => v.pts = times[i],
+                Frame::Audio(a) => {
+                    let v = a.samples.to_f64();
+                    let mut o = Vec::with_capacity(v.len());
+                    for part in v.chunks(a.channels).rev() {
+                        o.extend_from_slice(part);
+                    }
+                    a.samples = avutil::samplefmt::Samples::from_f64(&o, a.fmt());
+                    a.pts = at;
+                    at += a.count() as i64;
+                }
+            }
+            out.send(f);
+        }
+        Ok(())
+    }
+}
+
+/// Repeats a part of a stream.
+pub struct Loop {
+    times: i64,
+    size: i64,
+    start: i64,
+    held: Vec<Frame>,
+    n: i64,
+    shift: i64,
+    done: bool,
+    tb: Rational,
+    rate: Rational,
+}
+
+impl Loop {
+    pub fn new(a: &Args) -> Result<Loop> {
+        Ok(Loop {
+            times: a.integer(&["loop"], 0)?,
+            size: a.integer(&["size"], 0)?,
+            start: a.integer(&["start"], 0)?,
+            held: Vec::new(),
+            n: 0,
+            shift: 0,
+            done: false,
+            tb: MICROS,
+            rate: Rational::new(25, 1),
+        })
+    }
+
+    fn length(&self, f: &Frame) -> i64 {
+        match f {
+            Frame::Audio(a) => a.count() as i64,
+            Frame::Video(v) if v.duration > 0 => v.duration,
+            Frame::Video(_) => rescale(1, self.rate.inverse(), self.tb),
+        }
+    }
+
+    fn repeat(&mut self, out: &mut Output) {
+        if self.held.is_empty() || self.done {
+            return;
+        }
+        self.done = true;
+        let last = &self.held[self.held.len() - 1];
+        let span = last.pts() + self.length(last) - self.held[0].pts();
+        // No limit would never end, so an endless loop gets a large one.
+        let times = if self.times < 0 { 1 << 20 } else { self.times };
+        for k in 1..times + 1 {
+            for f in &self.held {
+                let mut c = f.clone();
+                c.set_pts(f.pts() + span * k);
+                out.send(c);
+            }
+        }
+        self.shift = span * times;
+        self.held.clear();
+    }
+}
+
+impl Filter for Loop {
+    fn setup(&mut self, inputs: &[StreamInfo]) -> Result<Vec<StreamInfo>> {
+        self.tb = inputs[0].time_base;
+        if inputs[0].frame_rate.is_valid() {
+            self.rate = inputs[0].frame_rate;
+        }
+        Ok(vec![inputs[0].clone()])
+    }
+
+    fn push(&mut self, _pad: usize, mut frame: Frame, out: &mut Output) -> Result<()> {
+        let size = match &frame {
+            Frame::Audio(a) => a.count() as i64,
+            _ => 1,
+        };
+        if self.times != 0 && !self.done && self.n >= self.start && self.size > 0 {
+            self.held.push(frame.clone());
+        }
+        frame.set_pts(frame.pts() + self.shift);
+        out.send(frame);
+        self.n += size;
+        if self.n >= self.start + self.size {
+            self.repeat(out);
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, _pad: usize, out: &mut Output) -> Result<()> {
+        self.repeat(out);
+        Ok(())
+    }
+}
+
+/// Adds pictures before the start and after the end.
+pub struct Tpad {
+    start: i64,
+    stop: i64,
+    start_time: Option<i64>,
+    stop_time: Option<i64>,
+    clone_start: bool,
+    clone_stop: bool,
+    color: [u8; 4],
+    last: Option<VideoFrame>,
+    shift: i64,
+    step: i64,
+    tb: Rational,
+    begun: bool,
+}
+
+impl Tpad {
+    pub fn new(a: &Args) -> Result<Tpad> {
+        Ok(Tpad {
+            start: a.integer(&["start"], 0)?,
+            stop: a.integer(&["stop"], 0)?,
+            start_time: a.duration(&["start_duration"])?,
+            stop_time: a.duration(&["stop_duration"])?,
+            clone_start: a.text(&["start_mode"], "add") == "clone",
+            clone_stop: a.text(&["stop_mode"], "add") == "clone",
+            color: a.color(&["color"], "black")?,
+            last: None,
+            shift: 0,
+            step: 1,
+            tb: MICROS,
+            begun: false,
+        })
+    }
+}
+
+impl Filter for Tpad {
+    fn accept(&self, _pad: usize, _input: &StreamInfo) -> Accept {
+        crate::geometry::whole_bytes()
+    }
+
+    fn setup(&mut self, inputs: &[StreamInfo]) -> Result<Vec<StreamInfo>> {
+        let i = &inputs[0];
+        self.tb = i.time_base;
+        let rate = if i.frame_rate.is_valid() { i.frame_rate } else { Rational::new(25, 1) };
+        self.step = rescale(1, rate.inverse(), self.tb);
+        if let Some(t) = self.start_time {
+            self.start = rescale(t, MICROS, rate.inverse());
+        }
+        if let Some(t) = self.stop_time {
+            self.stop = rescale(t, MICROS, rate.inverse());
+        }
+        Ok(vec![i.clone()])
+    }
+
+    fn push(&mut self, _pad: usize, frame: Frame, out: &mut Output) -> Result<()> {
+        if let Frame::Video(mut v) = frame {
+            if !self.begun {
+                self.begun = true;
+                for i in 0..self.start {
+                    let mut f = v.clone();
+                    if !self.clone_start {
+                        crate::geometry::fill(&mut f, self.color);
+                    }
+                    f.pts = v.pts + i * self.step;
+                    f.duration = self.step;
+                    out.send(Frame::Video(f));
+                }
+                self.shift = self.start * self.step;
+            }
+            v.pts += self.shift;
+            self.last = Some(v.clone());
+            out.send(Frame::Video(v));
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, _pad: usize, out: &mut Output) -> Result<()> {
+        if let Some(l) = &self.last {
+            for i in 1..self.stop + 1 {
+                let mut f = l.clone();
+                if !self.clone_stop {
+                    crate::geometry::fill(&mut f, self.color);
+                }
+                f.pts = l.pts + i * self.step;
+                f.duration = self.step;
+                out.send(Frame::Video(f));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Changes only what is said of a picture: its aspect.
+pub struct SetAspect {
+    text: String,
+    of_display: bool,
+    sar: Rational,
+}
+
+impl SetAspect {
+    pub fn new(a: &Args, of_display: bool) -> Result<SetAspect> {
+        Ok(SetAspect {
+            text: a.text(&["sar", "dar", "ratio", "r"], if of_display { "0" } else { "0" }),
+            of_display,
+            sar: Rational::new(0, 1),
+        })
+    }
+}
+
+impl Filter for SetAspect {
+    fn setup(&mut self, inputs: &[StreamInfo]) -> Result<Vec<StreamInfo>> {
+        let mut o = inputs[0].clone();
+        let given = match Rational::parse(&self.text) {
+            Some(r) => r,
+            None => {
+                let names = ["w", "h", "a", "sar", "dar"];
+                let (w, h) = (o.width as f64, o.height as f64);
+                let s = if o.sar.is_valid() { o.sar.to_f64() } else { 1.0 };
+                let v = avutil::eval::eval(&self.text, &names, &[w, h, w / h, s, w / h * s])?;
+                Rational::from_f64(v, 100)
+            }
+        };
+        self.sar = if !given.is_valid() {
+            Rational::new(0, 1)
+        } else if self.of_display {
+            given.times(Rational::new(o.height as i64, o.width as i64))
+        } else {
+            given.reduced()
+        };
+        o.sar = self.sar;
+        Ok(vec![o])
+    }
+
+    fn push(&mut self, _pad: usize, frame: Frame, out: &mut Output) -> Result<()> {
+        if let Frame::Video(mut v) = frame {
+            v.sar = self.sar;
+            out.send(Frame::Video(v));
+        }
+        Ok(())
+    }
+}
+
+/// Joins streams one after another.
+pub struct Concat {
+    segments: usize,
+    video: usize,
+    audio: usize,
+    /// Frames of later segments, which wait for their turn.
+    waiting: Vec<Vec<Frame>>,
+    ended: Vec<bool>,
+    current: usize,
+    /// Microseconds before the current segment.
+    offset: i64,
+    length: i64,
+    formats: Vec<StreamInfo>,
+}
+
+impl Concat {
+    pub fn new(a: &Args) -> Result<Concat> {
+        let c = Concat {
+            segments: a.integer(&["n"], 2)? as usize,
+            video: a.integer(&["v"], 1)? as usize,
+            audio: a.integer(&["a"], 0)? as usize,
+            waiting: Vec::new(),
+            ended: Vec::new(),
+            current: 0,
+            offset: 0,
+            length: 0,
+            formats: Vec::new(),
+        };
+        if c.segments < 1 || c.segments > 1000 || c.video + c.audio == 0 || c.video + c.audio > 100 {
+            return fail("concat: there is nothing to join".to_string());
+        }
+        Ok(c)
+    }
+
+    fn each(&self) -> usize {
+        self.video + self.audio
+    }
+
+    fn give(&mut self, pad: usize, mut f: Frame, out: &mut Output) {
+        let i = &self.formats[pad];
+        let k = pad % self.each();
+        let (end, to) = match &mut f {
+            Frame::Video(v) => {
+                let step = if v.duration > 0 {
+                    v.duration
+                } else if i.frame_rate.is_valid() {
+                    rescale(1, i.frame_rate.inverse(), i.time_base)
+                } else {
+                    0
+                };
+                let end = rescale(v.pts + step, i.time_base, MICROS);
+                v.duration = rescale(v.duration, i.time_base, MICROS);
+                (end, rescale(v.pts, i.time_base, MICROS) + self.offset)
+            }
+            Frame::Audio(a) => {
+                let o = &self.formats[k];
+                let end = rescale(a.pts + a.count() as i64, i.time_base, MICROS);
+                (end, a.pts + rescale(self.offset, MICROS, o.time_base))
+            }
+        };
+        if end > self.length {
+            self.length = end;
+        }
+        f.set_pts(to);
+        out.frames.push((k, f));
+    }
+}
+
+impl Filter for Concat {
+    fn kinds(&self) -> Option<(Vec<MediaType>, Vec<MediaType>)> {
+        let mut one = vec![MediaType::Video; self.video];
+        one.resize(self.each(), MediaType::Audio);
+        let mut all = Vec::new();
+        for _ in 0..self.segments {
+            all.extend_from_slice(&one);
+        }
+        Some((all, one))
+    }
+
+    fn inputs(&self) -> usize {
+        self.segments * self.each()
+    }
+
+    fn outputs(&self) -> usize {
+        self.each()
+    }
+
+    fn accept(&self, pad: usize, _input: &StreamInfo) -> Accept {
+        let mut a = Accept::any();
+        // Later segments take the format of the first.
+        if self.formats.len() == self.inputs() {
+            let f = &self.formats[pad % self.each()];
+            a.pixels.push(f.pix_fmt);
+        }
+        a
+    }
+
+    fn setup(&mut self, inputs: &[StreamInfo]) -> Result<Vec<StreamInfo>> {
+        let n = self.each();
+        for i in n..inputs.len() {
+            let (a, b) = (&inputs[i % n], &inputs[i]);
+            let same = if a.kind == MediaType::Video {
+                a.width == b.width && a.height == b.height
+            } else {
+                a.kind == b.kind
+            };
+            if !same {
+                return fail(format!(
+                    "input {} is {}x{}, but the first segment is {}x{}",
+                    i, b.width, b.height, a.width, a.height
+                ));
+            }
+        }
+        self.formats = inputs.to_vec();
+        self.waiting = vec![Vec::new(); inputs.len()];
+        self.ended = vec![false; inputs.len()];
+        let mut o = Vec::new();
+        for i in 0..n {
+            let mut f = inputs[i].clone();
+            if f.kind == MediaType::Video {
+                f.time_base = MICROS;
+                for s in 1..self.segments {
+                    if inputs[i + s * n].frame_rate != f.frame_rate {
+                        f.frame_rate = Rational::new(0, 1);
+                    }
+                }
+            }
+            o.push(f);
+        }
+        Ok(o)
+    }
+
+    fn push(&mut self, pad: usize, frame: Frame, out: &mut Output) -> Result<()> {
+        let first = &self.formats[pad % self.each()];
+        let frame = match frame {
+            Frame::Video(v) if v.fmt != first.pix_fmt => {
+                let how = swscale::convert::Scaler::new();
+                Frame::Video(swscale::convert::convert(&v, first.width, first.height, first.pix_fmt, how))
+            }
+            Frame::Audio(a)
+                if a.sample_rate != first.sample_rate || a.channels != first.channels || a.fmt() != first.sample_fmt =>
+            {
+                if a.sample_rate != first.sample_rate {
+                    return fail("the segments have different sample rates; use aresample first".to_string());
+                }
+                let mut r = swresample::Resampler::new(first.sample_rate, first.channels, first.sample_fmt);
+                match r.convert(&a) {
+                    Some(f) => Frame::Audio(f),
+                    None => return Ok(()),
+                }
+            }
+            f => f,
+        };
+        if pad / self.each() == self.current {
+            self.give(pad, frame, out);
+        } else {
+            self.waiting[pad].push(frame);
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, pad: usize, out: &mut Output) -> Result<()> {
+        self.ended[pad] = true;
+        let n = self.each();
+        while self.current < self.segments {
+            let from = self.current * n;
+            for k in from..from + n {
+                for f in std::mem::take(&mut self.waiting[k]) {
+                    self.give(k, f, out);
+                }
+            }
+            for k in from..from + n {
+                if !self.ended[k] {
+                    return Ok(());
+                }
+            }
+            self.offset += self.length;
+            self.length = 0;
+            self.current += 1;
+        }
+        Ok(())
+    }
+}
+
+/// Sends every frame to each of its outputs.
+pub struct Split {
+    count: usize,
+}
+
+impl Split {
+    pub fn new(a: &Args, labels: usize) -> Result<Split> {
+        let default = if labels > 2 { labels as i64 } else { 2 };
+        let n = a.integer(&["outputs"], default)?;
+        if n < 1 || n > 1000 {
+            return fail(format!("split: invalid number of outputs {}", n));
+        }
+        Ok(Split { count: n as usize })
+    }
+}
+
+impl Filter for Split {
+    fn outputs(&self) -> usize {
+        self.count
+    }
+
+    fn setup(&mut self, inputs: &[StreamInfo]) -> Result<Vec<StreamInfo>> {
+        Ok(vec![inputs[0].clone(); self.count])
+    }
+
+    fn push(&mut self, _pad: usize, frame: Frame, out: &mut Output) -> Result<()> {
+        for k in 1..self.count {
+            out.frames.push((k, frame.clone()));
+        }
+        out.frames.push((0, frame));
+        Ok(())
+    }
+}
+
+/// Puts several pictures into one, in rows.
+pub struct Tile {
+    columns: usize,
+    rows: usize,
+    margin: usize,
+    padding: usize,
+    color: [u8; 4],
+    limit: usize,
+    count: usize,
+    canvas: Option<VideoFrame>,
+}
+
+impl Tile {
+    pub fn new(a: &Args) -> Result<Tile> {
+        let (columns, rows) = a.size(&["layout"], (6, 5))?;
+        let all = columns * rows;
+        let n = a.integer(&["nb_frames"], 0)? as usize;
+        Ok(Tile {
+            columns,
+            rows,
+            margin: a.integer(&["margin"], 0)? as usize,
+            padding: a.integer(&["padding"], 0)? as usize,
+            color: a.color(&["color"], "black")?,
+            limit: if n == 0 || n > all { all } else { n },
+            count: 0,
+            canvas: None,
+        })
+    }
+}
+
+impl Filter for Tile {
+    fn accept(&self, _pad: usize, _input: &StreamInfo) -> Accept {
+        let mut a = crate::geometry::whole_bytes();
+        a.pixels.retain(|f| *f != PixFmt::Pal8);
+        a
+    }
+
+    fn setup(&mut self, inputs: &[StreamInfo]) -> Result<Vec<StreamInfo>> {
+        let mut o = inputs[0].clone();
+        o.width = self.columns * o.width + (self.columns - 1) * self.padding + 2 * self.margin;
+        o.height = self.rows * o.height + (self.rows - 1) * self.padding + 2 * self.margin;
+        if o.width > 65536 || o.height > 65536 {
+            return fail("the tiled picture is too large".to_string());
+        }
+        if o.frame_rate.is_valid() {
+            o.frame_rate = o.frame_rate.times(Rational::new(1, self.limit as i64));
+        }
+        Ok(vec![o])
+    }
+
+    fn push(&mut self, _pad: usize, frame: Frame, out: &mut Output) -> Result<()> {
+        if let Frame::Video(v) = frame {
+            let mut c = match self.canvas.take() {
+                Some(c) => c,
+                None => {
+                    let w = self.columns * v.width + (self.columns - 1) * self.padding + 2 * self.margin;
+                    let h = self.rows * v.height + (self.rows - 1) * self.padding + 2 * self.margin;
+                    let mut c = v.like(w, h, v.fmt);
+                    crate::geometry::fill(&mut c, self.color);
+                    c.duration = v.duration * self.limit as i64;
+                    c
+                }
+            };
+            let x = self.margin + self.count % self.columns * (v.width + self.padding);
+            let y = self.margin + self.count / self.columns * (v.height + self.padding);
+            crate::geometry::paste(&mut c, &v, x, y);
+            self.count += 1;
+            if self.count == self.limit {
+                self.count = 0;
+                out.send(Frame::Video(c));
+            } else {
+                self.canvas = Some(c);
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, _pad: usize, out: &mut Output) -> Result<()> {
+        if let Some(c) = self.canvas.take() {
+            out.send(Frame::Video(c));
+        }
+        Ok(())
+    }
+}
+

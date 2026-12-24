@@ -1,0 +1,120 @@
+//! Brings pictures of several streams together by their times.
+
+use avutil::frame::VideoFrame;
+use avutil::rational::{compare_ts, rescale, Rational, NOPTS};
+use std::collections::VecDeque;
+
+pub struct Lane {
+    queue: VecDeque<VideoFrame>,
+    ended: bool,
+    current: Option<VideoFrame>,
+    /// Whether a new picture on this lane makes the set new.
+    leads: bool,
+    tb: Rational,
+}
+
+pub struct Sync {
+    lanes: Vec<Lane>,
+    /// Stop when any lane ends.
+    pub shortest: bool,
+    /// Keep the last picture of a lane that ended.
+    pub repeat: bool,
+    pub over: bool,
+}
+
+pub struct Together {
+    pub pts: i64,
+    pub frames: Vec<Option<VideoFrame>>,
+}
+
+impl Sync {
+    pub fn new(leads: &[bool]) -> Sync {
+        let mut lanes = Vec::new();
+        for &l in leads {
+            lanes.push(Lane { queue: VecDeque::new(), ended: false, current: None, leads: l, tb: Rational::new(1, 1) });
+        }
+        Sync { lanes, shortest: false, repeat: true, over: false }
+    }
+
+    pub fn set_time_base(&mut self, lane: usize, tb: Rational) {
+        self.lanes[lane].tb = tb;
+    }
+
+    pub fn push(&mut self, lane: usize, f: VideoFrame) {
+        if f.pts != NOPTS && !self.over {
+            self.lanes[lane].queue.push_back(f);
+        }
+    }
+
+    pub fn end(&mut self, lane: usize) {
+        self.lanes[lane].ended = true;
+    }
+
+    /// Gives the next set, once every lane says what it shows. Times are in the first lane's time base.
+    pub fn next(&mut self) -> Option<Together> {
+        loop {
+            if self.over {
+                return None;
+            }
+            let mut first = usize::MAX;
+            for i in 0..self.lanes.len() {
+                let l = &self.lanes[i];
+                if l.queue.is_empty() {
+                    if !l.ended {
+                        return None;
+                    }
+                    if self.shortest || l.current.is_none() && l.leads {
+                        self.over = true;
+                        return None;
+                    }
+                    continue;
+                }
+                if first == usize::MAX || compare_ts(l.queue[0].pts, l.tb, self.lanes[first].queue[0].pts, self.lanes[first].tb) < 0
+                {
+                    first = i;
+                }
+            }
+            let mut leads_left = false;
+            for l in &self.lanes {
+                if l.leads && !(l.ended && l.queue.is_empty()) {
+                    leads_left = true;
+                }
+            }
+            if first == usize::MAX || !leads_left {
+                self.over = true;
+                return None;
+            }
+            let (at, tb) = (self.lanes[first].queue[0].pts, self.lanes[first].tb);
+            let mut fresh = false;
+            for l in &mut self.lanes {
+                if l.queue.is_empty() {
+                    if !self.repeat {
+                        l.current = None;
+                    }
+                    continue;
+                }
+                if compare_ts(l.queue[0].pts, l.tb, at, tb) <= 0 {
+                    l.current = l.queue.pop_front();
+                    fresh |= l.leads;
+                }
+            }
+            if !fresh {
+                continue;
+            }
+            let mut whole = true;
+            for l in &self.lanes {
+                if l.leads && l.current.is_none() {
+                    whole = false;
+                }
+            }
+            if !whole {
+                continue;
+            }
+            let mut frames = Vec::new();
+            for l in &mut self.lanes {
+                frames.push(l.current.clone());
+            }
+            return Some(Together { pts: rescale(at, tb, self.lanes[0].tb), frames });
+        }
+    }
+}

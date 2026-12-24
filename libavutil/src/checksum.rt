@@ -1,0 +1,101 @@
+//! CRCs and Adler-32.
+
+/// A table for CRCs that take each byte's lowest bit first.
+fn reflected_table(poly: u32) -> Vec<u32> {
+    let mut t = Vec::with_capacity(256);
+    for i in 0..256u32 {
+        let mut c = i;
+        for _ in 0..8 {
+            c = if c & 1 != 0 { poly ^ (c >> 1) } else { c >> 1 };
+        }
+        t.push(c);
+    }
+    t
+}
+
+/// A table for CRCs of `width` bits that take each byte's highest bit first, held at the top of a word.
+fn forward_table(poly: u32, width: u32) -> Vec<u32> {
+    let top = poly << (32 - width);
+    let mut t = Vec::with_capacity(256);
+    for i in 0..256u32 {
+        let mut c = i << 24;
+        for _ in 0..8 {
+            c = if c & 0x8000_0000 != 0 { (c << 1) ^ top } else { c << 1 };
+        }
+        t.push(c);
+    }
+    t
+}
+
+/// The CRC-32 of zlib, PNG and Matroska.
+pub struct Crc32 {
+    table: Vec<u32>,
+}
+
+impl Crc32 {
+    pub fn new() -> Crc32 {
+        Crc32 { table: reflected_table(0xEDB8_8320) }
+    }
+
+    pub fn update(&self, crc: u32, bytes: &[u8]) -> u32 {
+        let mut c = !crc;
+        for &b in bytes {
+            c = self.table[((c ^ b as u32) & 255) as usize] ^ (c >> 8);
+        }
+        !c
+    }
+
+    pub fn of(&self, bytes: &[u8]) -> u32 {
+        self.update(0, bytes)
+    }
+}
+
+/// A CRC that starts at the top bit, of 8, 16 or 32 bits.
+pub struct ForwardCrc {
+    table: Vec<u32>,
+    width: u32,
+}
+
+impl ForwardCrc {
+    pub fn new(poly: u32, width: u32) -> ForwardCrc {
+        ForwardCrc { table: forward_table(poly, width), width }
+    }
+
+    /// MPEG-2 sections, which start from all ones, and Ogg pages, which start from zero.
+    pub fn crc32() -> ForwardCrc {
+        ForwardCrc::new(0x04C1_1DB7, 32)
+    }
+
+    pub fn flac8() -> ForwardCrc {
+        ForwardCrc::new(0x07, 8)
+    }
+
+    pub fn crc16() -> ForwardCrc {
+        ForwardCrc::new(0x8005, 16)
+    }
+
+    pub fn run(&self, start: u32, bytes: &[u8]) -> u32 {
+        let mut c = start << (32 - self.width);
+        for &b in bytes {
+            c = self.table[((c >> 24) ^ b as u32) as usize] ^ (c << 8);
+        }
+        c >> (32 - self.width)
+    }
+}
+
+pub fn adler32(start: u32, bytes: &[u8]) -> u32 {
+    let mut a = start & 0xffff;
+    let mut b = start >> 16;
+    let mut at = 0;
+    while at < bytes.len() {
+        let end = if at + 5552 < bytes.len() { at + 5552 } else { bytes.len() };
+        for &x in &bytes[at..end] {
+            a += x as u32;
+            b += a;
+        }
+        a %= 65521;
+        b %= 65521;
+        at = end;
+    }
+    b << 16 | a
+}

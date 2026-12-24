@@ -1,0 +1,376 @@
+//! The two kinds of ADPCM that WAV files hold.
+
+use crate::codec::{Decoder, Encoder, EncoderConfig};
+use avutil::bytes::{le16, put_le16};
+use avutil::error::{err, Result};
+use avutil::frame::{AudioFrame, Frame, Packet};
+use avutil::rational::NOPTS;
+use avutil::samplefmt::{SampleFmt, Samples};
+use avutil::stream::{CodecId, StreamInfo};
+
+const STEPS: [i32; 89] = [
+    7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66, 73, 80, 88, 97, 107,
+    118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449, 494, 544, 598, 658, 724, 796, 876, 963,
+    1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894,
+    6484, 7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794,
+    32767,
+];
+const INDEX_MOVES: [i32; 8] = [-1, -1, -1, -1, 2, 4, 6, 8];
+
+const MS_ADAPT: [i32; 16] = [230, 230, 230, 230, 307, 409, 512, 614, 768, 614, 512, 409, 307, 230, 230, 230];
+const MS_COEF1: [i32; 7] = [256, 512, 0, 192, 240, 460, 392];
+const MS_COEF2: [i32; 7] = [0, -256, 0, 64, 0, -208, -232];
+
+fn clip16(v: i32) -> i32 {
+    if v < -32768 {
+        -32768
+    } else if v > 32767 {
+        32767
+    } else {
+        v
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Ima {
+    value: i32,
+    index: i32,
+}
+
+impl Ima {
+    fn expand(&mut self, nibble: u32) -> i32 {
+        let step = STEPS[self.index as usize];
+        let magnitude = (nibble & 7) as i32;
+        let diff = ((2 * magnitude + 1) * step) >> 3;
+        self.value = clip16(if nibble & 8 != 0 { self.value - diff } else { self.value + diff });
+        self.index += INDEX_MOVES[magnitude as usize];
+        if self.index < 0 {
+            self.index = 0;
+        }
+        if self.index > 88 {
+            self.index = 88;
+        }
+        self.value
+    }
+
+    fn compress(&mut self, sample: i32) -> u32 {
+        let step = STEPS[self.index as usize];
+        let delta = sample - self.value;
+        let mut n = delta.abs() * 4 / step;
+        if n > 7 {
+            n = 7;
+        }
+        let code = n as u32 | if delta < 0 { 8 } else { 0 };
+        self.expand(code);
+        code
+    }
+}
+
+pub struct AdpcmDecoder {
+    codec: CodecId,
+    channels: usize,
+    rate: u32,
+    block: usize,
+}
+
+impl AdpcmDecoder {
+    pub fn new(info: &StreamInfo) -> Result<AdpcmDecoder> {
+        if info.channels == 0 || info.channels > 2 {
+            return err("ADPCM needs one or two channels");
+        }
+        Ok(AdpcmDecoder {
+            codec: info.codec,
+            channels: info.channels,
+            rate: info.sample_rate,
+            block: info.block_align,
+        })
+    }
+
+    fn ima_block(&self, b: &[u8], o: &mut Vec<i16>) {
+        let ch = self.channels;
+        let mut st = [Ima { value: 0, index: 0 }; 2];
+        for c in 0..ch {
+            st[c].value = le16(b, 4 * c) as u16 as i16 as i32;
+            let i = b[4 * c + 2] as i32;
+            st[c].index = if i > 88 { 88 } else { i };
+            o.push(st[c].value as i16);
+        }
+        let body = &b[4 * ch..];
+        let groups = body.len() / (4 * ch);
+        let base = o.len();
+        o.resize(base + groups * 8 * ch, 0);
+        for g in 0..groups {
+            for c in 0..ch {
+                for k in 0..4 {
+                    let byte = body[g * 4 * ch + c * 4 + k] as u32;
+                    let low = st[c].expand(byte & 15);
+                    let high = st[c].expand(byte >> 4);
+                    let at = base + (g * 8 + k * 2) * ch + c;
+                    o[at] = low as i16;
+                    o[at + ch] = high as i16;
+                }
+            }
+        }
+    }
+
+    fn ms_block(&self, b: &[u8], o: &mut Vec<i16>) {
+        let ch = self.channels;
+        let mut c1 = [0i32; 2];
+        let mut c2 = [0i32; 2];
+        let mut delta = [0i32; 2];
+        let mut s1 = [0i32; 2];
+        let mut s2 = [0i32; 2];
+        let signed = |at: usize| le16(b, at) as u16 as i16 as i32;
+        for c in 0..ch {
+            let p = if b[c] > 6 { 0 } else { b[c] as usize };
+            c1[c] = MS_COEF1[p];
+            c2[c] = MS_COEF2[p];
+            delta[c] = signed(ch + 2 * c);
+            s1[c] = signed(3 * ch + 2 * c);
+            s2[c] = signed(5 * ch + 2 * c);
+        }
+        for c in 0..ch {
+            o.push(s2[c] as i16);
+        }
+        for c in 0..ch {
+            o.push(s1[c] as i16);
+        }
+        let mut c = 0;
+        for &byte in &b[7 * ch..] {
+            for nibble in [byte >> 4, byte & 15] {
+                let n = nibble as i32;
+                let signed = if n >= 8 { n - 16 } else { n };
+                let guess = (s1[c] * c1[c] + s2[c] * c2[c]) / 256;
+                let v = clip16(guess + signed * delta[c]);
+                s2[c] = s1[c];
+                s1[c] = v;
+                delta[c] = (MS_ADAPT[n as usize] * delta[c]) >> 8;
+                if delta[c] < 16 {
+                    delta[c] = 16;
+                }
+                if delta[c] > i32::MAX / 768 {
+                    delta[c] = i32::MAX / 768;
+                }
+                o.push(v as i16);
+                c = (c + 1) % ch;
+            }
+        }
+    }
+}
+
+impl Decoder for AdpcmDecoder {
+    fn decode(&mut self, packet: &Packet, out: &mut Vec<Frame>) -> Result<()> {
+        let head = if self.codec == CodecId::AdpcmMs { 7 } else { 4 } * self.channels;
+        let block = if self.block == 0 { packet.bytes.len() } else { self.block };
+        let mut o: Vec<i16> = Vec::new();
+        let mut at = 0;
+        while at < packet.bytes.len() {
+            let end = if at + block < packet.bytes.len() { at + block } else { packet.bytes.len() };
+            let b = &packet.bytes[at..end];
+            if b.len() < head {
+                break;
+            }
+            if self.codec == CodecId::AdpcmMs {
+                self.ms_block(b, &mut o);
+            } else {
+                self.ima_block(b, &mut o);
+            }
+            at = end;
+        }
+        if !o.is_empty() {
+            let mut f = AudioFrame::new(self.channels, self.rate, Samples::S16(o));
+            f.pts = packet.pts;
+            out.push(Frame::Audio(f));
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self, _out: &mut Vec<Frame>) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// Writes IMA blocks of 1,024 bytes for each channel, or Microsoft's of the same size.
+pub struct AdpcmEncoder {
+    info: StreamInfo,
+    held: Vec<i16>,
+    index: [i32; 2],
+    per_block: usize,
+    next: i64,
+}
+
+impl AdpcmEncoder {
+    pub fn new(config: &EncoderConfig) -> Result<AdpcmEncoder> {
+        let ch = config.input.channels;
+        if ch == 0 || ch > 2 {
+            return err("ADPCM needs one or two channels");
+        }
+        let mut info = StreamInfo::audio(config.input.codec, config.input.sample_rate, ch);
+        info.sample_fmt = SampleFmt::S16;
+        info.bits_per_sample = 4;
+        info.block_align = 1024 * ch;
+        let per_block =
+            if info.codec == CodecId::AdpcmMs { (1024 - 7) * 2 + 2 } else { (1024 - 4) * 2 + 1 };
+        info.frame_size = per_block;
+        info.bit_rate = info.block_align as i64 * 8 * info.sample_rate as i64 / per_block as i64;
+        if info.codec == CodecId::AdpcmMs {
+            put_le16(&mut info.extradata, per_block as u32);
+            put_le16(&mut info.extradata, 7);
+            for i in 0..7 {
+                put_le16(&mut info.extradata, MS_COEF1[i] as u32);
+                put_le16(&mut info.extradata, MS_COEF2[i] as u32 & 0xffff);
+            }
+        } else {
+            put_le16(&mut info.extradata, per_block as u32);
+        }
+        Ok(AdpcmEncoder { info, held: Vec::new(), index: [0, 0], per_block, next: NOPTS })
+    }
+
+    fn ima(&mut self, v: &[i16]) -> Vec<u8> {
+        let ch = self.info.channels;
+        let mut o = Vec::with_capacity(self.info.block_align);
+        let mut st = [Ima { value: 0, index: 0 }; 2];
+        for c in 0..ch {
+            st[c] = Ima { value: v[c] as i32, index: self.index[c] };
+            put_le16(&mut o, v[c] as u16 as u32);
+            o.push(st[c].index as u8);
+            o.push(0);
+        }
+        let groups = (self.per_block - 1) / 8;
+        for g in 0..groups {
+            for c in 0..ch {
+                for k in 0..4 {
+                    let at = (1 + g * 8 + k * 2) * ch + c;
+                    let low = st[c].compress(v[at] as i32);
+                    let high = st[c].compress(v[at + ch] as i32);
+                    o.push((high << 4 | low) as u8);
+                }
+            }
+        }
+        for c in 0..ch {
+            self.index[c] = st[c].index;
+        }
+        o
+    }
+
+    fn ms(&mut self, v: &[i16]) -> Vec<u8> {
+        let ch = self.info.channels;
+        // The predictor that fits the block best, for each channel.
+        let mut pick = [0usize; 2];
+        for c in 0..ch {
+            let mut least = i64::MAX;
+            for p in 0..7 {
+                let mut sum = 0i64;
+                let mut i = 2;
+                while i < self.per_block {
+                    let a = v[(i - 1) * ch + c] as i32;
+                    let b = v[(i - 2) * ch + c] as i32;
+                    let guess = (a * MS_COEF1[p] + b * MS_COEF2[p]) / 256;
+                    sum += (v[i * ch + c] as i32 - guess).abs() as i64;
+                    i += 1;
+                }
+                if sum < least {
+                    least = sum;
+                    pick[c] = p;
+                }
+            }
+        }
+        let mut o = Vec::with_capacity(self.info.block_align);
+        let mut delta = [16i32; 2];
+        let mut s1 = [0i32; 2];
+        let mut s2 = [0i32; 2];
+        for c in 0..ch {
+            o.push(pick[c] as u8);
+            let guess = (v[ch + c] as i32 * MS_COEF1[pick[c]] + v[c] as i32 * MS_COEF2[pick[c]]) / 256;
+            let first = (v[2 * ch + c] as i32 - guess).abs() / 4;
+            delta[c] = if first < 16 { 16 } else { first };
+            s2[c] = v[c] as i32;
+            s1[c] = v[ch + c] as i32;
+        }
+        for c in 0..ch {
+            put_le16(&mut o, delta[c] as u32);
+        }
+        for c in 0..ch {
+            put_le16(&mut o, s1[c] as u32 & 0xffff);
+        }
+        for c in 0..ch {
+            put_le16(&mut o, s2[c] as u32 & 0xffff);
+        }
+        let mut high = 0u32;
+        let mut half = false;
+        for i in 2 * ch..self.per_block * ch {
+            let c = i % ch;
+            let p = pick[c];
+            let guess = (s1[c] * MS_COEF1[p] + s2[c] * MS_COEF2[p]) / 256;
+            let e = v[i] as i32 - guess;
+            let bias = if e >= 0 { delta[c] / 2 } else { -(delta[c] / 2) };
+            let mut n = (e + bias) / delta[c];
+            if n > 7 {
+                n = 7;
+            }
+            if n < -8 {
+                n = -8;
+            }
+            s2[c] = s1[c];
+            s1[c] = clip16(guess + n * delta[c]);
+            let code = (n & 15) as u32;
+            delta[c] = (MS_ADAPT[code as usize] * delta[c]) >> 8;
+            if delta[c] < 16 {
+                delta[c] = 16;
+            }
+            if delta[c] > 32767 {
+                delta[c] = 32767;
+            }
+            if half {
+                o.push((high << 4 | code) as u8);
+            }
+            high = code;
+            half = !half;
+        }
+        o
+    }
+
+    fn block(&mut self, out: &mut Vec<Packet>) {
+        let n = self.per_block * self.info.channels;
+        let rest = self.held.split_off(n);
+        let v = std::mem::replace(&mut self.held, rest);
+        let bytes = if self.info.codec == CodecId::AdpcmMs { self.ms(&v) } else { self.ima(&v) };
+        let mut p = Packet::new(bytes);
+        p.pts = self.next;
+        p.dts = self.next;
+        p.duration = self.per_block as i64;
+        if self.next != NOPTS {
+            self.next += self.per_block as i64;
+        }
+        out.push(p);
+    }
+}
+
+impl Encoder for AdpcmEncoder {
+    fn info(&self) -> StreamInfo {
+        self.info.clone()
+    }
+
+    fn encode(&mut self, frame: &Frame, out: &mut Vec<Packet>) -> Result<()> {
+        if let Frame::Audio(a) = frame {
+            if self.next == NOPTS {
+                self.next = a.pts;
+            }
+            if let Samples::S16(v) = a.samples.convert(SampleFmt::S16) {
+                self.held.extend_from_slice(&v);
+            }
+            while self.held.len() >= self.per_block * self.info.channels {
+                self.block(out);
+            }
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self, out: &mut Vec<Packet>) -> Result<()> {
+        if !self.held.is_empty() {
+            self.held.resize(self.per_block * self.info.channels, 0);
+            self.block(out);
+        }
+        Ok(())
+    }
+}

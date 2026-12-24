@@ -1,0 +1,250 @@
+//! WAV files, and their 64-bit form.
+
+use crate::format::{Container, Demuxer, Muxer};
+use crate::riff;
+use avutil::bytes::{le32, le64, put_le32};
+use avutil::dict::Dict;
+use avutil::error::{err, fail, Result};
+use avutil::frame::Packet;
+use avutil::io::{Sink, Source};
+use avutil::rational::{rescale, Rational, NOPTS};
+use avutil::stream::{CodecId, MediaType, StreamInfo};
+
+pub struct WavDemuxer {
+    source: Source,
+    container: Container,
+    start: u64,
+    end: u64,
+    pos: u64,
+    /// Bytes in a packet.
+    chunk: usize,
+    /// Samples in a block of `block_align` bytes.
+    block_samples: usize,
+}
+
+impl WavDemuxer {
+    pub fn new(mut source: Source) -> Result<WavDemuxer> {
+        let head = source.read(12)?;
+        let wide = &head[..4] == b"RF64" || &head[..4] == b"BW64";
+        if !(wide || &head[..4] == b"RIFF") || &head[8..] != b"WAVE" {
+            return err("not a WAV file");
+        }
+        let mut c = Container::new("wav");
+        let mut info: Option<StreamInfo> = None;
+        let mut data_size = 0u64;
+        let mut fact = 0i64;
+        loop {
+            if source.left() < 8 {
+                return err("the WAV file has no sound");
+            }
+            let h = source.read(8)?;
+            let mut n = le32(&h, 4) as u64;
+            if &h[..4] == b"data" {
+                if wide && n == 0xffff_ffff && data_size > 0 {
+                    n = data_size;
+                }
+                if n == 0 || n == 0xffff_ffff || n > source.left() {
+                    n = source.left();
+                }
+                data_size = n;
+                break;
+            }
+            if n > source.left() {
+                return err("a chunk of the WAV file is too long");
+            }
+            let next = source.pos() + n + (n & 1);
+            if &h[..4] == b"fmt " {
+                info = Some(riff::read_wave_format(&source.read(n as usize)?)?);
+            } else if &h[..4] == b"ds64" && n >= 16 {
+                let b = source.read(16)?;
+                data_size = le64(&b, 8);
+            } else if &h[..4] == b"fact" && n >= 4 {
+                fact = source.le32()? as i64;
+            } else if &h[..4] == b"LIST" && n >= 4 && n < 1 << 24 {
+                let b = source.read(n as usize)?;
+                if &b[..4] == b"INFO" {
+                    riff::read_info(&b[4..], &mut c.metadata);
+                }
+            }
+            source.seek(next);
+        }
+        let mut s = match info {
+            Some(s) => s,
+            None => return err("the WAV file has no format"),
+        };
+        let start = source.pos();
+        // Tags can come after the sound.
+        source.seek(start + data_size + (data_size & 1));
+        while source.left() >= 8 {
+            let h = source.read(8)?;
+            let n = le32(&h, 4) as u64;
+            if n > source.left() {
+                break;
+            }
+            let next = source.pos() + n + (n & 1);
+            if &h[..4] == b"LIST" && n >= 4 && n < 1 << 24 {
+                let b = source.read(n as usize)?;
+                if &b[..4] == b"INFO" {
+                    riff::read_info(&b[4..], &mut c.metadata);
+                }
+            }
+            source.seek(next);
+        }
+        if s.block_align == 0 {
+            s.block_align = 1;
+        }
+        let block_samples = if s.codec.is_pcm() {
+            1
+        } else if s.frame_size > 0 {
+            s.frame_size
+        } else {
+            0
+        };
+        let chunk = if s.block_align > 1 && s.block_align < 4096 {
+            4096 / s.block_align * s.block_align
+        } else if s.block_align >= 4096 {
+            s.block_align
+        } else {
+            4096
+        };
+        s.start_time = 0;
+        s.duration = if block_samples > 0 {
+            (data_size / s.block_align as u64) as i64 * block_samples as i64
+        } else if fact > 0 {
+            fact
+        } else if s.bit_rate > 0 {
+            (data_size as i128 * 8 * s.sample_rate as i128 / s.bit_rate as i128) as i64
+        } else {
+            NOPTS
+        };
+        if !s.codec.is_pcm() && fact > 0 && fact < s.duration {
+            s.duration = fact;
+        }
+        c.duration = rescale(s.duration, s.time_base, Rational::new(1, 1_000_000));
+        c.start_time = 0;
+        c.bit_rate = s.bit_rate;
+        c.streams.push(s);
+        Ok(WavDemuxer { source, container: c, start, end: start + data_size, pos: start, chunk, block_samples })
+    }
+}
+
+impl Demuxer for WavDemuxer {
+    fn container(&self) -> &Container {
+        &self.container
+    }
+
+    fn next_packet(&mut self) -> Result<Option<Packet>> {
+        if self.pos >= self.end {
+            return Ok(None);
+        }
+        let left = self.end - self.pos;
+        let n = if left < self.chunk as u64 { left as usize } else { self.chunk };
+        self.source.seek(self.pos);
+        let bytes = self.source.read_up_to(n)?;
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        let s = &self.container.streams[0];
+        let mut p = Packet::new(bytes);
+        if self.block_samples > 0 {
+            p.pts = ((self.pos - self.start) / s.block_align as u64) as i64 * self.block_samples as i64;
+            p.duration = (p.bytes.len() / s.block_align) as i64 * self.block_samples as i64;
+        } else if self.pos == self.start {
+            p.pts = 0;
+        }
+        p.dts = p.pts;
+        p.pos = self.pos as i64;
+        self.pos += n as u64;
+        Ok(Some(p))
+    }
+
+    fn seek_to(&mut self, us: i64) -> Result<bool> {
+        let s = &self.container.streams[0];
+        let at = rescale(us, Rational::new(1, 1_000_000), s.time_base);
+        let at = if at < 0 { 0 } else { at as u64 };
+        if self.block_samples > 0 {
+            let to = self.start + at / self.block_samples as u64 * s.block_align as u64;
+            self.pos = if to > self.end { self.end } else { to };
+            return Ok(true);
+        }
+        if us <= 0 {
+            self.pos = self.start;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+}
+
+pub struct WavMuxer {
+    sink: Sink,
+    start: u64,
+    fact_at: u64,
+    samples: i64,
+    streams: Vec<StreamInfo>,
+}
+
+impl WavMuxer {
+    pub fn new(sink: Sink) -> WavMuxer {
+        WavMuxer { sink, start: 0, fact_at: 0, samples: 0, streams: Vec::new() }
+    }
+}
+
+impl Muxer for WavMuxer {
+    fn start(&mut self, streams: &mut Vec<StreamInfo>, metadata: &Dict) -> Result<()> {
+        if streams.len() != 1 || streams[0].kind != MediaType::Audio {
+            return err("WAV holds exactly one stream of sound");
+        }
+        let s = &mut streams[0];
+        s.time_base = Rational::new(1, s.sample_rate as i64);
+        let f = riff::write_wave_format(s)?;
+        let mut o = b"RIFF".to_vec();
+        put_le32(&mut o, 0xffff_ffff);
+        o.extend_from_slice(b"WAVEfmt ");
+        put_le32(&mut o, f.len() as u32);
+        o.extend_from_slice(&f);
+        if f.len() & 1 == 1 {
+            o.push(0);
+        }
+        if !s.codec.is_pcm() || s.codec == CodecId::PcmF32le || s.codec == CodecId::PcmF64le || s.codec.pcm_bits() == 8 && s.codec != CodecId::PcmU8
+        {
+            o.extend_from_slice(b"fact");
+            put_le32(&mut o, 4);
+            self.fact_at = o.len() as u64;
+            put_le32(&mut o, 0);
+        }
+        o.extend_from_slice(&riff::write_info(metadata));
+        o.extend_from_slice(b"data");
+        put_le32(&mut o, 0xffff_ffff);
+        self.start = o.len() as u64;
+        self.streams = streams.clone();
+        self.sink.write(&o)
+    }
+
+    fn put(&mut self, p: &Packet) -> Result<()> {
+        self.samples += p.duration;
+        self.sink.write(&p.bytes)
+    }
+
+    fn end(&mut self, _streams: &[StreamInfo]) -> Result<()> {
+        let size = self.sink.pos() - self.start;
+        if size & 1 == 1 {
+            self.sink.write(&[0])?;
+        }
+        if self.sink.can_seek() {
+            if size + self.start > 0xffff_ffff {
+                return fail("the WAV file is over 4 GiB".to_string());
+            }
+            let total = self.sink.pos() - 8;
+            self.sink.patch(4, &(total as u32).to_le_bytes())?;
+            self.sink.patch(self.start - 4, &(size as u32).to_le_bytes())?;
+            if self.fact_at > 0 {
+                self.sink.patch(self.fact_at, &(self.samples as u32).to_le_bytes())?;
+            }
+        }
+        self.sink.finish()
+    }
+
+    fn size(&self) -> u64 {
+        self.sink.pos()
+    }
+}

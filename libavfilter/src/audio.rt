@@ -1,0 +1,1616 @@
+//! Filters for sound.
+
+use crate::filter::{Accept, Args, Filter, Output};
+use avutil::error::{fail, Result};
+use avutil::eval::Expr;
+use avutil::frame::{AudioFrame, Frame};
+use avutil::rational::{rescale, Rational, NOPTS};
+use avutil::samplefmt::{SampleFmt, Samples};
+use avutil::stream::{parse_layout, MediaType, StreamInfo};
+
+const MICROS: Rational = Rational::new(1, 1_000_000);
+
+fn floats() -> Accept {
+    Accept::samples(&[SampleFmt::F32, SampleFmt::F64])
+}
+
+/// Reads `0.5` or `-6dB`.
+fn gain_of(text: &str) -> Option<f64> {
+    let t = text.trim();
+    if t.ends_with("dB") {
+        return match t[..t.len() - 2].trim().parse::<f64>() {
+            Ok(v) => Some(10f64.powf(v / 20.0)),
+            Err(_) => None,
+        };
+    }
+    t.parse::<f64>().ok()
+}
+
+fn remade(a: &AudioFrame, v: &[f64], fmt: SampleFmt) -> Frame {
+    let mut o = AudioFrame::new(a.channels, a.sample_rate, Samples::from_f64(v, fmt));
+    o.pts = a.pts;
+    Frame::Audio(o)
+}
+
+pub struct Volume {
+    text: String,
+    fixed: Option<f64>,
+    expr: Option<Expr>,
+    each: bool,
+    tb: Rational,
+    n: f64,
+    now: f64,
+}
+
+const VOLUME_NAMES: [&str; 8] = ["n", "nb_channels", "nb_samples", "pts", "sample_rate", "t", "tb", "volume"];
+
+impl Volume {
+    pub fn new(a: &Args) -> Result<Volume> {
+        let text = a.text(&["volume"], "1.0");
+        Ok(Volume {
+            fixed: gain_of(&text),
+            text,
+            expr: None,
+            each: a.text(&["eval"], "once") == "frame",
+            tb: MICROS,
+            n: 0.0,
+            now: f64::NAN,
+        })
+    }
+}
+
+impl Filter for Volume {
+    fn accept(&self, _pad: usize, _input: &StreamInfo) -> Accept {
+        floats()
+    }
+
+    fn setup(&mut self, inputs: &[StreamInfo]) -> Result<Vec<StreamInfo>> {
+        let i = &inputs[0];
+        self.tb = i.time_base;
+        if self.fixed.is_none() {
+            let mut e = Expr::parse(&self.text, &VOLUME_NAMES)?;
+            if !self.each {
+                self.fixed = Some(e.eval(&[
+                    0.0, i.channels as f64, f64::NAN, f64::NAN, i.sample_rate as f64, f64::NAN, self.tb.to_f64(), f64::NAN,
+                ]));
+            }
+            self.expr = Some(e);
+        }
+        Ok(vec![i.clone()])
+    }
+
+    fn push(&mut self, _pad: usize, frame: Frame, out: &mut Output) -> Result<()> {
+        if let Frame::Audio(a) = frame {
+            let g = match (self.fixed, &mut self.expr) {
+                (Some(g), _) => g,
+                (None, Some(e)) => {
+                    let t = if a.pts == NOPTS { f64::NAN } else { a.pts as f64 * self.tb.to_f64() };
+                    e.eval(&[
+                        self.n, a.channels as f64, a.count() as f64, a.pts as f64, a.sample_rate as f64, t,
+                        self.tb.to_f64(), self.now,
+                    ])
+                }
+                _ => 1.0,
+            };
+            let g = if g.is_nan() { 0.0 } else { g };
+            self.now = g;
+            self.n += 1.0;
+            let mut o = a;
+            match &mut o.samples {
+                Samples::F32(v) => {
+                    let g = g as f32;
+                    for s in v.iter_mut() {
+                        *s *= g;
+                    }
+                }
+                Samples::F64(v) => {
+                    for s in v.iter_mut() {
+                        *s *= g;
+                    }
+                }
+                _ => {}
+            }
+            out.send(Frame::Audio(o));
+        }
+        Ok(())
+    }
+}
+
+/// Brings sound in from silence, or takes it out.
+pub struct AudioFade {
+    away: bool,
+    curve: String,
+    start_sample: i64,
+    samples: i64,
+    start: Option<i64>,
+    length: Option<i64>,
+}
+
+fn curve_gain(curve: &str, x: f64) -> f64 {
+    use std::f64::consts::PI;
+    let x = if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x };
+    match curve {
+        "qsin" => (x * PI / 2.0).sin(),
+        "iqsin" => 0.6366197723675814 * x.asin(),
+        "esin" => 1.0 - (PI / 4.0 * ((2.0 * x - 1.0).powi(3) + 1.0)).cos(),
+        "hsin" => (1.0 - (x * PI).cos()) / 2.0,
+        "ihsin" => 0.3183098861837907 * (1.0 - 2.0 * x).acos(),
+        "exp" => (11.512925464970229 * (x - 1.0)).exp(),
+        "log" => {
+            let v = 1.0 + 0.2 * x.log10();
+            if v < 0.0 { 0.0 } else { v }
+        }
+        "par" => 1.0 - (1.0 - x).sqrt(),
+        "ipar" => 1.0 - (1.0 - x) * (1.0 - x),
+        "qua" => x * x,
+        "cub" => x * x * x,
+        "squ" => x.sqrt(),
+        "cbr" => x.cbrt(),
+        "dese" => if x <= 0.5 { (2.0 * x).cbrt() / 2.0 } else { 1.0 - (2.0 * (1.0 - x)).cbrt() / 2.0 },
+        "desi" => if x <= 0.5 { (2.0 * x).powi(3) / 2.0 } else { 1.0 - (2.0 * (1.0 - x)).powi(3) / 2.0 },
+        "nofade" => 1.0,
+        _ => x,
+    }
+}
+
+impl AudioFade {
+    pub fn new(a: &Args) -> Result<AudioFade> {
+        Ok(AudioFade {
+            away: a.text(&["type", "t"], "in") == "out",
+            curve: a.text(&["curve", "c"], "tri"),
+            start_sample: a.integer(&["start_sample", "ss"], 0)?,
+            samples: a.integer(&["nb_samples", "ns"], 44100)?,
+            start: a.duration(&["start_time", "st"])?,
+            length: a.duration(&["duration", "d"])?,
+        })
+    }
+}
+
+impl Filter for AudioFade {
+    fn accept(&self, _pad: usize, _input: &StreamInfo) -> Accept {
+        Accept::any()
+    }
+
+    fn setup(&mut self, inputs: &[StreamInfo]) -> Result<Vec<StreamInfo>> {
+        if let Some(s) = self.start {
+            self.start_sample = rescale(s, MICROS, inputs[0].time_base);
+        }
+        if let Some(d) = self.length {
+            self.samples = rescale(d, MICROS, inputs[0].time_base);
+        }
+        if self.samples < 1 {
+            self.samples = 1;
+        }
+        Ok(vec![inputs[0].clone()])
+    }
+
+    fn push(&mut self, _pad: usize, frame: Frame, out: &mut Output) -> Result<()> {
+        if let Frame::Audio(a) = frame {
+            let pts = if a.pts == NOPTS { 0 } else { a.pts };
+            let mut v = a.samples.to_f64();
+            for (i, part) in v.chunks_mut(a.channels).enumerate() {
+                let at = pts + i as i64 - self.start_sample;
+                let at = if self.away { self.samples - at } else { at };
+                let g = curve_gain(&self.curve, at as f64 / self.samples as f64);
+                if g != 1.0 {
+                    for s in part {
+                        *s *= g;
+                    }
+                }
+            }
+            out.send(remade(&a, &v, a.fmt()));
+        }
+        Ok(())
+    }
+}
+
+/// A filter with two poles and two zeros, for each channel.
+pub struct Biquad {
+    kind: String,
+    freq: f64,
+    width: f64,
+    width_type: String,
+    gain: f64,
+    poles: i64,
+    mix: f64,
+    c: [f64; 5],
+    state: Vec<[f64; 4]>,
+}
+
+impl Biquad {
+    pub fn new(a: &Args) -> Result<Biquad> {
+        let k = a.filter.as_str();
+        let freq = match k {
+            "highpass" | "bandpass" | "bandreject" | "allpass" | "treble" | "highshelf" => 3000.0,
+            "lowpass" => 500.0,
+            "bass" | "lowshelf" => 100.0,
+            _ => 0.0,
+        };
+        let shelf = k == "bass" || k == "treble" || k == "lowshelf" || k == "highshelf";
+        Ok(Biquad {
+            kind: k.to_string(),
+            freq: a.number(&["frequency", "f"], freq)?,
+            width: a.number(&["width", "w"], if shelf { 0.5 } else if k == "equalizer" { 1.0 } else { 0.707 })?,
+            width_type: a.text(&["width_type", "t"], "q"),
+            gain: a.number(&["gain", "g"], 0.0)?,
+            poles: a.integer(&["poles", "p"], 2)?,
+            mix: a.number(&["mix", "m"], 1.0)?,
+            c: [0.0; 5],
+            state: Vec::new(),
+        })
+    }
+}
+
+impl Filter for Biquad {
+    fn accept(&self, _pad: usize, _input: &StreamInfo) -> Accept {
+        Accept::any()
+    }
+
+    fn setup(&mut self, inputs: &[StreamInfo]) -> Result<Vec<StreamInfo>> {
+        let rate = inputs[0].sample_rate as f64;
+        let w0 = 2.0 * std::f64::consts::PI * self.freq / rate;
+        if w0 > std::f64::consts::PI || w0 <= 0.0 {
+            return fail(format!("the frequency {} doesn't fit the rate {}", self.freq, rate));
+        }
+        let a = 10f64.powf(self.gain / 40.0);
+        let (sin, cos) = (w0.sin(), w0.cos());
+        let alpha = match self.width_type.as_str() {
+            "h" => sin / (2.0 * self.freq / self.width),
+            "k" => sin / (2.0 * self.freq / (self.width * 1000.0)),
+            "o" => sin * (2f64.ln() / 2.0 * self.width * w0 / sin).sinh(),
+            "s" => sin / 2.0 * ((a + 1.0 / a) * (1.0 / self.width - 1.0) + 2.0).sqrt(),
+            _ => sin / (2.0 * self.width),
+        };
+        let beta = 2.0 * a.sqrt() * alpha;
+        let (b0, b1, b2, a0, a1, a2) = match self.kind.as_str() {
+            "lowpass" if self.poles == 1 => {
+                let k = -(-w0).exp();
+                (1.0 + k, 0.0, 0.0, 1.0, k, 0.0)
+            }
+            "highpass" if self.poles == 1 => {
+                let k = -(-w0).exp();
+                ((1.0 - k) / 2.0, -(1.0 - k) / 2.0, 0.0, 1.0, k, 0.0)
+            }
+            "lowpass" => ((1.0 - cos) / 2.0, 1.0 - cos, (1.0 - cos) / 2.0, 1.0 + alpha, -2.0 * cos, 1.0 - alpha),
+            "highpass" => ((1.0 + cos) / 2.0, -(1.0 + cos), (1.0 + cos) / 2.0, 1.0 + alpha, -2.0 * cos, 1.0 - alpha),
+            "bandpass" => (alpha, 0.0, -alpha, 1.0 + alpha, -2.0 * cos, 1.0 - alpha),
+            "bandreject" => (1.0, -2.0 * cos, 1.0, 1.0 + alpha, -2.0 * cos, 1.0 - alpha),
+            "allpass" => (1.0 - alpha, -2.0 * cos, 1.0 + alpha, 1.0 + alpha, -2.0 * cos, 1.0 - alpha),
+            "bass" | "lowshelf" => (
+                a * ((a + 1.0) - (a - 1.0) * cos + beta),
+                2.0 * a * ((a - 1.0) - (a + 1.0) * cos),
+                a * ((a + 1.0) - (a - 1.0) * cos - beta),
+                (a + 1.0) + (a - 1.0) * cos + beta,
+                -2.0 * ((a - 1.0) + (a + 1.0) * cos),
+                (a + 1.0) + (a - 1.0) * cos - beta,
+            ),
+            "treble" | "highshelf" => (
+                a * ((a + 1.0) + (a - 1.0) * cos + beta),
+                -2.0 * a * ((a - 1.0) + (a + 1.0) * cos),
+                a * ((a + 1.0) + (a - 1.0) * cos - beta),
+                (a + 1.0) - (a - 1.0) * cos + beta,
+                2.0 * ((a - 1.0) - (a + 1.0) * cos),
+                (a + 1.0) - (a - 1.0) * cos - beta,
+            ),
+            _ => (1.0 + alpha * a, -2.0 * cos, 1.0 - alpha * a, 1.0 + alpha / a, -2.0 * cos, 1.0 - alpha / a),
+        };
+        self.c = [b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0];
+        self.state = vec![[0.0; 4]; inputs[0].channels];
+        Ok(vec![inputs[0].clone()])
+    }
+
+    fn push(&mut self, _pad: usize, frame: Frame, out: &mut Output) -> Result<()> {
+        if let Frame::Audio(a) = frame {
+            let mut v = a.samples.to_f64();
+            let n = a.channels;
+            let c = self.c;
+            for ch in 0..n {
+                let s = &mut self.state[ch];
+                let mut i = ch;
+                while i < v.len() {
+                    let x = v[i];
+                    let y = c[0] * x + c[1] * s[0] + c[2] * s[1] - c[3] * s[2] - c[4] * s[3];
+                    s[1] = s[0];
+                    s[0] = x;
+                    s[3] = s[2];
+                    s[2] = y;
+                    v[i] = y * self.mix + x * (1.0 - self.mix);
+                    i += n;
+                }
+            }
+            out.send(remade(&a, &v, a.fmt()));
+        }
+        Ok(())
+    }
+}
+
+/// Adds several streams together.
+pub struct Mix {
+    count: usize,
+    /// 0 for the longest, 1 for the shortest, 2 for the first.
+    until: u32,
+    transition: f64,
+    weights: Vec<f64>,
+    normalize: bool,
+    queues: Vec<Vec<f64>>,
+    ended: Vec<bool>,
+    scales: Vec<f64>,
+    next: i64,
+    begun: Vec<bool>,
+    channels: usize,
+    rate: u32,
+    fmt: SampleFmt,
+}
+
+impl Mix {
+    pub fn new(a: &Args) -> Result<Mix> {
+        let n = a.integer(&["inputs"], 2)?;
+        if n < 1 || n > 32767 {
+            return fail(format!("amix: invalid number of inputs {}", n));
+        }
+        let n = n as usize;
+        let mut weights = Vec::new();
+        for w in a.text(&["weights"], "1 1").split_whitespace() {
+            match w.parse::<f64>() {
+                Ok(v) => weights.push(v),
+                Err(_) => return fail(format!("amix: invalid weight '{}'", w)),
+            }
+        }
+        if weights.is_empty() {
+            weights.push(1.0);
+        }
+        let last = weights[weights.len() - 1];
+        weights.resize(n, last);
+        Ok(Mix {
+            count: n,
+            until: match a.text(&["duration"], "longest").as_str() {
+                "shortest" | "1" => 1,
+                "first" | "2" => 2,
+                _ => 0,
+            },
+            transition: a.number(&["dropout_transition"], 2.0)?,
+            weights,
+            normalize: a.flag(&["normalize"], true)?,
+            queues: vec![Vec::new(); n],
+            ended: vec![false; n],
+            scales: Vec::new(),
+            next: NOPTS,
+            begun: vec![false; n],
+            channels: 1,
+            rate: 1,
+            fmt: SampleFmt::F32,
+        })
+    }
+
+    fn over(&self) -> bool {
+        let gone = |i: usize| self.ended[i] && self.queues[i].is_empty();
+        match self.until {
+            1 => (0..self.count).any(gone),
+            2 => gone(0),
+            _ => (0..self.count).all(gone),
+        }
+    }
+
+    fn give(&mut self, out: &mut Output) {
+        loop {
+            if self.over() {
+                out.end(0);
+                return;
+            }
+            // As much as every input that goes on has.
+            let mut n = usize::MAX;
+            for i in 0..self.count {
+                if self.ended[i] && self.queues[i].is_empty() {
+                    continue;
+                }
+                n = if self.queues[i].len() < n { self.queues[i].len() } else { n };
+            }
+            if n == 0 || n == usize::MAX {
+                return;
+            }
+            let mut goal = 0.0;
+            for i in 0..self.count {
+                if !(self.ended[i] && self.queues[i].is_empty()) {
+                    goal += self.weights[i].abs();
+                }
+            }
+            let frames = n / self.channels;
+            let mut sum = vec![0f64; n];
+            let step = frames as f64 / (self.transition * self.rate as f64);
+            for i in 0..self.count {
+                // When an input ends, the others get louder slowly.
+                let whole = self.weights.iter().map(|w| w.abs()).sum::<f64>();
+                if self.scales[i] > goal {
+                    let s = self.scales[i] - whole / self.count as f64 * step;
+                    self.scales[i] = if s < goal { goal } else { s };
+                }
+                if self.queues[i].is_empty() {
+                    continue;
+                }
+                let g = if self.normalize { self.weights[i] / self.scales[i] } else { self.weights[i] };
+                for k in 0..n {
+                    sum[k] += self.queues[i][k] * g;
+                }
+                self.queues[i].drain(..n);
+            }
+            let mut o = AudioFrame::new(self.channels, self.rate, Samples::from_f64(&sum, self.fmt));
+            o.pts = self.next;
+            self.next += frames as i64;
+            out.send(Frame::Audio(o));
+        }
+    }
+}
+
+impl Filter for Mix {
+    fn inputs(&self) -> usize {
+        self.count
+    }
+
+    fn accept(&self, _pad: usize, _input: &StreamInfo) -> Accept {
+        let mut a = floats();
+        // Every input takes the rate and the channels of the first.
+        if self.next != NOPTS {
+            a.rates.push(self.rate);
+            a.channels.push(self.channels);
+        }
+        a
+    }
+
+    fn setup(&mut self, inputs: &[StreamInfo]) -> Result<Vec<StreamInfo>> {
+        for i in inputs {
+            if i.sample_rate != inputs[0].sample_rate || i.channels != inputs[0].channels {
+                return fail("the inputs must have one rate and one layout; use aformat first".to_string());
+            }
+        }
+        self.channels = inputs[0].channels;
+        self.rate = inputs[0].sample_rate;
+        self.fmt = inputs[0].sample_fmt;
+        let whole = self.weights.iter().map(|w| w.abs()).sum::<f64>();
+        self.scales = vec![whole; self.count];
+        self.next = 0;
+        Ok(vec![inputs[0].clone()])
+    }
+
+    fn push(&mut self, pad: usize, frame: Frame, out: &mut Output) -> Result<()> {
+        if let Frame::Audio(a) = frame {
+            if !self.begun[pad] {
+                self.begun[pad] = true;
+                // A stream that starts late has silence before it.
+                if a.pts != NOPTS && a.pts > 0 && a.pts < 1 << 32 {
+                    self.queues[pad].resize(a.pts as usize * self.channels, 0.0);
+                }
+            }
+            self.queues[pad].extend_from_slice(&a.samples.to_f64());
+            self.give(out);
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, pad: usize, out: &mut Output) -> Result<()> {
+        self.ended[pad] = true;
+        self.give(out);
+        Ok(())
+    }
+}
+
+/// Puts the channels of several streams into one.
+pub struct Merge {
+    count: usize,
+    channels: Vec<usize>,
+    queues: Vec<Vec<f64>>,
+    ended: Vec<bool>,
+    next: i64,
+    rate: u32,
+    fmt: SampleFmt,
+}
+
+impl Merge {
+    pub fn new(a: &Args) -> Result<Merge> {
+        let n = a.integer(&["inputs"], 2)?;
+        if n < 1 || n > 64 {
+            return fail(format!("{}: invalid number of inputs {}", a.filter, n));
+        }
+        let n = n as usize;
+        Ok(Merge {
+            count: n,
+            channels: Vec::new(),
+            queues: vec![Vec::new(); n],
+            ended: vec![false; n],
+            next: NOPTS,
+            rate: 1,
+            fmt: SampleFmt::S16,
+        })
+    }
+
+    fn give(&mut self, out: &mut Output) {
+        let mut n = usize::MAX;
+        let mut over = false;
+        for i in 0..self.count {
+            let have = self.queues[i].len() / self.channels[i];
+            n = if have < n { have } else { n };
+            over |= self.ended[i] && have == 0;
+        }
+        if n > 0 {
+            let mut v = Vec::new();
+            for k in 0..n {
+                for i in 0..self.count {
+                    let c = self.channels[i];
+                    v.extend_from_slice(&self.queues[i][k * c..(k + 1) * c]);
+                }
+            }
+            for i in 0..self.count {
+                let c = self.channels[i];
+                self.queues[i].drain(..n * c);
+                over |= self.ended[i] && self.queues[i].is_empty();
+            }
+            let all = self.channels.iter().sum::<usize>();
+            let mut o = AudioFrame::new(all, self.rate, Samples::from_f64(&v, self.fmt));
+            o.pts = self.next;
+            self.next += n as i64;
+            out.send(Frame::Audio(o));
+        }
+        if over {
+            out.end(0);
+        }
+    }
+}
+
+impl Filter for Merge {
+    fn inputs(&self) -> usize {
+        self.count
+    }
+
+    fn setup(&mut self, inputs: &[StreamInfo]) -> Result<Vec<StreamInfo>> {
+        self.channels.clear();
+        for i in inputs {
+            if i.sample_rate != inputs[0].sample_rate {
+                return fail("the inputs must have one rate; use aresample first".to_string());
+            }
+            self.channels.push(i.channels);
+        }
+        self.rate = inputs[0].sample_rate;
+        self.fmt = inputs[0].sample_fmt;
+        let mut o = inputs[0].clone();
+        o.channels = self.channels.iter().sum();
+        Ok(vec![o])
+    }
+
+    fn push(&mut self, pad: usize, frame: Frame, out: &mut Output) -> Result<()> {
+        if let Frame::Audio(a) = frame {
+            if self.next == NOPTS {
+                self.next = if a.pts == NOPTS { 0 } else { a.pts };
+            }
+            self.queues[pad].extend_from_slice(&a.samples.to_f64());
+            self.give(out);
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, pad: usize, out: &mut Output) -> Result<()> {
+        self.ended[pad] = true;
+        self.give(out);
+        Ok(())
+    }
+}
+
+/// Gives each channel an output of its own.
+pub struct ChannelSplit {
+    count: usize,
+}
+
+impl ChannelSplit {
+    pub fn new(a: &Args) -> Result<ChannelSplit> {
+        match parse_layout(&a.text(&["channel_layout"], "stereo")) {
+            Some(n) if n > 0 && n <= 64 => Ok(ChannelSplit { count: n }),
+            _ => fail("channelsplit: unknown layout".to_string()),
+        }
+    }
+}
+
+impl Filter for ChannelSplit {
+    fn outputs(&self) -> usize {
+        self.count
+    }
+
+    fn accept(&self, _pad: usize, _input: &StreamInfo) -> Accept {
+        let mut a = Accept::any();
+        a.channels.push(self.count);
+        a
+    }
+
+    fn setup(&mut self, inputs: &[StreamInfo]) -> Result<Vec<StreamInfo>> {
+        let mut o = inputs[0].clone();
+        o.channels = 1;
+        Ok(vec![o; self.count])
+    }
+
+    fn push(&mut self, _pad: usize, frame: Frame, out: &mut Output) -> Result<()> {
+        if let Frame::Audio(a) = frame {
+            let v = a.samples.to_f64();
+            for c in 0..self.count {
+                let one: Vec<f64> = v.iter().skip(c).step_by(a.channels).copied().collect();
+                let mut o = AudioFrame::new(1, a.sample_rate, Samples::from_f64(&one, a.fmt()));
+                o.pts = a.pts;
+                out.frames.push((c, Frame::Audio(o)));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Makes each output channel from a sum of input channels.
+pub struct Pan {
+    /// For each output: whether to scale it to a sum of 1, and the channels with their gains.
+    rows: Vec<(bool, Vec<(usize, f64)>)>,
+}
+
+fn channel_index(name: &str) -> Option<usize> {
+    let names = ["FL", "FR", "FC", "LFE", "BL", "BR", "SL", "SR"];
+    for (i, n) in names.iter().enumerate() {
+        if *n == name {
+            return Some(i);
+        }
+    }
+    if name.starts_with('c') {
+        return name[1..].parse::<usize>().ok();
+    }
+    None
+}
+
+impl Pan {
+    pub fn new(text: &str) -> Result<Pan> {
+        let mut parts = text.split('|');
+        let layout = parts.next().unwrap_or("").trim();
+        let n = match parse_layout(layout) {
+            Some(n) if n > 0 && n <= 64 => n,
+            _ => return fail(format!("pan: unknown layout '{}'", layout)),
+        };
+        let mut rows = vec![(false, Vec::new()); n];
+        for p in parts {
+            let p = p.trim();
+            let at = match p.find(|c: char| c == '=' || c == '<') {
+                Some(at) => at,
+                None => return fail(format!("pan: '{}' has no '='", p)),
+            };
+            let to = match channel_index(p[..at].trim()) {
+                Some(c) if c < n => c,
+                _ => return fail(format!("pan: unknown channel in '{}'", p)),
+            };
+            rows[to].0 = p[at..].starts_with('<');
+            let mut sign = 1.0;
+            let mut term = String::new();
+            let body: String = p[at + 1..].chars().filter(|c| !c.is_whitespace()).collect();
+            let mut terms: Vec<(f64, String)> = Vec::new();
+            for c in body.chars() {
+                if (c == '+' || c == '-') && !term.is_empty() {
+                    terms.push((sign, std::mem::take(&mut term)));
+                }
+                match c {
+                    '+' => sign = 1.0,
+                    '-' => sign = -1.0,
+                    c => term.push(c),
+                }
+            }
+            terms.push((sign, term));
+            for (sign, t) in terms {
+                let (gain, name) = match t.find('*') {
+                    Some(m) => match t[..m].parse::<f64>() {
+                        Ok(g) => (g, &t[m + 1..]),
+                        Err(_) => return fail(format!("pan: invalid gain in '{}'", t)),
+                    },
+                    None => (1.0, t.as_str()),
+                };
+                match channel_index(name) {
+                    Some(c) => rows[to].1.push((c, gain * sign)),
+                    None => return fail(format!("pan: unknown channel '{}'", name)),
+                }
+            }
+        }
+        Ok(Pan { rows })
+    }
+}
+
+impl Filter for Pan {
+    fn setup(&mut self, inputs: &[StreamInfo]) -> Result<Vec<StreamInfo>> {
+        for (scaled, row) in &mut self.rows {
+            let mut sum = 0.0;
+            for (c, g) in row.iter() {
+                if *c >= inputs[0].channels {
+                    return fail(format!("the input has no channel {}", c));
+                }
+                sum += g.abs();
+            }
+            if *scaled && sum > 1e-5 {
+                for r in row.iter_mut() {
+                    r.1 /= sum;
+                }
+            }
+        }
+        let mut o = inputs[0].clone();
+        o.channels = self.rows.len();
+        Ok(vec![o])
+    }
+
+    fn push(&mut self, _pad: usize, frame: Frame, out: &mut Output) -> Result<()> {
+        if let Frame::Audio(a) = frame {
+            let v = a.samples.to_f64();
+            let mut o = Vec::with_capacity(a.count() * self.rows.len());
+            for part in v.chunks(a.channels) {
+                for (_, row) in &self.rows {
+                    let mut s = 0.0;
+                    for (c, g) in row {
+                        s += part[*c] * g;
+                    }
+                    o.push(s);
+                }
+            }
+            let mut f = AudioFrame::new(self.rows.len(), a.sample_rate, Samples::from_f64(&o, a.fmt()));
+            f.pts = a.pts;
+            out.send(Frame::Audio(f));
+        }
+        Ok(())
+    }
+}
+
+/// Changes the speed and keeps the pitch, by laying pieces over each other where they fit best.
+pub struct Tempo {
+    tempo: f64,
+    input: Vec<f64>,
+    /// Where `input` starts, in frames.
+    base: i64,
+    /// Where the next piece is wanted.
+    want: f64,
+    last: Vec<f64>,
+    channels: usize,
+    rate: u32,
+    window: usize,
+    next: i64,
+    fmt: SampleFmt,
+    out: Vec<f64>,
+    total: i64,
+}
+
+impl Tempo {
+    pub fn new(a: &Args) -> Result<Tempo> {
+        let tempo = a.number(&["tempo"], 1.0)?;
+        if !(tempo >= 0.5 && tempo <= 100.0) {
+            return fail(format!("atempo: the tempo {} is outside 0.5 to 100", tempo));
+        }
+        Ok(Tempo {
+            tempo,
+            input: Vec::new(),
+            base: 0,
+            want: 0.0,
+            last: Vec::new(),
+            channels: 1,
+            rate: 1,
+            window: 0,
+            next: NOPTS,
+            fmt: SampleFmt::F32,
+            out: Vec::new(),
+            total: 0,
+        })
+    }
+
+    fn step(&mut self, all: bool, out: &mut Output) {
+        let c = self.channels;
+        let w = self.window;
+        let half = w / 2;
+        let reach = w / 4;
+        loop {
+            let have = (self.input.len() / c) as i64;
+            let at = self.want.round() as i64 - self.base;
+            if at + (w + reach) as i64 > have {
+                if !all || at >= have {
+                    break;
+                }
+                self.input.resize((at as usize + w + reach) * c, 0.0);
+            }
+            // Find the shift for which the start of this piece fits the end of the last.
+            let mut best = 0i64;
+            if !self.last.is_empty() {
+                let mut score = f64::MIN;
+                let mut d = -(reach as i64);
+                while d <= reach as i64 {
+                    let from = at + d;
+                    if from >= 0 {
+                        let mut s = 0.0;
+                        let mut e = 1e-9;
+                        let mut i = 0;
+                        while i < half * c {
+                            let x = self.input[from as usize * c + i];
+                            s += x * self.last[i];
+                            e += x * x;
+                            i += c;
+                        }
+                        let s = s / e.sqrt();
+                        if s > score {
+                            score = s;
+                            best = d;
+                        }
+                    }
+                    d += 2;
+                }
+            }
+            let from = (at + best) as usize * c;
+            for i in 0..half {
+                let x = 0.5 - 0.5 * (std::f64::consts::PI * (i as f64 + 0.5) / half as f64).cos();
+                for k in 0..c {
+                    let new = self.input[from + i * c + k];
+                    let old = if self.last.is_empty() { new } else { self.last[i * c + k] };
+                    self.out.push(old * (1.0 - x) + new * x);
+                }
+            }
+            self.last = self.input[from + half * c..from + w * c].to_vec();
+            self.want += half as f64 * self.tempo;
+            let spare = self.want as i64 - reach as i64 - self.base - 1;
+            if spare > 0 && (spare as usize * c) < self.input.len() {
+                self.input.drain(..spare as usize * c);
+                self.base += spare;
+            }
+        }
+        if all {
+            let last = std::mem::take(&mut self.last);
+            self.out.extend_from_slice(&last);
+            // The end is where the input's end comes out.
+            let given = (self.total as f64 / self.tempo).round() as i64;
+            let left = given - self.next;
+            if left >= 0 && self.out.len() > left as usize * c {
+                self.out.truncate(left as usize * c);
+            }
+        }
+        if !self.out.is_empty() {
+            let v = std::mem::take(&mut self.out);
+            let mut o = AudioFrame::new(c, self.rate, Samples::from_f64(&v, self.fmt));
+            o.pts = self.next;
+            self.next += o.count() as i64;
+            out.send(Frame::Audio(o));
+        }
+    }
+}
+
+impl Filter for Tempo {
+    fn setup(&mut self, inputs: &[StreamInfo]) -> Result<Vec<StreamInfo>> {
+        self.channels = inputs[0].channels;
+        self.rate = inputs[0].sample_rate;
+        self.fmt = inputs[0].sample_fmt;
+        // About 46 ms, in an even number of samples.
+        self.window = (self.rate as usize / 22 + 7) & !7;
+        self.next = 0;
+        Ok(vec![inputs[0].clone()])
+    }
+
+    fn push(&mut self, _pad: usize, frame: Frame, out: &mut Output) -> Result<()> {
+        if let Frame::Audio(a) = frame {
+            self.total += a.count() as i64;
+            self.input.extend_from_slice(&a.samples.to_f64());
+            self.step(false, out);
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, _pad: usize, out: &mut Output) -> Result<()> {
+        self.step(true, out);
+        Ok(())
+    }
+}
+
+/// Moves the channels later in time.
+pub struct Delay {
+    texts: Vec<String>,
+    all: bool,
+    delays: Vec<usize>,
+    queues: Vec<Vec<f64>>,
+    longest: usize,
+    next: i64,
+    rate: u32,
+    fmt: SampleFmt,
+}
+
+impl Delay {
+    pub fn new(a: &Args) -> Result<Delay> {
+        Ok(Delay {
+            texts: a.text(&["delays"], "0").split('|').map(|s| s.to_string()).collect(),
+            all: a.flag(&["all"], false)?,
+            delays: Vec::new(),
+            queues: Vec::new(),
+            longest: 0,
+            next: NOPTS,
+            rate: 1,
+            fmt: SampleFmt::S16,
+        })
+    }
+
+    fn give(&mut self, n: usize, out: &mut Output) {
+        if n == 0 {
+            return;
+        }
+        let c = self.queues.len();
+        let mut v = vec![0f64; n * c];
+        for (k, q) in self.queues.iter_mut().enumerate() {
+            for i in 0..n {
+                if i < q.len() {
+                    v[i * c + k] = q[i];
+                }
+            }
+            let m = if n < q.len() { n } else { q.len() };
+            q.drain(..m);
+        }
+        let mut o = AudioFrame::new(c, self.rate, Samples::from_f64(&v, self.fmt));
+        o.pts = self.next;
+        self.next += n as i64;
+        out.send(Frame::Audio(o));
+    }
+}
+
+impl Filter for Delay {
+    fn setup(&mut self, inputs: &[StreamInfo]) -> Result<Vec<StreamInfo>> {
+        self.rate = inputs[0].sample_rate;
+        self.fmt = inputs[0].sample_fmt;
+        for t in &self.texts {
+            let (number, scale) = if t.ends_with('S') {
+                (&t[..t.len() - 1], 1.0)
+            } else if t.ends_with('s') {
+                (&t[..t.len() - 1], self.rate as f64)
+            } else {
+                (t.as_str(), self.rate as f64 / 1000.0)
+            };
+            match number.parse::<f64>() {
+                Ok(v) if v >= 0.0 && v * scale < 1e9 => self.delays.push((v * scale) as usize),
+                _ => return fail(format!("invalid delay '{}'", t)),
+            }
+        }
+        let fill = if self.all { self.delays[self.delays.len() - 1] } else { 0 };
+        self.delays.resize(inputs[0].channels, fill);
+        for d in &self.delays {
+            self.queues.push(vec![0.0; *d]);
+            self.longest = if *d > self.longest { *d } else { self.longest };
+        }
+        Ok(vec![inputs[0].clone()])
+    }
+
+    fn push(&mut self, _pad: usize, frame: Frame, out: &mut Output) -> Result<()> {
+        if let Frame::Audio(a) = frame {
+            if self.next == NOPTS {
+                self.next = if a.pts == NOPTS { 0 } else { a.pts };
+            }
+            for part in a.samples.to_f64().chunks(a.channels) {
+                for (k, s) in part.iter().enumerate() {
+                    self.queues[k].push(*s);
+                }
+            }
+            self.give(a.count(), out);
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, _pad: usize, out: &mut Output) -> Result<()> {
+        self.give(self.longest, out);
+        Ok(())
+    }
+}
+
+/// Repeats sound, quieter each time.
+pub struct Echo {
+    gain_in: f64,
+    gain_out: f64,
+    delays: Vec<f64>,
+    decays: Vec<f64>,
+    history: Vec<f64>,
+    channels: usize,
+    rate: u32,
+    longest: usize,
+    next: i64,
+    fmt: SampleFmt,
+}
+
+impl Echo {
+    pub fn new(a: &Args) -> Result<Echo> {
+        let list = |t: String| -> Result<Vec<f64>> {
+            let mut v = Vec::new();
+            for p in t.split('|') {
+                match p.trim().parse::<f64>() {
+                    Ok(x) if x > 0.0 && x <= 90000.0 => v.push(x),
+                    _ => return fail(format!("aecho: invalid number '{}'", p)),
+                }
+            }
+            Ok(v)
+        };
+        let delays = list(a.text(&["delays"], "1000"))?;
+        let mut decays = list(a.text(&["decays"], "0.5"))?;
+        let last = decays[decays.len() - 1];
+        decays.resize(delays.len(), last);
+        Ok(Echo {
+            gain_in: a.number(&["in_gain"], 0.6)?,
+            gain_out: a.number(&["out_gain"], 0.3)?,
+            delays,
+            decays,
+            history: Vec::new(),
+            channels: 1,
+            rate: 1,
+            longest: 0,
+            next: NOPTS,
+            fmt: SampleFmt::S16,
+        })
+    }
+
+    fn run(&mut self, v: &[f64]) -> Vec<f64> {
+        let mut o = Vec::with_capacity(v.len());
+        for s in v {
+            let n = self.history.len();
+            let mut y = s * self.gain_in;
+            for (d, k) in self.delays.iter().zip(self.decays.iter()) {
+                y += self.history[n - *d as usize * self.channels] * k;
+            }
+            self.history.push(*s);
+            o.push(y * self.gain_out);
+        }
+        let keep = self.longest * self.channels;
+        if self.history.len() > 4 * keep + 65536 {
+            let cut = self.history.len() - keep;
+            self.history.drain(..cut);
+        }
+        o
+    }
+}
+
+impl Filter for Echo {
+    fn setup(&mut self, inputs: &[StreamInfo]) -> Result<Vec<StreamInfo>> {
+        self.channels = inputs[0].channels;
+        self.rate = inputs[0].sample_rate;
+        self.fmt = inputs[0].sample_fmt;
+        for d in &mut self.delays {
+            *d = (*d * self.rate as f64 / 1000.0).floor();
+            if *d < 1.0 {
+                *d = 1.0;
+            }
+            self.longest = if *d as usize > self.longest { *d as usize } else { self.longest };
+        }
+        self.history = vec![0.0; self.longest * self.channels];
+        Ok(vec![inputs[0].clone()])
+    }
+
+    fn push(&mut self, _pad: usize, frame: Frame, out: &mut Output) -> Result<()> {
+        if let Frame::Audio(a) = frame {
+            let o = self.run(&a.samples.to_f64());
+            if self.next == NOPTS {
+                self.next = if a.pts == NOPTS { 0 } else { a.pts };
+            }
+            self.next += a.count() as i64;
+            out.send(remade(&a, &o, a.fmt()));
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, _pad: usize, out: &mut Output) -> Result<()> {
+        let o = self.run(&vec![0.0; self.longest * self.channels]);
+        let mut f = AudioFrame::new(self.channels, self.rate, Samples::from_f64(&o, self.fmt));
+        f.pts = self.next;
+        out.send(Frame::Audio(f));
+        Ok(())
+    }
+}
+
+/// Lowers what is louder than a level.
+pub struct Compressor {
+    limit: bool,
+    threshold: f64,
+    ratio: f64,
+    attack: f64,
+    release: f64,
+    makeup: f64,
+    knee: f64,
+    slope: f64,
+    ka: f64,
+    kr: f64,
+}
+
+impl Compressor {
+    pub fn new(a: &Args) -> Result<Compressor> {
+        let limit = a.filter == "alimiter";
+        let level = |names: &[&str], default: f64| -> Result<f64> {
+            match a.get(names) {
+                Some(t) => match gain_of(t) {
+                    Some(g) => Ok(g),
+                    None => fail(format!("{}: invalid level '{}'", a.filter, t)),
+                },
+                None => Ok(default),
+            }
+        };
+        Ok(Compressor {
+            limit,
+            threshold: if limit { level(&["limit"], 1.0)? } else { level(&["threshold"], 0.125)? },
+            ratio: if limit { 1e9 } else { a.number(&["ratio"], 2.0)? },
+            attack: a.number(&["attack"], if limit { 5.0 } else { 20.0 })?,
+            release: a.number(&["release"], if limit { 50.0 } else { 250.0 })?,
+            makeup: level(&["makeup"], 1.0)?,
+            knee: a.number(&["knee"], 2.82843)?,
+            slope: 0.0,
+            ka: 0.0,
+            kr: 0.0,
+        })
+    }
+
+    /// The gain for a level that was measured.
+    fn gain(&self, level: f64) -> f64 {
+        if level <= 0.0 {
+            return 1.0;
+        }
+        let over = (level / self.threshold).ln();
+        let half = self.knee.ln() / 2.0;
+        if self.limit || half <= 0.0 {
+            return if over <= 0.0 { 1.0 } else { (over / self.ratio - over).exp() };
+        }
+        if over <= -half {
+            1.0
+        } else if over >= half {
+            (over / self.ratio - over).exp()
+        } else {
+            // A parabola joins the two straight parts.
+            let x = over + half;
+            ((1.0 / self.ratio - 1.0) * x * x / (4.0 * half)).exp()
+        }
+    }
+}
+
+impl Filter for Compressor {
+    fn accept(&self, _pad: usize, _input: &StreamInfo) -> Accept {
+        Accept::samples(&[SampleFmt::F64])
+    }
+
+    fn setup(&mut self, inputs: &[StreamInfo]) -> Result<Vec<StreamInfo>> {
+        let rate = inputs[0].sample_rate as f64;
+        let k = |ms: f64| {
+            let k = 1.0 / (ms * rate / 4000.0);
+            if k > 1.0 { 1.0 } else { k }
+        };
+        self.ka = if self.limit { 1.0 } else { k(self.attack) };
+        self.kr = k(self.release);
+        Ok(vec![inputs[0].clone()])
+    }
+
+    fn push(&mut self, _pad: usize, frame: Frame, out: &mut Output) -> Result<()> {
+        if let Frame::Audio(a) = frame {
+            let mut v = a.samples.to_f64();
+            for part in v.chunks_mut(a.channels) {
+                let mut peak = 0.0;
+                for s in part.iter() {
+                    peak = if s.abs() > peak { s.abs() } else { peak };
+                }
+                self.slope += (peak - self.slope) * if peak > self.slope { self.ka } else { self.kr };
+                let g = self.gain(self.slope) * self.makeup;
+                for s in part {
+                    *s *= g;
+                }
+            }
+            out.send(remade(&a, &v, SampleFmt::F64));
+        }
+        Ok(())
+    }
+}
+
+/// Measures loudness, and says at the end what it found.
+pub struct VolumeDetect {
+    counts: Vec<u64>,
+}
+
+impl VolumeDetect {
+    pub fn new() -> VolumeDetect {
+        VolumeDetect { counts: vec![0; 65536] }
+    }
+}
+
+impl Filter for VolumeDetect {
+    fn accept(&self, _pad: usize, _input: &StreamInfo) -> Accept {
+        Accept::samples(&[SampleFmt::S16])
+    }
+
+    fn setup(&mut self, inputs: &[StreamInfo]) -> Result<Vec<StreamInfo>> {
+        Ok(vec![inputs[0].clone()])
+    }
+
+    fn push(&mut self, _pad: usize, frame: Frame, out: &mut Output) -> Result<()> {
+        if let Frame::Audio(a) = &frame {
+            if let Samples::S16(v) = &a.samples {
+                for s in v {
+                    self.counts[(*s as i32 + 32768) as usize] += 1;
+                }
+            }
+        }
+        out.send(frame);
+        Ok(())
+    }
+
+    fn finish(&mut self, _pad: usize, _out: &mut Output) -> Result<()> {
+        let mut n = 0u64;
+        let mut power = 0f64;
+        let mut peak = 0i64;
+        for (i, c) in self.counts.iter().enumerate() {
+            let s = i as i64 - 32768;
+            n += c;
+            power += (s * s) as f64 * *c as f64;
+            if *c > 0 && s.abs() > peak {
+                peak = s.abs();
+            }
+        }
+        if n == 0 {
+            return Ok(());
+        }
+        let decibels = |p: f64| if p <= 0.0 { -91.0 } else { 10.0 * p.log10() };
+        let whole = 32768.0 * 32768.0;
+        eprintln!("[volumedetect] n_samples: {}", n);
+        eprintln!("[volumedetect] mean_volume: {:.1} dB", decibels(power / n as f64 / whole));
+        eprintln!("[volumedetect] max_volume: {:.1} dB", decibels((peak * peak) as f64 / whole));
+        let mut sum = 0;
+        let top = -decibels((peak * peak) as f64 / whole).floor() as i64;
+        let mut level = top;
+        while level < 92 && sum < n / 1000 {
+            let mut here = 0;
+            for (i, c) in self.counts.iter().enumerate() {
+                let s = i as i64 - 32768;
+                if *c > 0 && s != 0 && (-decibels((s * s) as f64 / whole)) as i64 == level {
+                    here += c;
+                }
+            }
+            if here > 0 {
+                eprintln!("[volumedetect] histogram_{}db: {}", level, here);
+            }
+            sum += here;
+            level += 1;
+        }
+        Ok(())
+    }
+}
+
+/// Says when sound is quiet for longer than a given time.
+pub struct SilenceDetect {
+    level: f64,
+    length: f64,
+    quiet: i64,
+    start: i64,
+    said: bool,
+    rate: f64,
+    at: i64,
+}
+
+impl SilenceDetect {
+    pub fn new(a: &Args) -> Result<SilenceDetect> {
+        let level = match gain_of(&a.text(&["noise", "n"], "-60dB")) {
+            Some(g) => g,
+            None => return fail("silencedetect: invalid level".to_string()),
+        };
+        let length = match a.duration(&["duration", "d"])? {
+            Some(us) => us as f64 / 1e6,
+            None => 2.0,
+        };
+        Ok(SilenceDetect { level, length, quiet: 0, start: 0, said: false, rate: 1.0, at: 0 })
+    }
+
+    fn stop(&mut self, at: i64) {
+        if self.said {
+            let end = at as f64 / self.rate;
+            let d = end - self.start as f64 / self.rate;
+            eprintln!("[silencedetect] silence_end: {} | silence_duration: {}", short(end), short(d));
+        }
+        self.said = false;
+        self.quiet = 0;
+    }
+}
+
+/// Six digits, without the zeros at the end.
+fn short(v: f64) -> String {
+    let s = format!("{:.6}", v);
+    s.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+impl Filter for SilenceDetect {
+    fn setup(&mut self, inputs: &[StreamInfo]) -> Result<Vec<StreamInfo>> {
+        self.rate = inputs[0].sample_rate as f64;
+        Ok(vec![inputs[0].clone()])
+    }
+
+    fn push(&mut self, _pad: usize, frame: Frame, out: &mut Output) -> Result<()> {
+        if let Frame::Audio(a) = &frame {
+            if a.pts != NOPTS {
+                self.at = a.pts;
+            }
+            for part in a.samples.to_f64().chunks(a.channels) {
+                let loud = part.iter().any(|s| s.abs() >= self.level);
+                if loud {
+                    self.stop(self.at);
+                } else {
+                    if self.quiet == 0 {
+                        self.start = self.at;
+                    }
+                    self.quiet += 1;
+                    if !self.said && self.quiet as f64 >= self.length * self.rate {
+                        self.said = true;
+                        eprintln!("[silencedetect] silence_start: {}", short(self.start as f64 / self.rate));
+                    }
+                }
+                self.at += 1;
+            }
+        }
+        out.send(frame);
+        Ok(())
+    }
+
+    fn finish(&mut self, _pad: usize, _out: &mut Output) -> Result<()> {
+        self.stop(self.at);
+        Ok(())
+    }
+}
+
+/// Changes the rate that is claimed, and so the speed and the pitch.
+pub struct SetRate {
+    rate: u32,
+}
+
+impl SetRate {
+    pub fn new(a: &Args) -> Result<SetRate> {
+        let r = a.integer(&["sample_rate", "r"], 44100)?;
+        if r < 1 || r > 1 << 30 {
+            return fail(format!("asetrate: invalid rate {}", r));
+        }
+        Ok(SetRate { rate: r as u32 })
+    }
+}
+
+impl Filter for SetRate {
+    fn setup(&mut self, inputs: &[StreamInfo]) -> Result<Vec<StreamInfo>> {
+        let mut o = inputs[0].clone();
+        o.sample_rate = self.rate;
+        o.time_base = Rational::new(1, self.rate as i64);
+        Ok(vec![o])
+    }
+
+    fn push(&mut self, _pad: usize, frame: Frame, out: &mut Output) -> Result<()> {
+        if let Frame::Audio(mut a) = frame {
+            a.sample_rate = self.rate;
+            out.send(Frame::Audio(a));
+        }
+        Ok(())
+    }
+}
+
+/// Adds silence at the end.
+pub struct AudioPad {
+    samples: i64,
+    whole: i64,
+    length: Option<i64>,
+    whole_length: Option<i64>,
+    count: i64,
+    next: i64,
+    info: Option<StreamInfo>,
+}
+
+impl AudioPad {
+    pub fn new(a: &Args) -> Result<AudioPad> {
+        Ok(AudioPad {
+            samples: a.integer(&["pad_len"], -1)?,
+            whole: a.integer(&["whole_len"], -1)?,
+            length: a.duration(&["pad_dur"])?,
+            whole_length: a.duration(&["whole_dur"])?,
+            count: 0,
+            next: 0,
+            info: None,
+        })
+    }
+}
+
+impl Filter for AudioPad {
+    fn setup(&mut self, inputs: &[StreamInfo]) -> Result<Vec<StreamInfo>> {
+        if let Some(d) = self.length {
+            self.samples = rescale(d, MICROS, inputs[0].time_base);
+        }
+        if let Some(d) = self.whole_length {
+            self.whole = rescale(d, MICROS, inputs[0].time_base);
+        }
+        self.info = Some(inputs[0].clone());
+        Ok(vec![inputs[0].clone()])
+    }
+
+    fn push(&mut self, _pad: usize, frame: Frame, out: &mut Output) -> Result<()> {
+        if let Frame::Audio(a) = &frame {
+            self.count += a.count() as i64;
+            self.next = if a.pts == NOPTS { self.next } else { a.pts } + a.count() as i64;
+        }
+        out.send(frame);
+        Ok(())
+    }
+
+    fn finish(&mut self, _pad: usize, out: &mut Output) -> Result<()> {
+        let mut left = if self.whole >= 0 {
+            self.whole - self.count
+        } else if self.samples >= 0 {
+            self.samples
+        } else {
+            return fail("a length is needed: pad_len, whole_len, pad_dur or whole_dur".to_string());
+        };
+        if let Some(i) = &self.info {
+            while left > 0 {
+                let n = if left > 4096 { 4096 } else { left };
+                let mut o =
+                    AudioFrame::new(i.channels, i.sample_rate, Samples::silence(i.sample_fmt, n as usize * i.channels));
+                o.pts = self.next;
+                self.next += n;
+                left -= n;
+                out.send(Frame::Audio(o));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Draws the shape of the sound.
+pub struct ShowWaves {
+    size: (usize, usize),
+    rate: Rational,
+    mode: String,
+    color: [u8; 4],
+    samples_a_column: usize,
+    picture: Option<avutil::frame::VideoFrame>,
+    column: usize,
+    held: Vec<f64>,
+    channels: usize,
+    next: i64,
+    last: Vec<i64>,
+    counted: i64,
+    tb: Rational,
+    /// One picture of everything, made at the end.
+    whole: bool,
+}
+
+impl ShowWaves {
+    pub fn new(a: &Args) -> Result<ShowWaves> {
+        let c = a.text(&["colors"], "red");
+        let first = match c.split('|').next() {
+            Some(s) => s.to_string(),
+            None => "red".to_string(),
+        };
+        let color = match avutil::color::parse_color(&first) {
+            Some(c) => c,
+            None => return fail(format!("{}: unknown color '{}'", a.filter, first)),
+        };
+        Ok(ShowWaves {
+            size: a.size(&["size", "s"], (600, 240))?,
+            rate: a.rate(&["rate", "r"], Rational::new(25, 1))?,
+            mode: a.text(&["mode"], "point"),
+            color,
+            samples_a_column: a.integer(&["n"], 0)? as usize,
+            picture: None,
+            column: 0,
+            held: Vec::new(),
+            channels: 1,
+            next: 0,
+            last: Vec::new(),
+            counted: 0,
+            tb: Rational::new(1, 25),
+            whole: a.filter == "showwavespic",
+        })
+    }
+
+    fn draw_column(&mut self, part: &[f64], frame: &mut avutil::frame::VideoFrame, x: usize) {
+        let (_, h) = self.size;
+        let color = self.color;
+        let mut put = |y: i64, share: u32| {
+            if y >= 0 && y < h as i64 {
+                let row = frame.planes[0].row_mut(y as usize);
+                for k in 0..4 {
+                    let v = row[x * 4 + k] as u32 + if k == 3 { 255 } else { color[k] as u32 * share / 255 };
+                    row[x * 4 + k] = if v > 255 { 255 } else { v as u8 };
+                }
+            }
+        };
+        let share = 255 / self.channels as u32;
+        for c in 0..self.channels {
+            let (mut low, mut high) = (0f64, 0f64);
+            let mut i = c;
+            while i < part.len() {
+                let s = part[i];
+                let y = ((1.0 - s) * h as f64 / 2.0) as i64;
+                match self.mode.as_str() {
+                    "point" if !self.whole => put(y, share),
+                    "p2p" => {
+                        let before = self.last[c];
+                        let (a, b) = if before < y { (before, y) } else { (y, before) };
+                        for k in a..b + 1 {
+                            put(k, share);
+                        }
+                        self.last[c] = y;
+                    }
+                    _ => {}
+                }
+                low = if s < low { s } else { low };
+                high = if s > high { s } else { high };
+                i += self.channels;
+            }
+            let reach = if -low > high { -low } else { high };
+            let (a, b) = if self.whole || self.mode == "cline" { (reach / 2.0, -reach / 2.0) } else { (high, low) };
+            if self.whole || self.mode == "line" || self.mode == "cline" {
+                let ya = ((1.0 - a) * h as f64 / 2.0) as i64;
+                let yb = ((1.0 - b) * h as f64 / 2.0) as i64;
+                for k in ya..yb + 1 {
+                    put(k, share);
+                }
+            }
+        }
+    }
+}
+
+impl Filter for ShowWaves {
+    fn kinds(&self) -> Option<(Vec<MediaType>, Vec<MediaType>)> {
+        Some((vec![MediaType::Audio], vec![MediaType::Video]))
+    }
+
+    fn setup(&mut self, inputs: &[StreamInfo]) -> Result<Vec<StreamInfo>> {
+        let i = &inputs[0];
+        self.channels = i.channels;
+        self.last = vec![self.size.1 as i64 / 2; i.channels];
+        self.tb = i.time_base;
+        if self.samples_a_column == 0 {
+            let n = i.sample_rate as f64 / (self.size.0 as f64 * self.rate.to_f64());
+            self.samples_a_column = if n < 1.0 { 1 } else { n.round() as usize };
+        }
+        let mut o = StreamInfo::video(avutil::stream::CodecId::RawVideo, self.size.0, self.size.1, self.rate);
+        o.pix_fmt = avutil::pixfmt::PixFmt::Rgba;
+        o.sar = Rational::new(1, 1);
+        o.time_base = i.time_base;
+        Ok(vec![o])
+    }
+
+    fn push(&mut self, _pad: usize, frame: Frame, out: &mut Output) -> Result<()> {
+        if let Frame::Audio(a) = frame {
+            self.held.extend_from_slice(&a.samples.to_f64());
+            if self.whole {
+                return Ok(());
+            }
+            let size = self.samples_a_column * self.channels;
+            let mut at = 0;
+            while at + size <= self.held.len() {
+                let mut f = match self.picture.take() {
+                    Some(f) => f,
+                    None => {
+                        let mut f =
+                            avutil::frame::VideoFrame::new(self.size.0, self.size.1, avutil::pixfmt::PixFmt::Rgba);
+                        f.pts = self.counted;
+                        f
+                    }
+                };
+                let part = self.held[at..at + size].to_vec();
+                let x = self.column;
+                self.draw_column(&part, &mut f, x);
+                at += size;
+                self.counted += self.samples_a_column as i64;
+                self.column += 1;
+                if self.column == self.size.0 {
+                    self.column = 0;
+                    f.duration = self.counted - f.pts;
+                    self.next += 1;
+                    out.send(Frame::Video(f));
+                } else {
+                    self.picture = Some(f);
+                }
+            }
+            self.held.drain(..at);
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, _pad: usize, out: &mut Output) -> Result<()> {
+        if self.whole {
+            let mut f = avutil::frame::VideoFrame::new(self.size.0, self.size.1, avutil::pixfmt::PixFmt::Rgba);
+            let v = std::mem::take(&mut self.held);
+            let n = v.len() / self.channels;
+            for x in 0..self.size.0 {
+                let (a, b) = (n * x / self.size.0, n * (x + 1) / self.size.0);
+                self.draw_column(&v[a * self.channels..b * self.channels], &mut f, x);
+            }
+            f.pts = 0;
+            out.send(Frame::Video(f));
+        } else if let Some(f) = self.picture.take() {
+            out.send(Frame::Video(f));
+        }
+        Ok(())
+    }
+}

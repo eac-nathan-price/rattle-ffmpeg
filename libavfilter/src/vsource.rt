@@ -1,0 +1,531 @@
+//! Sources of pictures: test patterns, plain colors and fractals.
+
+use crate::filter::{Accept, Args, Filter, Output};
+use crate::geometry::{fill, plane_color};
+use avutil::color::{ColorInfo, Matrix, Range};
+use avutil::error::{fail, Result};
+use avutil::frame::{Frame, PictureType, VideoFrame};
+use avutil::pixfmt::PixFmt;
+use avutil::rational::{rescale_with, Rational, Rounding};
+use avutil::stream::{CodecId, StreamInfo};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pattern {
+    Color,
+    Test,
+    Test2,
+    SmpteBars,
+    Rgb,
+    Yuv,
+    Mandelbrot,
+    Life,
+    Gradients,
+}
+
+pub struct PictureSource {
+    pattern: Pattern,
+    size: (usize, usize),
+    rate: Rational,
+    sar: Rational,
+    total: i64,
+    n: i64,
+    fmt: PixFmt,
+    color: [u8; 4],
+    colors: Vec<[u8; 4]>,
+    decimals: u32,
+    still: Option<VideoFrame>,
+    cells: Vec<u8>,
+    speed: f64,
+}
+
+impl PictureSource {
+    pub fn new(a: &Args, pattern: Pattern) -> Result<PictureSource> {
+        let default = match pattern {
+            Pattern::Mandelbrot | Pattern::Gradients => (640, 480),
+            _ => (320, 240),
+        };
+        let size = a.size(&["size", "s"], default)?;
+        let rate = a.rate(&["rate", "r"], Rational::new(25, 1))?;
+        let total = match a.duration(&["duration", "d"])? {
+            Some(us) if us >= 0 => rescale_with(us, Rational::new(1, 1_000_000), rate.inverse(), Rounding::Up),
+            _ => -1,
+        };
+        let sar = match a.get(&["sar"]) {
+            Some(t) => match Rational::parse(t) {
+                Some(r) => r,
+                None => return fail(format!("{}: invalid aspect '{}'", a.filter, t)),
+            },
+            None => Rational::new(1, 1),
+        };
+        let mut colors = Vec::new();
+        for i in 0..8 {
+            let n = format!("c{}", i);
+            if a.get(&[&n]).is_some() {
+                colors.push(a.color(&[&n], "black")?);
+            }
+        }
+        if colors.is_empty() {
+            colors = vec![[0x26, 0x46, 0x53, 255], [0xe7, 0x6f, 0x51, 255]];
+        }
+        if colors.len() == 1 {
+            colors.push(colors[0]);
+        }
+        let mut cells = Vec::new();
+        if pattern == Pattern::Life {
+            let ratio = a.number(&["ratio", "random_fill_ratio"], 0.618)?;
+            let mut state = a.integer(&["seed", "random_seed"], 1)? as u64;
+            for _ in 0..size.0 * size.1 {
+                cells.push((crate::blur::random(&mut state) < ratio) as u8);
+            }
+        }
+        Ok(PictureSource {
+            pattern,
+            size,
+            rate,
+            sar,
+            total,
+            n: 0,
+            fmt: match pattern {
+                Pattern::Color => PixFmt::Yuv420p,
+                Pattern::SmpteBars | Pattern::Yuv => PixFmt::Yuv444p,
+                Pattern::Test => PixFmt::Rgb24,
+                Pattern::Life => PixFmt::Gray8,
+                _ => PixFmt::Rgba,
+            },
+            color: if pattern == Pattern::Color { a.color(&["color", "c"], "black")? } else { [0, 0, 0, 255] },
+            colors,
+            decimals: a.integer(&["decimals", "n"], 0)? as u32 % 18,
+            still: None,
+            cells,
+            speed: a.number(&["speed"], 0.01)?,
+        })
+    }
+
+    fn draw(&mut self) -> VideoFrame {
+        let mut f = VideoFrame::new(self.size.0, self.size.1, self.fmt);
+        match self.pattern {
+            Pattern::Color => fill(&mut f, self.color),
+            Pattern::Test => self.test(&mut f),
+            Pattern::Test2 => self.test2(&mut f),
+            Pattern::SmpteBars => smpte_bars(&mut f),
+            Pattern::Rgb => {
+                let (w, h) = self.size;
+                for y in 0..h {
+                    let row = f.planes[0].row_mut(y);
+                    for x in 0..w {
+                        let c = (256 * x / w) as u8;
+                        let k = if 3 * y < h { 0 } else if 3 * y < 2 * h { 1 } else { 2 };
+                        row[x * 4 + k] = c;
+                        row[x * 4 + 3] = 255;
+                    }
+                }
+            }
+            Pattern::Yuv => {
+                let (w, h) = self.size;
+                for y in 0..h {
+                    for x in 0..w {
+                        let c = (256 * x / w) as u8;
+                        let k = if 3 * y < h { 0 } else if 3 * y < 2 * h { 1 } else { 2 };
+                        for p in 0..3 {
+                            f.planes[p].set(x, y, if p == k { c } else { 128 });
+                        }
+                    }
+                }
+            }
+            Pattern::Mandelbrot => self.mandelbrot(&mut f),
+            Pattern::Life => {
+                f.planes[0].bytes = self.cells.iter().map(|c| *c * 255).collect();
+                self.evolve();
+            }
+            Pattern::Gradients => self.gradients(&mut f),
+        }
+        f
+    }
+
+    /// Bars with a circle, a line of colors that slides, and the time in seconds.
+    fn test(&self, f: &mut VideoFrame) {
+        let (w, h) = (self.size.0 as i64, self.size.1 as i64);
+        let radius = (w + h) / 4;
+        let mut quad0 = w * w / 4 + h * h / 4 - radius * radius;
+        let mut dy = 1 - h;
+        for y in 0..h {
+            let row = f.planes[0].row_mut(y as usize);
+            let (mut color, mut rest) = (0u32, 0);
+            let mut quad = quad0;
+            let mut dx = 1 - w;
+            for x in 0..w as usize {
+                let c = if quad < 0 { color ^ 7 } else { color };
+                quad += dx;
+                dx += 2;
+                for k in 0..3 {
+                    row[x * 3 + k] = if c >> k & 1 != 0 { 255 } else { 0 };
+                }
+                rest += 8;
+                if rest >= w {
+                    rest -= w;
+                    color += 1;
+                }
+            }
+            quad0 += dy;
+            dy += 2;
+        }
+        const SPAN: i64 = 6 * 256;
+        let mut grad = 256 * self.n * self.rate.den / self.rate.num % SPAN;
+        let mut rest = 0;
+        let mut line = Vec::new();
+        for _ in 0..w {
+            line.push(if grad < 256 || grad >= 1280 {
+                255
+            } else if grad >= 512 && grad < 1024 {
+                0
+            } else if grad < 512 {
+                511 - grad
+            } else {
+                grad - 1024
+            } as u8);
+            line.push(if grad >= 1024 {
+                0
+            } else if grad >= 256 && grad < 768 {
+                255
+            } else if grad < 256 {
+                grad
+            } else {
+                1023 - grad
+            } as u8);
+            line.push(if grad < 512 {
+                0
+            } else if grad >= 768 && grad < 1280 {
+                255
+            } else if grad < 768 {
+                grad - 512
+            } else {
+                1535 - grad
+            } as u8);
+            grad += SPAN / w;
+            rest += SPAN % w;
+            if rest >= SPAN {
+                grad += 1;
+                rest -= SPAN;
+            }
+            if grad >= SPAN {
+                grad -= SPAN;
+            }
+        }
+        for y in h * 3 / 4..h * 3 / 4 + h / 8 + 1 {
+            if y < h {
+                f.planes[0].row_mut(y as usize).copy_from_slice(&line);
+            }
+        }
+        let seg = w / 80;
+        if seg >= 1 && h >= 13 * seg {
+            let mut second =
+                self.n as i128 * self.rate.den as i128 * 10i128.pow(self.decimals) / self.rate.num as i128;
+            let mut x = w - (w - seg * 64) / 2;
+            let y = (h - seg * 13) / 2;
+            for _ in 0..8 {
+                x -= 8 * seg;
+                digit(f, (second % 10) as usize, x, y, seg);
+                second /= 10;
+                if second == 0 {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// A pattern with moving parts and fine detail.
+    fn test2(&self, f: &mut VideoFrame) {
+        let (w, h) = (self.size.0, self.size.1);
+        let t = self.n as f64 * self.rate.inverse().to_f64();
+        let n = self.n as usize;
+        for y in 0..h {
+            let row = f.planes[0].row_mut(y);
+            for x in 0..w {
+                let bar = x * 8 / w;
+                let level = if y * 4 < h * 3 { 255 } else { 128 };
+                let mut c = [
+                    if bar & 1 != 0 { level } else { 0u8 },
+                    if bar & 2 != 0 { level } else { 0 },
+                    if bar & 4 != 0 { level } else { 0 },
+                ];
+                // A band of diagonal stripes that moves along the middle.
+                if y * 5 >= h * 2 && y * 5 < h * 3 {
+                    let on = (x + y + 2 * n) / 8 & 1 != 0;
+                    c = if on { [255, 255, 255] } else { [0, 0, 0] };
+                }
+                let v = ((x * 256 / w + n * 4) & 255) as u8;
+                if y * 10 >= h * 9 {
+                    c = [v, 255 - v, v ^ 128];
+                }
+                row[x * 4] = c[0];
+                row[x * 4 + 1] = c[1];
+                row[x * 4 + 2] = c[2];
+                row[x * 4 + 3] = 255;
+            }
+        }
+        // A ball that bounces.
+        let r = if w < h { w } else { h } as f64 / 8.0;
+        let fold = |v: f64, span: f64| {
+            let m = v % (2.0 * span);
+            if m > span { 2.0 * span - m } else { m }
+        };
+        let cx = r + fold(t * w as f64 / 3.0, w as f64 - 2.0 * r);
+        let cy = r + fold(t * h as f64 / 2.0, h as f64 - 2.0 * r);
+        for y in 0..h {
+            for x in 0..w {
+                let d = ((x as f64 - cx).powi(2) + (y as f64 - cy).powi(2)).sqrt() / r;
+                if d < 1.0 {
+                    let s = ((1.0 - d * d).sqrt() * 255.0) as u8;
+                    let row = f.planes[0].row_mut(y);
+                    row[x * 4] = s;
+                    row[x * 4 + 1] = s / 2 + 64;
+                    row[x * 4 + 2] = 255 - s;
+                }
+            }
+        }
+        let seg = (w / 160) as i64;
+        if seg >= 1 && h as i64 >= 17 * seg {
+            let mut ms = (t * 1000.0).round() as i64;
+            let mut x = 9 * 8 * seg;
+            for i in 0..8 {
+                if i == 3 {
+                    x -= 2 * seg;
+                }
+                x -= 8 * seg;
+                digit(f, (ms % 10) as usize, x, 2 * seg, seg);
+                ms /= 10;
+                if ms == 0 && i >= 3 {
+                    break;
+                }
+            }
+        }
+    }
+
+    fn mandelbrot(&self, f: &mut VideoFrame) {
+        let (w, h) = self.size;
+        // It goes closer to one point, by the same factor in each picture.
+        let (cx, cy) = (-0.743643887037158704752191506114774, -0.131825904205311970493132056385139);
+        let scale = 3.0 * 0.99f64.powf(self.n as f64 * 60.0 / 60.0);
+        let limit = 256 + self.n as usize / 2;
+        for y in 0..h {
+            let row = f.planes[0].row_mut(y);
+            for x in 0..w {
+                let cr = cx + (x as f64 - w as f64 / 2.0) * scale / w as f64;
+                let ci = cy + (y as f64 - h as f64 / 2.0) * scale / w as f64;
+                let (mut a, mut b) = (0.0f64, 0.0f64);
+                let mut i = 0;
+                while i < limit && a * a + b * b < 100.0 {
+                    let t = a * a - b * b + cr;
+                    b = 2.0 * a * b + ci;
+                    a = t;
+                    i += 1;
+                }
+                let mut c = [0u8; 3];
+                if i < limit {
+                    // The smooth count of steps.
+                    let v = i as f64 + 1.0 - ((a * a + b * b).ln() / 2.0).ln() / 2f64.ln();
+                    for k in 0..3 {
+                        c[k] = (127.5 - 127.5 * (v * 0.05 * (k as f64 * 0.6 + 1.0)).cos()) as u8;
+                    }
+                }
+                for k in 0..3 {
+                    row[x * 4 + k] = c[k];
+                }
+                row[x * 4 + 3] = 255;
+            }
+        }
+    }
+
+    /// Conway's rule: two or three neighbors keep a cell, and three make one.
+    fn evolve(&mut self) {
+        let (w, h) = self.size;
+        let old = self.cells.clone();
+        for y in 0..h {
+            for x in 0..w {
+                let mut n = 0;
+                for dy in [h - 1, 0, 1] {
+                    for dx in [w - 1, 0, 1] {
+                        if dx != 0 || dy != 0 {
+                            n += old[(y + dy) % h * w + (x + dx) % w];
+                        }
+                    }
+                }
+                self.cells[y * w + x] = (n == 3 || n == 2 && old[y * w + x] == 1) as u8;
+            }
+        }
+    }
+
+    fn gradients(&self, f: &mut VideoFrame) {
+        let (w, h) = (self.size.0 as f64, self.size.1 as f64);
+        let angle = self.n as f64 * self.speed;
+        let (dx, dy) = (angle.cos(), angle.sin());
+        let half = (w * dx.abs() + h * dy.abs()) / 2.0;
+        let n = self.colors.len();
+        for y in 0..self.size.1 {
+            let row = f.planes[0].row_mut(y);
+            for x in 0..self.size.0 {
+                let p = ((x as f64 - w / 2.0) * dx + (y as f64 - h / 2.0) * dy) / half * 0.5 + 0.5;
+                let p = if p < 0.0 { 0.0 } else if p > 1.0 { 1.0 } else { p } * (n - 1) as f64;
+                let i = if p as usize >= n - 1 { n - 2 } else { p as usize };
+                let t = p - i as f64;
+                for k in 0..4 {
+                    row[x * 4 + k] = (self.colors[i][k] as f64 * (1.0 - t) + self.colors[i + 1][k] as f64 * t + 0.5) as u8;
+                }
+            }
+        }
+    }
+}
+
+/// Draws a digit of seven segments, 8 by 13 units with its space.
+fn digit(f: &mut VideoFrame, d: usize, x: i64, y: i64, unit: i64) {
+    const MASKS: [u32; 10] = [0x7d, 0x60, 0x37, 0x67, 0x6a, 0x4f, 0x5f, 0x61, 0x7f, 0x6f];
+    const PARTS: [(i64, i64, i64, i64); 7] =
+        [(1, 0, 5, 1), (1, 6, 5, 1), (1, 12, 5, 1), (0, 1, 1, 5), (0, 7, 1, 5), (6, 1, 1, 5), (6, 7, 1, 5)];
+    let step = f.fmt.pixel_bytes();
+    let mut rect = |rx: i64, ry: i64, rw: i64, rh: i64, v: u8| {
+        for py in y + ry * unit..y + (ry + rh) * unit {
+            for px in x + rx * unit..x + (rx + rw) * unit {
+                if px >= 0 && py >= 0 && px < f.width as i64 && py < f.height as i64 {
+                    let row = f.planes[0].row_mut(py as usize);
+                    for k in 0..3 {
+                        row[px as usize * step + k] = v;
+                    }
+                }
+            }
+        }
+    };
+    rect(0, 0, 8, 13, 0);
+    // The masks are given as bits for: top 1, middle 2, bottom 4, then left and right, high and low.
+    for i in 0..7 {
+        if MASKS[d] >> i & 1 != 0 {
+            let (a, b, c, e) = PARTS[i];
+            rect(a, b, c, e, 255);
+        }
+    }
+}
+
+fn bar(f: &mut VideoFrame, yuv: [u8; 3], x: usize, y: usize, w: usize, h: usize) {
+    let (sx, sy) = f.fmt.chroma_shift();
+    let (x1, y1) = (if x + w > f.width { f.width } else { x + w }, if y + h > f.height { f.height } else { y + h });
+    if x >= x1 || y >= y1 {
+        return;
+    }
+    for p in 0..3 {
+        let (sx, sy) = if p == 0 { (0, 0) } else { (sx, sy) };
+        let up = |v: usize, s: u32| (v + (1 << s) - 1) >> s;
+        for py in y >> sy..up(y1, sy) {
+            for b in &mut f.planes[p].row_mut(py)[x >> sx..up(x1, sx)] {
+                *b = yuv[p];
+            }
+        }
+    }
+}
+
+fn smpte_bars(f: &mut VideoFrame) {
+    const TOP: [[u8; 3]; 7] = [
+        [180, 128, 128], [162, 44, 142], [131, 156, 44], [112, 72, 58], [84, 184, 198], [65, 100, 212], [35, 212, 114],
+    ];
+    const MIDDLE: [[u8; 3]; 7] = [
+        [35, 212, 114], [19, 128, 128], [84, 184, 198], [19, 128, 128], [131, 156, 44], [19, 128, 128], [180, 128, 128],
+    ];
+    const BLACK: [u8; 3] = [16, 128, 128];
+    let (sx, sy) = f.fmt.chroma_shift();
+    let up = |v: usize, s: u32| (v + (1 << s) - 1) >> s << s;
+    let (w, h) = (f.width, f.height);
+    let rw = up((w + 6) / 7, sx);
+    let rh = up(h * 2 / 3, sy);
+    let wh = up(h * 3 / 4 - rh, sy);
+    let pw = up(rw * 5 / 4, sx);
+    let low = rh + wh;
+    let ph = h - low;
+    let mut x = 0;
+    for i in 0..7 {
+        bar(f, TOP[i], x, 0, rw, rh);
+        bar(f, MIDDLE[i], x, rh, rw, wh);
+        x += rw;
+    }
+    bar(f, [57, 156, 97], 0, low, pw, ph);
+    bar(f, [235, 128, 128], pw, low, pw, ph);
+    bar(f, [44, 171, 147], 2 * pw, low, pw, ph);
+    x = 3 * pw;
+    let t = up(5 * rw - x, sx);
+    bar(f, BLACK, x, low, t, ph);
+    x += t;
+    let t = up(rw / 3, sx);
+    for c in [[12, 128, 128], BLACK, [20, 128, 128]] {
+        bar(f, c, x, low, t, ph);
+        x += t;
+    }
+    if x < w {
+        bar(f, BLACK, x, low, w - x, ph);
+    }
+}
+
+impl Filter for PictureSource {
+    fn inputs(&self) -> usize {
+        0
+    }
+
+    fn accept(&self, _pad: usize, _input: &StreamInfo) -> Accept {
+        Accept::any()
+    }
+
+    fn setup(&mut self, _inputs: &[StreamInfo]) -> Result<Vec<StreamInfo>> {
+        let mut o = StreamInfo::video(CodecId::RawVideo, self.size.0, self.size.1, self.rate);
+        o.pix_fmt = self.fmt;
+        o.sar = self.sar;
+        if self.fmt.is_yuv() && self.pattern != Pattern::Color {
+            o.color = ColorInfo { matrix: Matrix::Bt601, range: Range::Limited };
+        }
+        Ok(vec![o])
+    }
+
+    fn retarget(&mut self, fmt: PixFmt) -> bool {
+        let fits = match self.pattern {
+            Pattern::Color => plane_color(fmt, 0, self.color).len() == fmt.pixel_bytes() || fmt.planes() > 1,
+            Pattern::SmpteBars => {
+                fmt == PixFmt::Yuv420p || fmt == PixFmt::Yuv422p || fmt == PixFmt::Yuv444p || fmt == PixFmt::Yuv440p
+            }
+            _ => false,
+        };
+        if fits {
+            self.fmt = fmt;
+        }
+        fits
+    }
+
+    fn push(&mut self, _pad: usize, _frame: Frame, _out: &mut Output) -> Result<()> {
+        Ok(())
+    }
+
+    fn pull(&mut self, out: &mut Output) -> Result<bool> {
+        if self.total >= 0 && self.n >= self.total {
+            return Ok(false);
+        }
+        let still = match self.pattern {
+            Pattern::Color | Pattern::SmpteBars | Pattern::Rgb | Pattern::Yuv => true,
+            _ => false,
+        };
+        let mut f = match &self.still {
+            Some(f) if still => f.clone(),
+            _ => {
+                let f = self.draw();
+                if still {
+                    self.still = Some(f.clone());
+                }
+                f
+            }
+        };
+        f.pts = self.n;
+        f.duration = 1;
+        f.key = true;
+        f.kind = PictureType::I;
+        f.sar = self.sar;
+        if self.fmt.is_yuv() && self.pattern != Pattern::Color {
+            f.color = ColorInfo { matrix: Matrix::Bt601, range: Range::Limited };
+        }
+        self.n += 1;
+        out.send(Frame::Video(f));
+        Ok(true)
+    }
+}

@@ -1,0 +1,79 @@
+//! Pictures with no compression at all.
+
+use crate::codec::{Decoder, Encoder, EncoderConfig};
+use avutil::error::{err, fail, Result};
+use avutil::frame::{Frame, Packet, PictureType, VideoFrame};
+use avutil::pixfmt::PixFmt;
+use avutil::stream::{CodecId, StreamInfo};
+
+pub struct RawDecoder {
+    info: StreamInfo,
+}
+
+impl RawDecoder {
+    pub fn new(info: &StreamInfo) -> Result<RawDecoder> {
+        if info.width == 0 || info.height == 0 || info.pix_fmt == PixFmt::None {
+            return err("raw video needs a size and a pixel format");
+        }
+        Ok(RawDecoder { info: info.clone() })
+    }
+}
+
+impl Decoder for RawDecoder {
+    fn decode(&mut self, packet: &Packet, out: &mut Vec<Frame>) -> Result<()> {
+        let (w, h, fmt) = (self.info.width, self.info.height, self.info.pix_fmt);
+        match VideoFrame::from_bytes(w, h, fmt, &packet.bytes) {
+            Some(mut f) => {
+                f.pts = packet.pts;
+                f.duration = packet.duration;
+                f.key = true;
+                f.kind = PictureType::I;
+                f.sar = self.info.sar;
+                f.color = self.info.color;
+                out.push(Frame::Video(f));
+                Ok(())
+            }
+            None => fail(format!("raw picture of {} bytes is too short", packet.bytes.len())),
+        }
+    }
+
+    fn flush(&mut self, _out: &mut Vec<Frame>) -> Result<()> {
+        Ok(())
+    }
+}
+
+pub struct RawEncoder {
+    info: StreamInfo,
+}
+
+impl RawEncoder {
+    pub fn new(config: &EncoderConfig) -> RawEncoder {
+        let mut info = config.input.clone();
+        info.codec = CodecId::RawVideo;
+        info.extradata.clear();
+        let bits = info.pix_fmt.image_size(info.width, info.height) as i64 * 8;
+        info.bit_rate = (bits as f64 * info.frame_rate.to_f64()) as i64;
+        RawEncoder { info }
+    }
+}
+
+impl Encoder for RawEncoder {
+    fn info(&self) -> StreamInfo {
+        self.info.clone()
+    }
+
+    fn encode(&mut self, frame: &Frame, out: &mut Vec<Packet>) -> Result<()> {
+        if let Frame::Video(v) = frame {
+            let mut p = Packet::new(v.to_bytes());
+            p.pts = v.pts;
+            p.dts = v.pts;
+            p.duration = v.duration;
+            out.push(p);
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self, _out: &mut Vec<Packet>) -> Result<()> {
+        Ok(())
+    }
+}

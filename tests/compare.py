@@ -1,0 +1,436 @@
+#!/usr/bin/env python3
+"""Runs the same commands with this project's ffmpeg and with a reference ffmpeg, and compares what comes out.
+
+usage: compare.py --ours DIR [--reference ffmpeg] [--work DIR] [name ...]
+
+Each case is one of these:
+  same    both programs write per-frame MD5s, which must agree
+  file    both programs write a file, and the bytes must agree
+  back    ours writes a file, and the reference must decode it to what ours was given
+  near    both write raw data, which must agree to a PSNR in decibels
+"""
+import argparse, math, os, struct, subprocess, sys
+from array import array
+
+V = "-f lavfi -i testsrc=duration=1:size=320x240:rate=25"
+V2 = "-f lavfi -i testsrc=duration=1:size=176x144:rate=10"
+S = "-f lavfi -i sine=duration=1:frequency=440"
+SS = "-f lavfi -i aevalsrc='0.4*sin(2*PI*440*t)|0.3*sin(2*PI*330*t)':d=1:s=44100"
+YUV = "-i yuv420.y4m"
+YUV444 = "-i yuv444.y4m"
+RGB = "-i rgb.avi"
+PCM = "-i stereo.wav"
+MONO = "-i mono.wav"
+
+# Inputs that the reference makes.
+SETUP = [
+    f"{V} -pix_fmt yuv420p yuv420.y4m",
+    f"{V} -pix_fmt yuv444p yuv444.y4m",
+    f"{V} -pix_fmt yuv422p yuv422.y4m",
+    f"{V} -c:v rawvideo -pix_fmt bgr24 rgb.avi",
+    f"{SS} -c:a pcm_s16le stereo.wav",
+    f"{S} -c:a pcm_s16le mono.wav",
+    f"{SS} -c:a pcm_s24le s24.wav",
+    f"{SS} -c:a pcm_f32le f32.wav",
+    f"{SS} -c:a pcm_alaw alaw.wav",
+    f"{SS} -c:a pcm_mulaw mulaw.wav",
+    f"{SS} -c:a pcm_u8 u8.wav",
+    f"{SS} -c:a adpcm_ima_wav ima.wav",
+    f"{SS} -c:a adpcm_ms ms.wav",
+    f"{SS} -c:a flac stereo.flac",
+    f"{SS} -c:a flac -sample_fmt s32 s24.flac",
+    f"{SS} stereo.aiff",
+    f"{SS} stereo.au",
+    f"{V2} anim.gif",
+    f"{V2} -pix_fmt rgb24 -frames:v 3 rgb%d.png",
+    f"{V2} -pix_fmt rgba -frames:v 1 rgba.png",
+    f"{V2} -pix_fmt gray -frames:v 1 gray.png",
+    f"{V2} -pix_fmt pal8 -frames:v 1 pal.png",
+    f"{V2} -pix_fmt monob -frames:v 1 mono.png",
+    f"{V2} -pix_fmt rgb24 -frames:v 1 -pred mixed mixed.png",
+    f"{V2} -frames:v 1 one.bmp",
+    f"{V2} -frames:v 1 one.ppm",
+    f"{V2} -frames:v 1 one.pgm",
+    f"{V2} -frames:v 1 one.pam",
+    f"{V2} -frames:v 1 one.qoi",
+    f"{V2} -frames:v 1 -q:v 2 one.jpg",
+    f"{V2} -frames:v 1 -pix_fmt yuvj444p j444.jpg",
+    f"{V2} -frames:v 1 -pix_fmt yuvj422p j422.jpg",
+    f"{V} {S} -c:v mjpeg -c:a pcm_s16le both.avi",
+]
+
+SAME = {
+    "testsrc": V,
+    "testsrc-rates": "-f lavfi -i testsrc=size=640x360:rate=30000/1001:duration=1",
+    "smptebars": "-f lavfi -i smptebars=duration=0.2",
+    "smptebars-size": "-f lavfi -i smptebars=duration=0.2:size=1280x720 -pix_fmt yuv420p",
+    "rgbtestsrc": "-f lavfi -i rgbtestsrc=duration=0.2 -pix_fmt rgba",
+    "yuvtestsrc": "-f lavfi -i yuvtestsrc=duration=0.2",
+    "color": "-f lavfi -i color=red:duration=0.2 -pix_fmt yuv420p",
+    "color-name": "-f lavfi -i color=c=SteelBlue:s=64x48:d=0.2 -pix_fmt yuv444p",
+    "sine": S,
+    "sine-beep": "-f lavfi -i sine=frequency=500:beep_factor=4:duration=2:sample_rate=48000",
+    "anullsrc": "-f lavfi -i anullsrc=d=0.3",
+    "aevalsrc": SS + " -c:a pcm_s16le",
+    "y4m": YUV,
+    "y4m-444": YUV444,
+    "y4m-422": "-i yuv422.y4m",
+    "avi-raw": RGB,
+    "avi-both": "-i both.avi -map 0:a",
+    "wav": PCM,
+    "wav-s24": "-i s24.wav -c:a pcm_s24le",
+    "wav-s24-s16": "-i s24.wav",
+    "wav-f32": "-i f32.wav -c:a pcm_f32le",
+    "wav-f32-s16": "-i f32.wav",
+    "wav-alaw": "-i alaw.wav",
+    "wav-mulaw": "-i mulaw.wav",
+    "wav-u8": "-i u8.wav",
+    "wav-u8-copy": "-i u8.wav -c copy",
+    "wav-ima": "-i ima.wav",
+    "wav-ms": "-i ms.wav",
+    "wav-ima-copy": "-i ima.wav -c copy",
+    "flac": "-i stereo.flac",
+    "flac-24": "-i s24.flac -c:a pcm_s24le",
+    "flac-copy": "-i stereo.flac -c copy",
+    "aiff": "-i stereo.aiff",
+    "au": "-i stereo.au",
+    "gif": "-i anim.gif",
+    "gif-copy": "-i anim.gif -c copy",
+    "png-series": "-i rgb%d.png",
+    "png-rgba": "-i rgba.png",
+    "png-gray": "-i gray.png",
+    "png-pal": "-i pal.png",
+    "png-mono": "-i mono.png",
+    "png-mixed": "-i mixed.png",
+    "bmp": "-i one.bmp",
+    "ppm": "-i one.ppm",
+    "pgm": "-i one.pgm",
+    "pam": "-i one.pam",
+    "qoi": "-i one.qoi",
+    "jpg": "-i one.jpg",
+    "jpg-444": "-i j444.jpg",
+    "jpg-422": "-i j422.jpg",
+    "mjpeg-avi": "-i both.avi -map 0:v",
+    "alaw-out": PCM + " -c:a pcm_alaw",
+    "mulaw-out": PCM + " -c:a pcm_mulaw",
+    "s8-out": PCM + " -c:a pcm_s8",
+    "s32be-out": PCM + " -c:a pcm_s32be",
+    "f64-out": PCM + " -c:a pcm_f64le",
+    # Times
+    "t": YUV + " -t 0.5",
+    "ss-in": "-ss 0.4 " + YUV,
+    "ss-in-t": "-ss 0.2 -t 0.4 " + YUV,
+    "ss-out": YUV + " -ss 0.4",
+    "ss-out-to": YUV + " -ss 0.2 -to 0.6",
+    "frames": YUV + " -frames:v 7",
+    "r-up": YUV + " -r 50 -fps_mode cfr",
+    "r-down": YUV + " -r 10",
+    "r-ntsc": YUV + " -r 30000/1001",
+    "r-in": "-r 5 " + YUV,
+    "audio-ss": "-ss 0.31 " + PCM,
+    "audio-ss-t": "-ss 0.31 -t 0.2 " + PCM,
+    "audio-out-ss": PCM + " -ss 0.31 -t 0.2",
+    "both": "-i both.avi",
+    "both-maps": "-i both.avi -map 0:1 -map 0:0",
+    "two-inputs": YUV + " " + PCM,
+    "loop-stream": "-stream_loop 2 " + YUV,
+    "itsoffset": "-itsoffset 0.5 " + YUV + " -fps_mode passthrough",
+    # Filters
+    "hflip": YUV + " -vf hflip",
+    "vflip": YUV + " -vf vflip",
+    "hflip-rgb": RGB + " -vf hflip",
+    "transpose-1": YUV + " -vf transpose=1",
+    "transpose-0": YUV + " -vf transpose=0",
+    "transpose-2": YUV444 + " -vf transpose=2",
+    "transpose-3": RGB + " -vf transpose=3",
+    "crop": YUV + " -vf crop=100:80:20:10",
+    "crop-center": YUV + " -vf crop=iw/2:ih/2",
+    "crop-move": YUV + " -vf 'crop=100:100:n*2:t*10'",
+    "pad": YUV + " -vf pad=400:300:40:30:red",
+    "pad-expr": YUV444 + " -vf 'pad=iw*2:ih:(ow-iw)/2:0:color=blue'",
+    "fps": YUV + " -vf fps=10",
+    "fps-up": YUV + " -vf fps=60",
+    "setpts": YUV + " -vf setpts=2*PTS",
+    "setpts-n": YUV + " -vf 'setpts=N/(50*TB)' -fps_mode passthrough",
+    "trim": YUV + " -vf trim=0.2:0.6,setpts=PTS-STARTPTS",
+    "trim-frames": YUV + " -vf trim=start_frame=3:end_frame=9",
+    "select": YUV + " -vf 'select=not(mod(n\\,3))' -fps_mode passthrough",
+    "select-expr": YUV + " -vf 'select=between(t\\,0.2\\,0.5)' -fps_mode passthrough",
+    "reverse": YUV + " -vf reverse",
+    "loop": YUV + " -vf loop=2:5:3",
+    "tile": YUV + " -vf tile=3x2",
+    "tile-margin": YUV + " -vf tile=2x2:margin=4:padding=6:color=red",
+    "negate": YUV + " -vf negate",
+    "negate-rgb": RGB + " -vf negate",
+    "lutyuv": YUV + " -vf 'lutyuv=y=val*0.8:u=128:v=maxval-val'",
+    "lutrgb": RGB + " -vf 'lutrgb=r=negval:g=val/2'",
+    "eq-bright": YUV + " -vf eq=brightness=0.1:contrast=1.2",
+    "eq-sat": YUV + " -vf eq=saturation=1.5",
+    "eq-gamma": YUV + " -vf eq=gamma=1.4",
+    "hue": YUV + " -vf hue=h=60",
+    "hue-s": YUV + " -vf hue=s=0.5",
+    "curves": RGB + " -vf curves=preset=vintage",
+    "curves-master": RGB + " -vf \"curves=master='0/0 0.4/0.6 1/1'\"",
+    "mixer": RGB + " -vf colorchannelmixer=.3:.4:.3:0:.3:.4:.3:0:.3:.4:.3",
+    "drawbox": YUV + " -vf drawbox=20:30:100:60:red@0.5:t=4",
+    "drawbox-fill": YUV + " -vf drawbox=x=20:y=30:w=100:h=60:color=blue:t=fill",
+    "drawgrid": YUV + " -vf drawgrid=w=32:h=32:t=2:c=white@0.5",
+    "fade": YUV + " -vf fade=in:0:10",
+    "fade-out": YUV + " -vf fade=t=out:st=0.4:d=0.5",
+    "fade-color": YUV + " -vf fade=in:0:10:color=white",
+    "boxblur": YUV + " -vf boxblur=3:1",
+    "boxblur-2": YUV + " -vf boxblur=2:2:1:1",
+    "unsharp": YUV + " -vf unsharp=5:5:1.0",
+    "unsharp-blur": YUV + " -vf unsharp=7:7:-1.5:5:5:0.5",
+    "sobel": YUV + " -vf sobel",
+    "split-stack": YUV + " -filter_complex 'split[a][b];[b]hflip[c];[a][c]hstack'",
+    "vstack": YUV + " -i yuv420.y4m -filter_complex vstack",
+    "xstack": YUV + " -filter_complex 'split=4[a][b][c][d];[a][b][c][d]xstack=inputs=4:layout=0_0|w0_0|0_h0|w0_h0'",
+    "overlay": YUV + " -i yuv420.y4m -filter_complex '[1:v]crop=80:60[b];[0:v][b]overlay=20:30'",
+    "overlay-move": YUV + " -i yuv420.y4m -filter_complex '[1:v]crop=80:60[b];[0:v][b]overlay=x=n*3:y=t*50'",
+    "overlay-alpha": YUV + " -f lavfi -i color=red@0.5:s=64x64:d=1,format=yuva420p -filter_complex '[0:v][1:v]overlay=10:10'",
+    "blend-avg": YUV + " -i yuv420.y4m -filter_complex '[1:v]hflip[b];[0:v][b]blend=all_mode=average'",
+    "blend-screen": YUV + " -i yuv420.y4m -filter_complex '[1:v]hflip[b];[0:v][b]blend=all_mode=screen'",
+    "blend-expr": YUV + " -i yuv420.y4m -filter_complex \"[1:v]hflip[b];[0:v][b]blend=all_expr='A*(1-X/W)+B*(X/W)'\"",
+    "tblend": YUV + " -vf tblend=all_mode=difference",
+    "concat": YUV + " -i yuv420.y4m -filter_complex 'concat=n=2:v=1:a=0'",
+    "concat-av": "-i both.avi -i both.avi -filter_complex '[0:v][0:a][1:v][1:a]concat=n=2:v=1:a=1[v][a]' -map '[v]' -map '[a]'",
+    "geq": YUV + " -vf \"geq=lum='p(X,Y)*0.5+X/4':cb=128:cr=128\"",
+    "extractplanes": YUV + " -vf extractplanes=u",
+    "alphaextract": "-i rgba.png -vf format=yuva420p,alphaextract",
+    "alphamerge": YUV + " -i yuv420.y4m -filter_complex '[1:v]format=gray[a];[0:v][a]alphamerge'",
+    "colorkey": RGB + " -vf colorkey=red:0.3:0.1,format=rgba",
+    "setsar": YUV + " -vf setsar=4/3",
+    "setdar": YUV + " -vf setdar=16/9",
+    "tpad": YUV + " -vf tpad=start=3:stop=2:stop_mode=clone",
+    "format-gray": YUV + " -vf format=gray",
+    # Conversions of format and size
+    "fmt-444": YUV + " -pix_fmt yuv444p",
+    "fmt-nv12": YUV + " -pix_fmt nv12",
+    "fmt-gray": YUV + " -pix_fmt gray",
+    "fmt-yuyv": "-i yuv422.y4m -pix_fmt yuyv422",
+    "fmt-bgr-rgb": RGB + " -pix_fmt rgb24",
+    "fmt-rgba": RGB + " -pix_fmt rgba",
+    # Sound
+    "volume": PCM + " -af volume=0.5",
+    "volume-db": PCM + " -af volume=-6dB",
+    "volume-f32": "-i f32.wav -af volume=0.5 -c:a pcm_f32le",
+    "afade": PCM + " -af afade=t=in:d=0.5",
+    "afade-out": PCM + " -af afade=t=out:st=0.5:d=0.4:curve=qsin",
+    "atrim": PCM + " -af atrim=0.2:0.6,asetpts=PTS-STARTPTS",
+    "areverse": PCM + " -af areverse",
+    "adelay": PCM + " -af adelay=100|200",
+    "amix": PCM + " -i mono.wav -filter_complex '[1:a]aformat=channel_layouts=stereo[b];[0:a][b]amix=inputs=2:duration=shortest'",
+    "amerge": MONO + " -i mono.wav -filter_complex amerge",
+    "pan": PCM + " -af 'pan=mono|c0=0.5*c0+0.5*c1'",
+    "pan-swap": PCM + " -af 'pan=stereo|c0=c1|c1=c0'",
+    "channelsplit": PCM + " -filter_complex 'channelsplit[a][b]' -map '[a]' -map '[b]'",
+    "mono-down": PCM + " -ac 1",
+    "stereo-up": MONO + " -ac 2",
+    "lowpass": PCM + " -af lowpass=f=300",
+    "highpass": PCM + " -af highpass=f=1000",
+    "bandpass": PCM + " -af bandpass=f=400",
+    "bass": PCM + " -af bass=g=6",
+    "treble": PCM + " -af treble=g=-6",
+    "equalizer": PCM + " -af equalizer=f=440:t=q:w=1:g=-10",
+    "aecho": PCM + " -af aecho=0.8:0.9:60:0.4",
+    "apad": PCM + " -af apad=pad_dur=0.2",
+    "asetrate": PCM + " -af asetrate=48000",
+}
+
+FILE = {
+    "wav-file": (PCM, "wav"),
+    "wav-s24-file": ("-i s24.wav -c copy", "wav"),
+    "wav-f32-file": ("-i f32.wav -c copy", "wav"),
+    "wav-alaw-file": ("-i alaw.wav -c copy", "wav"),
+    "wav-ima-file": ("-i ima.wav -c copy", "wav"),
+    "wav-ms-file": ("-i ms.wav -c copy", "wav"),
+    "y4m-file": (YUV, "y4m"),
+    "y4m-444-file": (YUV444, "y4m"),
+    "yuv-file": (YUV, "yuv"),
+    "ppm-file": (V2 + " -frames:v 1", "ppm"),
+    "bmp-file": (V2 + " -frames:v 1", "bmp"),
+    "aiff-file": (PCM, "aiff"),
+    "au-file": (PCM, "au"),
+    "qoi-file": (V2 + " -frames:v 1 -pix_fmt rgb24", "qoi"),
+    "md5": (YUV + " -f md5", "txt"),
+    "crc": (PCM + " -f crc", "txt"),
+    "framecrc": ("-i both.avi -c copy -f framecrc", "txt"),
+    "s16le": (PCM + " -f s16le", "raw"),
+    "ima-encode": (PCM + " -c:a adpcm_ima_wav", "wav"),
+}
+
+# Written by ours, then decoded by both.
+BACK = {
+    "png-back": (V2 + " -frames:v 1", "png", "-pix_fmt rgb24"),
+    "png-rgba-back": ("-i rgba.png", "png", "-pix_fmt rgba"),
+    "png-gray-back": ("-i gray.png", "png", "-pix_fmt gray"),
+    "flac-back": (PCM, "flac", ""),
+    "flac-24-back": ("-i s24.wav -c:a flac", "flac", "-c:a pcm_s24le"),
+    "avi-back": (YUV + " " + PCM + " -c:v rawvideo -c:a pcm_s16le", "avi", ""),
+    "gif-back": ("-i anim.gif", "gif", "-pix_fmt rgb24"),
+    "qoi-back": ("-i rgba.png", "qoi", "-pix_fmt rgba"),
+    "pam-back": ("-i rgba.png", "pam", "-pix_fmt rgba"),
+}
+
+# Compared as raw data, to a PSNR.
+NEAR = {
+    "scale-down": (YUV + " -vf scale=160:120", "yuv420p", 45),
+    "scale-up": (YUV + " -vf scale=640:480", "yuv420p", 45),
+    "scale-odd": (YUV + " -vf scale=250:-2", "yuv420p", 40),
+    "scale-bilinear": (YUV + " -vf scale=200:150:flags=bilinear", "yuv420p", 40),
+    "scale-lanczos": (YUV + " -vf scale=200:150:flags=lanczos", "yuv420p", 40),
+    "scale-area": (YUV + " -vf scale=160:120:flags=area", "yuv420p", 40),
+    "scale-near": (YUV + " -vf scale=200:150:flags=neighbor", "yuv420p", 25),
+    "yuv-rgb": (YUV444, "rgb24", 40),
+    "yuv420-rgb": (YUV, "rgb24", 30),
+    "rgb-yuv": (RGB, "yuv444p", 45),
+    "rgb-yuv420": (RGB, "yuv420p", 40),
+    "rgb-full": (RGB, "yuvj444p", 45),
+    "rotate": (YUV + " -vf rotate=PI/6", "yuv420p", 35),
+    "gblur": (YUV + " -vf gblur=sigma=2", "yuv420p", 35),
+    "resample-48": (PCM + " -ar 48000", "s16le", 60),
+    "resample-22": (PCM + " -ar 22050", "s16le", 60),
+    "resample-8": (PCM + " -ar 8000", "s16le", 50),
+    "jpeg-encode": (YUV + " -c:v mjpeg -q:v 2", "mjpeg", 38),
+}
+
+
+def run(cmd, cwd):
+    return subprocess.run(cmd, shell=True, cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", timeout=300)
+
+
+def frames(text):
+    rows = []
+    for line in text.splitlines():
+        if line.startswith("#") or not line.strip():
+            if line.startswith(("#tb", "#dimensions", "#sar", "#sample_rate")):
+                rows.append(line)
+            continue
+        rows.append(" ".join(line.split()))
+    return rows
+
+
+def psnr(a, b, wide):
+    n = min(len(a), len(b))
+    if n == 0:
+        return -1.0
+    if wide:
+        n -= n % 2
+        x, y = array("h", a[:n]), array("h", b[:n])
+        peak = 32767.0
+    else:
+        x, y = a[:n], b[:n]
+        peak = 255.0
+    s = sum((p - q) * (p - q) for p, q in zip(x, y))
+    return 99.0 if s == 0 else 10 * math.log10(peak * peak * len(x) / s)
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--ours", required=True)
+    p.add_argument("--reference", default="ffmpeg")
+    p.add_argument("--work", default="compare-work")
+    p.add_argument("--verbose", action="store_true")
+    p.add_argument("names", nargs="*")
+    a = p.parse_args()
+    work = os.path.abspath(a.work)
+    os.makedirs(work, exist_ok=True)
+    ours = os.path.join(os.path.abspath(a.ours), "ffmpeg") + " -v error -y"
+    ref = a.reference + " -v error -nostdin -y -threads 1"
+    done = os.path.join(work, ".setup")
+    if not os.path.exists(done) or open(done).read() != "\n".join(SETUP):
+        for s in SETUP:
+            r = run(f"{ref} {s.replace(' -i ', ' -i ', 1)}", work)
+            if r.returncode:
+                sys.exit(f"setup failed: {s}\n{r.stderr}")
+        open(done, "w").write("\n".join(SETUP))
+    good, bad = 0, []
+
+    def check(name, ok, why=""):
+        nonlocal good
+        if ok:
+            good += 1
+            if a.verbose:
+                print("ok  ", name, why)
+        else:
+            bad.append(name)
+            print("FAIL", name, why)
+
+    def chosen(name):
+        return not a.names or any(name == n or n.endswith("*") and name.startswith(n[:-1]) for n in a.names)
+
+    for name, args in SAME.items():
+        if not chosen(name):
+            continue
+        x = run(f"{ref} {args} -bitexact -f framemd5 -", work)
+        y = run(f"{ours} {args} -bitexact -f framemd5 -", work)
+        if x.returncode:
+            print("skip", name, "the reference failed:", x.stderr.strip()[:200])
+            continue
+        fx, fy = frames(x.stdout), frames(y.stdout)
+        why = y.stderr.strip()[:300]
+        if fx != fy and not why:
+            k = next((i for i in range(min(len(fx), len(fy))) if fx[i] != fy[i]), min(len(fx), len(fy)))
+            same = sum(1 for p, q in zip(fx, fy) if p == q)
+            why = f"({same}/{len(fx)} lines agree, ours has {len(fy)})\n     want {fx[k] if k < len(fx) else '-'}\n     got  {fy[k] if k < len(fy) else '-'}"
+        check(name, fx == fy, why)
+    for name, (args, ext) in FILE.items():
+        if not chosen(name):
+            continue
+        x = run(f"{ref} {args} -bitexact ref-{name}.{ext}", work)
+        y = run(f"{ours} {args} -bitexact our-{name}.{ext}", work)
+        if x.returncode:
+            print("skip", name, "the reference failed:", x.stderr.strip()[:200])
+            continue
+        if y.returncode:
+            check(name, False, y.stderr.strip()[:300])
+            continue
+        bx = open(f"{work}/ref-{name}.{ext}", "rb").read()
+        by = open(f"{work}/our-{name}.{ext}", "rb").read()
+        k = next((i for i in range(min(len(bx), len(by))) if bx[i] != by[i]), min(len(bx), len(by)))
+        check(name, bx == by, f"{len(bx)} and {len(by)} bytes, first difference at {k}: {bx[k:k+16].hex()} {by[k:k+16].hex()}")
+    for name, (args, ext, how) in BACK.items():
+        if not chosen(name):
+            continue
+        y = run(f"{ours} {args} back-{name}.{ext}", work)
+        if y.returncode:
+            check(name, False, y.stderr.strip()[:300])
+            continue
+        x = run(f"{ref} {args.replace('-c:a flac', '').replace('-c:v rawvideo -c:a pcm_s16le', '')} {how} -bitexact -f framemd5 -", work)
+        z = run(f"{ref} -i back-{name}.{ext} {how} -bitexact -f framemd5 -", work)
+        w = run(f"{ours} -i back-{name}.{ext} {how} -bitexact -f framemd5 -", work)
+        data = lambda t: [r.split(",")[-1].strip() for r in frames(t) if not r.startswith("#")]
+        if ext == "flac":
+            # Frames are cut at other places, so only the whole can be compared.
+            x = run(f"{ref} {args.replace('-c:a flac', '')} {how or '-c:a pcm_s16le'} -f md5 -", work)
+            z = run(f"{ref} -i back-{name}.{ext} {how or '-c:a pcm_s16le'} -f md5 -", work)
+            w = run(f"{ours} -i back-{name}.{ext} {how or '-c:a pcm_s16le'} -f md5 -", work)
+            data = lambda t: t.strip()
+        ok = data(x.stdout) == data(z.stdout) and data(z.stdout) == data(w.stdout) and not z.stderr
+        why = "" if ok else f"reference reads it back {'well' if data(x.stdout) == data(z.stdout) else 'wrong'}, ours {'the same' if data(z.stdout) == data(w.stdout) else 'otherwise'}: {z.stderr[:200]} {w.stderr[:200]}"
+        check(name, ok, why)
+    for name, (args, fmt, least) in NEAR.items():
+        if not chosen(name):
+            continue
+        wide = fmt == "s16le"
+        out = "-f s16le" if wide else f"-pix_fmt {fmt} -f rawvideo"
+        if fmt == "mjpeg":
+            y = run(f"{ours} {args} near.avi", work)
+            run(f"{ref} -i near.avi -pix_fmt yuv420p -f rawvideo our.raw", work)
+            run(f"{ref} {YUV} -f rawvideo ref.raw", work)
+        else:
+            run(f"{ref} {args} {out} ref.raw", work)
+            y = run(f"{ours} {args} {out} our.raw", work)
+        if y.returncode:
+            check(name, False, y.stderr.strip()[:300])
+            continue
+        bx, by = open(f"{work}/ref.raw", "rb").read(), open(f"{work}/our.raw", "rb").read()
+        d = psnr(bx, by, wide)
+        far = abs(len(bx) - len(by)) > (256 if wide else 0)
+        check(name, d >= least and not far, f"{d:.1f} dB, {len(bx)} and {len(by)} bytes")
+    print(f"{good} passed, {len(bad)} failed")
+    sys.exit(1 if bad else 0)
+
+
+main()

@@ -1,0 +1,316 @@
+//! AIFF and AU files, and files with nothing but samples.
+
+use crate::format::{Container, Demuxer, Muxer};
+use avutil::bytes::{be16, be32, put_be16, put_be32, put_be64};
+use avutil::dict::Dict;
+use avutil::error::{err, fail, Result};
+use avutil::frame::Packet;
+use avutil::io::{Sink, Source};
+use avutil::rational::{rescale, Rational};
+use avutil::stream::{CodecId, MediaType, StreamInfo};
+
+/// Samples of a fixed size, somewhere in a file.
+pub struct PcmDemuxer {
+    source: Source,
+    container: Container,
+    start: u64,
+    end: u64,
+    pos: u64,
+    chunk: usize,
+}
+
+impl PcmDemuxer {
+    fn build(source: Source, mut c: Container, mut s: StreamInfo, start: u64, size: u64) -> Result<PcmDemuxer> {
+        s.block_align = s.channels * s.codec.pcm_bits() as usize / 8;
+        s.bits_per_sample = s.codec.pcm_bits();
+        if s.block_align == 0 || s.sample_rate == 0 {
+            return err("the sound has no channels or no rate");
+        }
+        s.bit_rate = s.block_align as i64 * 8 * s.sample_rate as i64;
+        s.duration = (size / s.block_align as u64) as i64;
+        s.start_time = 0;
+        c.duration = rescale(s.duration, s.time_base, Rational::new(1, 1_000_000));
+        c.start_time = 0;
+        c.bit_rate = s.bit_rate;
+        let chunk = if s.block_align < 4096 { 4096 / s.block_align * s.block_align } else { s.block_align };
+        c.streams.push(s);
+        Ok(PcmDemuxer { source, container: c, start, end: start + size, pos: start, chunk })
+    }
+
+    pub fn raw(source: Source, name: &'static str, codec: CodecId, rate: u32, channels: usize) -> Result<PcmDemuxer> {
+        let n = source.len();
+        PcmDemuxer::build(source, Container::new(name), StreamInfo::audio(codec, rate, channels), 0, n)
+    }
+
+    pub fn au(mut source: Source) -> Result<PcmDemuxer> {
+        let h = source.read(24)?;
+        if &h[..4] != b".snd" {
+            return err("not an AU file");
+        }
+        let start = be32(&h, 4) as u64;
+        let mut size = be32(&h, 8) as u64;
+        let codec = match be32(&h, 12) {
+            1 => CodecId::PcmMulaw,
+            2 => CodecId::PcmS8,
+            3 => CodecId::PcmS16be,
+            4 => CodecId::PcmS24be,
+            5 => CodecId::PcmS32be,
+            6 => CodecId::PcmF32be,
+            7 => CodecId::PcmF64be,
+            27 => CodecId::PcmAlaw,
+            n => return fail(format!("AU encoding {} isn't supported", n)),
+        };
+        if start < 24 || start > source.len() {
+            return err("bad AU header");
+        }
+        let left = source.len() - start;
+        if size == 0xffff_ffff || size > left {
+            size = left;
+        }
+        let s = StreamInfo::audio(codec, be32(&h, 16), be32(&h, 20) as usize);
+        PcmDemuxer::build(source, Container::new("au"), s, start, size)
+    }
+
+    pub fn aiff(mut source: Source) -> Result<PcmDemuxer> {
+        let h = source.read(12)?;
+        let compressed = &h[8..] == b"AIFC";
+        if &h[..4] != b"FORM" || !(compressed || &h[8..] == b"AIFF") {
+            return err("not an AIFF file");
+        }
+        let mut c = Container::new("aiff");
+        let mut info: Option<StreamInfo> = None;
+        let mut at = 0u64;
+        let mut size = 0u64;
+        while source.left() >= 8 {
+            let h = source.read(8)?;
+            let n = be32(&h, 4) as u64;
+            let next = source.pos() + n + (n & 1);
+            match &h[..4] {
+                b"COMM" => {
+                    let b = source.read(n as usize)?;
+                    if b.len() < 18 {
+                        return err("bad AIFF header");
+                    }
+                    let bits = be16(&b, 6);
+                    let rate = read_extended(&b[8..18]);
+                    let kind: &[u8] = if compressed && b.len() >= 22 { &b[18..22] } else { b"NONE" };
+                    let codec = match kind {
+                        b"NONE" | b"twos" | b"in24" | b"in32" => match bits {
+                            1..=8 => CodecId::PcmS8,
+                            9..=16 => CodecId::PcmS16be,
+                            17..=24 => CodecId::PcmS24be,
+                            _ => CodecId::PcmS32be,
+                        },
+                        b"sowt" => CodecId::PcmS16le,
+                        b"fl32" | b"FL32" => CodecId::PcmF32be,
+                        b"fl64" | b"FL64" => CodecId::PcmF64be,
+                        b"alaw" | b"ALAW" => CodecId::PcmAlaw,
+                        b"ulaw" | b"ULAW" => CodecId::PcmMulaw,
+                        _ => return err("this compression isn't supported in AIFF"),
+                    };
+                    info = Some(StreamInfo::audio(codec, rate as u32, be16(&b, 0) as usize));
+                }
+                b"SSND" => {
+                    let skip = source.be32()? as u64;
+                    source.be32()?;
+                    at = source.pos() + skip;
+                    size = if n >= 8 + skip { n - 8 - skip } else { 0 };
+                    if at > source.len() {
+                        return err("bad AIFF header");
+                    }
+                    if size > source.len() - at {
+                        size = source.len() - at;
+                    }
+                }
+                b"NAME" | b"AUTH" | b"(c) " | b"ANNO" => {
+                    let b = source.read_up_to(n as usize)?;
+                    let key = match &h[..4] {
+                        b"NAME" => "title",
+                        b"AUTH" => "author",
+                        b"ANNO" => "comment",
+                        _ => "copyright",
+                    };
+                    c.metadata.set(key, &String::from_utf8_lossy(&b));
+                }
+                _ => {}
+            }
+            source.seek(next);
+        }
+        match info {
+            Some(s) if at > 0 => PcmDemuxer::build(source, c, s, at, size),
+            _ => err("the AIFF file has no sound"),
+        }
+    }
+}
+
+/// The 80-bit floating point number of the sample rate.
+fn read_extended(b: &[u8]) -> f64 {
+    let exp = (be16(b, 0) & 0x7fff) as i32 - 16383 - 63;
+    let mant = (be32(b, 2) as u64) << 32 | be32(b, 6) as u64;
+    mant as f64 * 2f64.powi(exp)
+}
+
+impl Demuxer for PcmDemuxer {
+    fn container(&self) -> &Container {
+        &self.container
+    }
+
+    fn next_packet(&mut self) -> Result<Option<Packet>> {
+        if self.pos >= self.end {
+            return Ok(None);
+        }
+        let left = self.end - self.pos;
+        let n = if left < self.chunk as u64 { left as usize } else { self.chunk };
+        self.source.seek(self.pos);
+        let bytes = self.source.read_up_to(n)?;
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        let align = self.container.streams[0].block_align;
+        let mut p = Packet::new(bytes);
+        p.pts = ((self.pos - self.start) / align as u64) as i64;
+        p.dts = p.pts;
+        p.duration = (p.bytes.len() / align) as i64;
+        p.pos = self.pos as i64;
+        self.pos += n as u64;
+        Ok(Some(p))
+    }
+
+    fn seek_to(&mut self, us: i64) -> Result<bool> {
+        let s = &self.container.streams[0];
+        let at = rescale(us, Rational::new(1, 1_000_000), s.time_base);
+        let to = self.start + if at < 0 { 0 } else { at as u64 * s.block_align as u64 };
+        self.pos = if to > self.end { self.end } else { to };
+        Ok(true)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Aiff,
+    Au,
+}
+
+pub struct PcmMuxer {
+    sink: Sink,
+    kind: Kind,
+    start: u64,
+    frames_at: u64,
+    align: usize,
+}
+
+impl PcmMuxer {
+    pub fn aiff(sink: Sink) -> PcmMuxer {
+        PcmMuxer { sink, kind: Kind::Aiff, start: 0, frames_at: 0, align: 1 }
+    }
+
+    pub fn au(sink: Sink) -> PcmMuxer {
+        PcmMuxer { sink, kind: Kind::Au, start: 0, frames_at: 0, align: 1 }
+    }
+}
+
+impl Muxer for PcmMuxer {
+    fn start(&mut self, streams: &mut Vec<StreamInfo>, metadata: &Dict) -> Result<()> {
+        if streams.len() != 1 || streams[0].kind != MediaType::Audio {
+            return err("this format holds exactly one stream of sound");
+        }
+        let s = &mut streams[0];
+        s.time_base = Rational::new(1, s.sample_rate as i64);
+        self.align = s.channels * s.codec.pcm_bits() as usize / 8;
+        if self.align == 0 {
+            self.align = 1;
+        }
+        let mut o = Vec::new();
+        if self.kind == Kind::Au {
+            let code = match s.codec {
+                CodecId::PcmMulaw => 1,
+                CodecId::PcmS8 => 2,
+                CodecId::PcmS16be => 3,
+                CodecId::PcmS24be => 4,
+                CodecId::PcmS32be => 5,
+                CodecId::PcmF32be => 6,
+                CodecId::PcmF64be => 7,
+                CodecId::PcmAlaw => 27,
+                other => return fail(format!("AU can't hold {}", other.name())),
+            };
+            o.extend_from_slice(b".snd");
+            put_be32(&mut o, 32);
+            put_be32(&mut o, 0xffff_ffff);
+            put_be32(&mut o, code);
+            put_be32(&mut o, s.sample_rate);
+            put_be32(&mut o, s.channels as u32);
+            put_be64(&mut o, 0);
+        } else {
+            let kind: &[u8; 4] = match s.codec {
+                CodecId::PcmS8 | CodecId::PcmS16be | CodecId::PcmS24be | CodecId::PcmS32be => b"NONE",
+                CodecId::PcmS16le => b"sowt",
+                CodecId::PcmF32be => b"fl32",
+                CodecId::PcmF64be => b"fl64",
+                CodecId::PcmAlaw => b"alaw",
+                CodecId::PcmMulaw => b"ulaw",
+                other => return fail(format!("AIFF can't hold {}", other.name())),
+            };
+            let aifc = kind != b"NONE";
+            o.extend_from_slice(b"FORM\0\0\0\0");
+            o.extend_from_slice(if aifc { b"AIFC" } else { b"AIFF" });
+            if aifc {
+                o.extend_from_slice(b"FVER\0\0\0\x04\xa2\x80\x51\x40");
+            }
+            for (tag, key) in [(b"NAME", "title"), (b"AUTH", "author"), (b"(c) ", "copyright"), (b"ANNO", "comment")] {
+                if let Some(v) = metadata.get(key) {
+                    o.extend_from_slice(tag);
+                    put_be32(&mut o, v.len() as u32);
+                    o.extend_from_slice(v.as_bytes());
+                    if v.len() & 1 == 1 {
+                        o.push(0);
+                    }
+                }
+            }
+            o.extend_from_slice(b"COMM");
+            put_be32(&mut o, if aifc { 24 } else { 18 });
+            put_be16(&mut o, s.channels as u32);
+            self.frames_at = o.len() as u64;
+            put_be32(&mut o, 0);
+            put_be16(&mut o, s.codec.pcm_bits());
+            // The rate, as an 80-bit floating point number.
+            let shift = (s.sample_rate as u64).leading_zeros();
+            put_be16(&mut o, 16383 + 63 - shift);
+            put_be64(&mut o, (s.sample_rate as u64) << shift);
+            if aifc {
+                o.extend_from_slice(kind);
+                put_be16(&mut o, 0);
+            }
+            o.extend_from_slice(b"SSND");
+            put_be32(&mut o, 0);
+            put_be64(&mut o, 0);
+        }
+        self.start = o.len() as u64;
+        self.sink.write(&o)
+    }
+
+    fn put(&mut self, p: &Packet) -> Result<()> {
+        self.sink.write(&p.bytes)
+    }
+
+    fn end(&mut self, _streams: &[StreamInfo]) -> Result<()> {
+        let size = self.sink.pos() - self.start;
+        if self.kind == Kind::Aiff && size & 1 == 1 {
+            self.sink.write(&[0])?;
+        }
+        if self.sink.can_seek() {
+            if self.kind == Kind::Au {
+                self.sink.patch(8, &(size as u32).to_be_bytes())?;
+            } else {
+                let total = self.sink.pos() - 8;
+                self.sink.patch(4, &(total as u32).to_be_bytes())?;
+                self.sink.patch(self.frames_at, &((size / self.align as u64) as u32).to_be_bytes())?;
+                self.sink.patch(self.start - 12, &(size as u32 + 8).to_be_bytes())?;
+            }
+        }
+        self.sink.finish()
+    }
+
+    fn size(&self) -> u64 {
+        self.sink.pos()
+    }
+}

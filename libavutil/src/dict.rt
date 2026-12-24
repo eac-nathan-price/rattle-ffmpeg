@@ -1,0 +1,49 @@
+//! Ordered pairs of text, for options and metadata.
+
+#[derive(Debug, Clone)]
+pub struct Dict {
+    pub items: Vec<(String, String)>,
+}
+
+impl Dict {
+    pub fn new() -> Dict {
+        Dict { items: Vec::new() }
+    }
+
+    pub fn get(&self, key: &str) -> Option<&str> {
+        for (k, v) in &self.items {
+            if k.eq_ignore_ascii_case(key) {
+                return Some(v.as_str());
+            }
+        }
+        None
+    }
+
+    /// Sets a value in place of an older one. An empty value removes the key.
+    pub fn set(&mut self, key: &str, value: &str) {
+        let mut at = self.items.len();
+        for i in 0..self.items.len() {
+            if self.items[i].0.eq_ignore_ascii_case(key) {
+                at = i;
+                break;
+            }
+        }
+        if at < self.items.len() {
+            if value.is_empty() {
+                self.items.remove(at);
+            } else {
+                self.items[at].1 = value.to_string();
+            }
+        } else if !value.is_empty() {
+            self.items.push((key.to_string(), value.to_string()));
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+}

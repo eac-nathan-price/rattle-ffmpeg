@@ -1,0 +1,58 @@
+//! What every demuxer and muxer does.
+
+use avutil::dict::Dict;
+use avutil::error::Result;
+use avutil::frame::Packet;
+use avutil::rational::NOPTS;
+use avutil::stream::StreamInfo;
+
+/// What a file says about itself as a whole.
+#[derive(Debug, Clone)]
+pub struct Container {
+    /// The name in the list of formats.
+    pub format: &'static str,
+    pub streams: Vec<StreamInfo>,
+    pub metadata: Dict,
+    /// In microseconds, or `NOPTS`.
+    pub duration: i64,
+    pub start_time: i64,
+    pub bit_rate: i64,
+}
+
+impl Container {
+    pub fn new(format: &'static str) -> Container {
+        Container {
+            format,
+            streams: Vec::new(),
+            metadata: Dict::new(),
+            duration: NOPTS,
+            start_time: NOPTS,
+            bit_rate: 0,
+        }
+    }
+}
+
+pub trait Demuxer {
+    fn container(&self) -> &Container;
+
+    /// Gives the next packet, or nothing at the end.
+    fn next_packet(&mut self) -> Result<Option<Packet>>;
+
+    /// Goes to the last place at or before a time, in microseconds, where decoding can start.
+    /// It gives false if the format can't.
+    fn seek_to(&mut self, us: i64) -> Result<bool>;
+}
+
+pub trait Muxer {
+    /// Takes the streams, and sets the time base that it wants for each.
+    fn start(&mut self, streams: &mut Vec<StreamInfo>, metadata: &Dict) -> Result<()>;
+
+    /// Takes a packet whose times are in its stream's time base.
+    fn put(&mut self, packet: &Packet) -> Result<()>;
+
+    /// Finishes the file. Some extradata is only known now.
+    fn end(&mut self, streams: &[StreamInfo]) -> Result<()>;
+
+    /// The bytes written until now.
+    fn size(&self) -> u64;
+}

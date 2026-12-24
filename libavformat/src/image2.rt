@@ -1,0 +1,354 @@
+//! Pictures in files of their own, one or a numbered series.
+
+use crate::format::{Container, Demuxer, Muxer};
+use avcodec::registry::open_decoder;
+use avcodec::{jpeg, png};
+use avutil::dict::Dict;
+use avutil::error::{err, fail, Result};
+use avutil::frame::{Frame, Packet};
+use avutil::io::{Sink, Source};
+use avutil::rational::{rescale, Rational};
+use avutil::stream::{CodecId, MediaType, StreamInfo};
+
+/// Recognizes a picture by its first bytes.
+pub fn sniff(b: &[u8]) -> CodecId {
+    if b.starts_with(&png::SIGNATURE) {
+        CodecId::Png
+    } else if b.starts_with(&[0xff, 0xd8, 0xff]) {
+        CodecId::Mjpeg
+    } else if b.starts_with(b"BM") && b.len() > 18 && b[14] >= 12 && b[15] == 0 {
+        CodecId::Bmp
+    } else if b.starts_with(b"qoif") {
+        CodecId::Qoi
+    } else if b.len() > 3 && b[0] == b'P' && (b[2] == b'\n' || b[2] == b' ' || b[2] == b'\r' || b[2] == b'#') {
+        match b[1] {
+            b'1' | b'2' | b'4' | b'5' => CodecId::Pgm,
+            b'3' | b'6' => CodecId::Ppm,
+            b'7' => CodecId::Pam,
+            _ => CodecId::None,
+        }
+    } else {
+        CodecId::None
+    }
+}
+
+pub fn codec_for(name: &str) -> CodecId {
+    let ext = match name.rfind('.') {
+        Some(at) => name[at + 1..].to_ascii_lowercase(),
+        None => return CodecId::None,
+    };
+    match ext.as_str() {
+        "png" | "apng" => CodecId::Png,
+        "jpg" | "jpeg" | "jpe" | "jfif" => CodecId::Mjpeg,
+        "bmp" | "dib" => CodecId::Bmp,
+        "ppm" | "pnm" => CodecId::Ppm,
+        "pgm" => CodecId::Pgm,
+        "pam" => CodecId::Pam,
+        "qoi" => CodecId::Qoi,
+        _ => CodecId::None,
+    }
+}
+
+/// Puts a number in the place of `%d` or `%05d`. It gives nothing if there is no such place.
+pub fn number_name(pattern: &str, n: u64) -> Option<String> {
+    let b = pattern.as_bytes();
+    let mut o: Vec<u8> = Vec::new();
+    let mut i = 0;
+    let mut found = false;
+    while i < b.len() {
+        if b[i] != b'%' {
+            o.push(b[i]);
+            i += 1;
+            continue;
+        }
+        if i + 1 < b.len() && b[i + 1] == b'%' {
+            o.push(b'%');
+            i += 2;
+            continue;
+        }
+        let mut k = i + 1;
+        let zero = k < b.len() && b[k] == b'0';
+        let mut width = 0usize;
+        while k < b.len() && b[k].is_ascii_digit() {
+            width = width * 10 + (b[k] - b'0') as usize;
+            k += 1;
+        }
+        if k >= b.len() || b[k] != b'd' || found || width > 64 {
+            return None;
+        }
+        let digits = format!("{}", n);
+        for _ in digits.len()..width {
+            o.push(if zero { b'0' } else { b' ' });
+        }
+        o.extend_from_slice(digits.as_bytes());
+        found = true;
+        i = k + 1;
+    }
+    if found {
+        Some(String::from_utf8_lossy(&o).to_string())
+    } else {
+        None
+    }
+}
+
+/// Whether a name matches a pattern with `*` and `?`.
+fn glob_matches(p: &[u8], s: &[u8]) -> bool {
+    if p.is_empty() {
+        return s.is_empty();
+    }
+    match p[0] {
+        b'*' => {
+            for i in 0..s.len() + 1 {
+                if glob_matches(&p[1..], &s[i..]) {
+                    return true;
+                }
+            }
+            false
+        }
+        b'?' => !s.is_empty() && glob_matches(&p[1..], &s[1..]),
+        c => !s.is_empty() && s[0] == c && glob_matches(&p[1..], &s[1..]),
+    }
+}
+
+fn glob(pattern: &str) -> Result<Vec<String>> {
+    let (dir, name) = match pattern.rfind('/') {
+        Some(at) => (&pattern[..at + 1], &pattern[at + 1..]),
+        None => ("", pattern),
+    };
+    let mut found = Vec::new();
+    for e in std::fs::read_dir(if dir.is_empty() { "." } else { dir })? {
+        let e = e?;
+        let n = e.file_name().to_string_lossy().to_string();
+        if !n.starts_with('.') && glob_matches(name.as_bytes(), n.as_bytes()) {
+            found.push(format!("{}{}", dir, n));
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
+pub struct ImageDemuxer {
+    container: Container,
+    files: Vec<String>,
+    /// The bytes of a picture that didn't come from a file with a name.
+    given: Option<Vec<u8>>,
+    next: usize,
+    repeat: bool,
+}
+
+fn exists(name: &str) -> bool {
+    std::path::Path::new(name).exists()
+}
+
+impl ImageDemuxer {
+    /// Opens a name, which may be a pattern.
+    pub fn open(url: &str, options: &Dict) -> Result<ImageDemuxer> {
+        let mut files = Vec::new();
+        if options.get("pattern_type") == Some("glob") {
+            files = glob(url)?;
+        } else if !exists(url) && number_name(url, 0).is_some() {
+            let mut n = match options.get("start_number") {
+                Some(v) => match v.parse::<u64>() {
+                    Ok(n) => n,
+                    Err(_) => return fail(format!("invalid start number '{}'", v)),
+                },
+                None => {
+                    let mut first = 0;
+                    while first < 5 {
+                        if let Some(name) = number_name(url, first) {
+                            if exists(&name) {
+                                break;
+                            }
+                        }
+                        first += 1;
+                    }
+                    first
+                }
+            };
+            while let Some(name) = number_name(url, n) {
+                if !exists(&name) {
+                    break;
+                }
+                files.push(name);
+                n += 1;
+            }
+        } else {
+            files.push(url.to_string());
+        }
+        if files.is_empty() {
+            return fail(format!("no pictures match '{}'", url));
+        }
+        let first = Source::open(&files[0])?.read_all()?;
+        ImageDemuxer::build(files, None, &first, options)
+    }
+
+    pub fn from_bytes(bytes: Vec<u8>, options: &Dict) -> Result<ImageDemuxer> {
+        let first = bytes.clone();
+        ImageDemuxer::build(vec![String::new()], Some(bytes), &first, options)
+    }
+
+    fn build(files: Vec<String>, given: Option<Vec<u8>>, first: &[u8], options: &Dict) -> Result<ImageDemuxer> {
+        let codec = sniff(first);
+        if codec == CodecId::None {
+            return err("the picture's format isn't known");
+        }
+        let rate = match options.get("framerate") {
+            Some(v) => match Rational::parse(v) {
+                Some(r) if r.is_valid() => r,
+                _ => return fail(format!("invalid frame rate '{}'", v)),
+            },
+            None => Rational::new(25, 1),
+        };
+        let repeat = options.get("loop") == Some("1");
+        let series = files.len() > 1 || repeat;
+        let mut c = Container::new(if series {
+            "image2"
+        } else {
+            match codec {
+                CodecId::Png => "png_pipe",
+                CodecId::Mjpeg => "jpeg_pipe",
+                CodecId::Bmp => "bmp_pipe",
+                CodecId::Qoi => "qoi_pipe",
+                CodecId::Ppm => "ppm_pipe",
+                CodecId::Pgm => "pgm_pipe",
+                _ => "pam_pipe",
+            }
+        });
+        let mut s = StreamInfo::video(codec, 0, 0, rate);
+        describe_picture(first, codec, &mut s)?;
+        if series && !repeat {
+            s.duration = files.len() as i64;
+            s.frames = s.duration;
+            s.start_time = 0;
+            c.start_time = 0;
+            c.duration = rescale(s.duration, s.time_base, Rational::new(1, 1_000_000));
+        }
+        c.streams.push(s);
+        Ok(ImageDemuxer { container: c, files, given, next: 0, repeat })
+    }
+}
+
+/// Finds a picture's size and format, by decoding it if need be.
+pub fn describe_picture(b: &[u8], codec: CodecId, s: &mut StreamInfo) -> Result<()> {
+    if codec == CodecId::Mjpeg {
+        if let Some((w, h, f)) = jpeg::probe(b) {
+            s.width = w;
+            s.height = h;
+            s.pix_fmt = f;
+            s.profile = "Baseline".to_string();
+            return Ok(());
+        }
+    }
+    let mut d = open_decoder(&StreamInfo::video(codec, 0, 0, Rational::new(25, 1)))?;
+    let mut out = Vec::new();
+    d.decode(&Packet::new(b.to_vec()), &mut out)?;
+    for f in out {
+        if let Frame::Video(v) = f {
+            s.width = v.width;
+            s.height = v.height;
+            s.pix_fmt = v.fmt;
+            s.sar = v.sar;
+            return Ok(());
+        }
+    }
+    err("the picture can't be read")
+}
+
+impl Demuxer for ImageDemuxer {
+    fn container(&self) -> &Container {
+        &self.container
+    }
+
+    fn next_packet(&mut self) -> Result<Option<Packet>> {
+        let mut i = self.next;
+        if i >= self.files.len() {
+            if !self.repeat {
+                return Ok(None);
+            }
+            i %= self.files.len();
+        }
+        let bytes = match &self.given {
+            Some(b) => b.clone(),
+            None => Source::open(&self.files[i])?.read_all()?,
+        };
+        let mut p = Packet::new(bytes);
+        p.pts = self.next as i64;
+        p.dts = p.pts;
+        p.duration = 1;
+        self.next += 1;
+        Ok(Some(p))
+    }
+
+    fn seek_to(&mut self, us: i64) -> Result<bool> {
+        let at = rescale(us, Rational::new(1, 1_000_000), self.container.streams[0].time_base);
+        self.next = if at < 0 { 0 } else { at as usize };
+        Ok(true)
+    }
+}
+
+pub struct ImageMuxer {
+    pattern: String,
+    number: u64,
+    update: bool,
+    written: u64,
+    count: u64,
+}
+
+impl ImageMuxer {
+    pub fn new(url: &str, options: &Dict) -> Result<ImageMuxer> {
+        let number = match options.get("start_number") {
+            Some(v) => match v.parse::<u64>() {
+                Ok(n) => n,
+                Err(_) => return fail(format!("invalid start number '{}'", v)),
+            },
+            None => 1,
+        };
+        let update = options.get("update") == Some("1");
+        Ok(ImageMuxer { pattern: url.to_string(), number, update, written: 0, count: 0 })
+    }
+}
+
+impl Muxer for ImageMuxer {
+    fn start(&mut self, streams: &mut Vec<StreamInfo>, _metadata: &Dict) -> Result<()> {
+        if streams.len() != 1 || streams[0].kind != MediaType::Video {
+            return err("pictures come from exactly one stream of video");
+        }
+        if streams[0].frame_rate.is_valid() {
+            streams[0].time_base = streams[0].frame_rate.inverse();
+        }
+        Ok(())
+    }
+
+    fn put(&mut self, p: &Packet) -> Result<()> {
+        let name = if self.update {
+            self.pattern.clone()
+        } else {
+            match number_name(&self.pattern, self.number) {
+                Some(n) => n,
+                None if self.count == 0 => self.pattern.clone(),
+                None => {
+                    return fail(format!(
+                        "'{}' has no place for a number; use one such as %03d, or -frames:v 1, or -update 1",
+                        self.pattern
+                    ))
+                }
+            }
+        };
+        let mut o = Sink::create(&name)?;
+        o.write(&p.bytes)?;
+        o.finish()?;
+        self.written += p.bytes.len() as u64;
+        self.number += 1;
+        self.count += 1;
+        Ok(())
+    }
+
+    fn end(&mut self, _streams: &[StreamInfo]) -> Result<()> {
+        Ok(())
+    }
+
+    fn size(&self) -> u64 {
+        self.written
+    }
+}
+

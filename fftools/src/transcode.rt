@@ -1,0 +1,1543 @@
+//! The `ffmpeg` program: opens the files, joins streams to filters and encoders, and moves the data.
+
+use crate::describe::{picture_info, print_input, print_output};
+use crate::lavfi::LavfiDemuxer;
+use crate::listing;
+use crate::options::{covers, log_level, parse, CommandLine, Group, ERROR, INFO, WARNING};
+use crate::output::{Chain, Fit, Origin, OutStream, OutputFile, MICROS};
+use avcodec::codec::{Decoder, EncoderConfig};
+use avcodec::registry::{has_encoder, max_channels, open_decoder, pixel_formats, sample_formats, sample_rates};
+use avfilter::geometry::{parse_scaler, Flip, Transpose};
+use avfilter::graph::Graph;
+use avformat::format::Demuxer;
+use avformat::image2;
+use avformat::registry::{find_format, guess_format, open_input, open_output, wants_global_header, FormatEntry};
+use avutil::dict::Dict;
+use avutil::error::{fail, Result};
+use avutil::frame::{Frame, Packet};
+use avutil::pixfmt::PixFmt;
+use avutil::rational::{rescale, rescale_with, Rational, Rounding, NOPTS};
+use avutil::samplefmt::SampleFmt;
+use avutil::stream::{parse_layout, CodecId, MediaType, StreamInfo};
+use avutil::text::{format_clock, parse_duration, parse_number, parse_size};
+use std::io::Write;
+use std::time::{Duration, Instant};
+
+struct InStream {
+    info: StreamInfo,
+    decoder: Option<Box<dyn Decoder>>,
+    chain: Chain,
+    /// Graphs with the input that this stream feeds.
+    feeds: Vec<(usize, usize)>,
+    copies: Vec<(usize, usize)>,
+    format: Option<StreamInfo>,
+    /// The time base of the decoded frames.
+    tb: Rational,
+    next: i64,
+    next_dts: i64,
+    /// For sound: where the last frame ended, in samples.
+    last_end: i64,
+    forced: Option<Rational>,
+    count: i64,
+    ended: bool,
+    skipped: bool,
+    errors: u64,
+}
+
+struct InputFile {
+    url: String,
+    group: Group,
+    demux: Box<dyn Demuxer>,
+    streams: Vec<InStream>,
+    /// Added to each time, in microseconds.
+    offset: i64,
+    ended: bool,
+    time: f64,
+    loops: i64,
+    loop_shift: i64,
+    low: i64,
+    high: i64,
+    seek: Option<i64>,
+    real_time: bool,
+    packets: u64,
+}
+
+struct GraphRun {
+    graph: Graph,
+    /// The output and its stream for each sink.
+    routes: Vec<Option<(usize, usize)>>,
+    /// The file and the stream for each input.
+    sources: Vec<(usize, usize)>,
+    simple: bool,
+    text: String,
+}
+
+pub struct Job {
+    level: i32,
+    stats: bool,
+    line: CommandLine,
+    inputs: Vec<InputFile>,
+    graphs: Vec<GraphRun>,
+    outputs: Vec<OutputFile>,
+    begun: Instant,
+    printed: Instant,
+    progress: Option<Box<dyn Write>>,
+    exact: bool,
+}
+
+/// Runs the program, and gives its exit code.
+pub fn main(args: &[String]) -> i32 {
+    let line = match parse(args) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("{}", e);
+            return 1;
+        }
+    };
+    let level = match line.get("loglevel") {
+        Some(t) => match log_level(t) {
+            Ok(l) => l,
+            Err(e) => {
+                eprintln!("{}", e);
+                return 1;
+            }
+        },
+        None => INFO,
+    };
+    if level >= INFO && !line.has("hide_banner") {
+        listing::banner("ffmpeg");
+    }
+    if lists(&line) {
+        return 0;
+    }
+    if line.outputs.is_empty() && line.inputs.is_empty() {
+        eprintln!("Universal media converter\nusage: ffmpeg [options] [[infile options] -i infile]... {{[outfile options] outfile}}...\n");
+        eprintln!("Use -h to get full help");
+        return 1;
+    }
+    let mut job = Job {
+        level,
+        stats: level >= INFO && !line.has("nostats") || line.has("stats"),
+        line,
+        inputs: Vec::new(),
+        graphs: Vec::new(),
+        outputs: Vec::new(),
+        begun: Instant::now(),
+        printed: Instant::now(),
+        progress: None,
+        exact: false,
+    };
+    match job.run() {
+        Ok(code) => code,
+        Err(e) => {
+            if level >= 8 {
+                eprintln!("{}", e);
+            }
+            1
+        }
+    }
+}
+
+fn lists(line: &CommandLine) -> bool {
+    for o in &line.global {
+        match o.name.as_str() {
+            "help" => listing::help(),
+            "version" => {
+                println!("ffmpeg version {} (Rattle)", crate::VERSION);
+                println!("written from scratch in Rattle, with no other libraries");
+            }
+            "formats" => listing::formats(true, true),
+            "demuxers" => listing::formats(true, false),
+            "muxers" => listing::formats(false, true),
+            "codecs" => listing::codecs(),
+            "encoders" => listing::coders(true),
+            "decoders" => listing::coders(false),
+            "filters" => listing::filters(),
+            "pix_fmts" => listing::pixel_formats(),
+            "sample_fmts" => listing::sample_formats(),
+            "layouts" => listing::layouts(),
+            "protocols" => println!("Supported file protocols:\nInput:\n  file\n  pipe\nOutput:\n  file\n  pipe"),
+            "L" | "buildconf" | "bsfs" | "colors" => {
+                println!("Nothing to list for -{}.", o.name);
+            }
+            _ => continue,
+        }
+        return true;
+    }
+    false
+}
+
+fn time_option(g: &Group, name: &str) -> Result<Option<i64>> {
+    match g.get(name) {
+        Some(t) => Ok(Some(parse_duration(t)?)),
+        None => Ok(None),
+    }
+}
+
+fn rate_of(text: &str) -> Result<Rational> {
+    match Rational::parse(text) {
+        Some(r) if r.is_valid() => Ok(r),
+        _ => fail(format!("Invalid frame rate '{}'.", text)),
+    }
+}
+
+/// The options that a demuxer reads, under one name each.
+fn demuxer_options(g: &Group) -> Dict {
+    let mut d = Dict::new();
+    for (from, to) in [
+        ("framerate", "framerate"),
+        ("video_size", "video_size"),
+        ("s", "video_size"),
+        ("pixel_format", "pixel_format"),
+        ("pix_fmt", "pixel_format"),
+        ("sample_rate", "sample_rate"),
+        ("ar", "sample_rate"),
+        ("channels", "channels"),
+        ("ac", "channels"),
+        ("loop", "loop"),
+        ("start_number", "start_number"),
+        ("pattern_type", "pattern_type"),
+    ] {
+        if let Some(v) = g.get(from) {
+            d.set(to, v);
+        }
+    }
+    if let Some(l) = g.get("ch_layout").or(g.get("channel_layout")) {
+        if let Some(n) = parse_layout(l) {
+            d.set("channels", &format!("{}", n));
+        }
+    }
+    d
+}
+
+pub fn open_source(g: &Group) -> Result<Box<dyn Demuxer>> {
+    if g.get("f") == Some("lavfi") {
+        return Ok(Box::new(LavfiDemuxer::new(&g.url)?));
+    }
+    let mut d = demuxer_options(g);
+    let raw = match g.get("f") {
+        Some("rawvideo") => true,
+        None => guess_format(&g.url).is_some_and(|f| f.name == "rawvideo"),
+        _ => false,
+    };
+    if let (true, None, Some(r)) = (raw, g.get("framerate"), g.get("r")) {
+        d.set("framerate", r);
+    }
+    match open_input(&g.url, g.get("f"), &d) {
+        Ok(o) => Ok(o),
+        Err(e) => Err(e.context(&format!("Error opening input file {}", g.url))),
+    }
+}
+
+enum Mapped {
+    Stream(usize, usize),
+    Label(String),
+}
+
+impl Job {
+    fn run(&mut self) -> Result<i32> {
+        for g in self.line.inputs.clone() {
+            self.open_input(g)?;
+        }
+        if self.level >= INFO {
+            for (i, f) in self.inputs.iter().enumerate() {
+                print_input(i, &f.url, f.demux.container());
+            }
+        }
+        if self.line.outputs.is_empty() {
+            if self.level >= ERROR {
+                eprintln!("At least one output file must be specified");
+            }
+            return Ok(1);
+        }
+        if let Some(p) = self.line.get("progress") {
+            self.progress = Some(match p {
+                "-" | "pipe:1" | "pipe:" => Box::new(std::io::stdout()),
+                "pipe:2" => Box::new(std::io::stderr()),
+                name => Box::new(std::fs::File::create(name)?),
+            });
+        }
+        self.complex_graphs()?;
+        for g in self.line.outputs.clone() {
+            self.open_output(g)?;
+        }
+        for (g, run) in self.graphs.iter().enumerate() {
+            for (s, r) in run.routes.iter().enumerate() {
+                if r.is_none() && !run.simple {
+                    return fail(format!(
+                        "Filter {} has an unconnected output: [{}] of graph {}",
+                        run.text, run.graph.sinks[s].label, g
+                    ));
+                }
+            }
+        }
+        self.open_decoders()?;
+        if self.level >= INFO {
+            self.print_mapping();
+        }
+        self.begun = Instant::now();
+        for g in 0..self.graphs.len() {
+            if self.graphs[g].graph.inputs.is_empty() {
+                self.configure(g)?;
+            }
+        }
+        for f in 0..self.inputs.len() {
+            for s in 0..self.inputs[f].streams.len() {
+                let info = self.inputs[f].streams[s].info.clone();
+                for (o, k) in self.inputs[f].streams[s].copies.clone() {
+                    self.outputs[o].set_copy(k, &info)?;
+                    self.announce(o);
+                }
+            }
+        }
+        self.work()?;
+        self.finish()
+    }
+
+    fn open_input(&mut self, g: Group) -> Result<()> {
+        let mut demux = open_source(&g)?;
+        let c = demux.container().clone();
+        let mut start = time_option(&g, "ss")?;
+        if let Some(e) = time_option(&g, "sseof")? {
+            if c.duration == NOPTS {
+                return fail(format!("{}: -sseof needs a file whose duration is known", g.url));
+            }
+            start = Some(if c.duration + e > 0 { c.duration + e } else { 0 });
+        }
+        let mut length = time_option(&g, "t")?;
+        if let (None, Some(to)) = (length, time_option(&g, "to")?) {
+            let l = to - start.unwrap_or(0);
+            if l <= 0 {
+                return fail("-to value smaller than -ss; aborting.".to_string());
+            }
+            length = Some(l);
+        }
+        let base = if c.start_time == NOPTS { 0 } else { c.start_time };
+        let mut stamp = start.unwrap_or(0) + base;
+        if start.is_some() {
+            if !demux.seek_to(stamp)? && self.level >= WARNING {
+                eprintln!("{}: could not seek to position {:.3}", g.url, stamp as f64 / 1e6);
+            }
+        }
+        if self.line.has("copyts") {
+            stamp = 0;
+        }
+        let accurate = !g.has("noaccurate_seek");
+        let mut offset = -stamp;
+        if let Some(o) = time_option(&g, "itsoffset")? {
+            offset += o;
+        }
+        let mut streams = Vec::new();
+        let mut counts = [0usize; 4];
+        for (i, s) in c.streams.iter().enumerate() {
+            let k = kind_index(s.kind);
+            let nth = counts[k];
+            counts[k] += 1;
+            let mut info = s.clone();
+            let mut forced = None;
+            if s.kind == MediaType::Video {
+                if let Some(r) = g.stream("r", s, i, nth) {
+                    let r = rate_of(r)?;
+                    info.frame_rate = r;
+                    forced = Some(r);
+                }
+            }
+            let mut chain = Chain::new();
+            let from = if start.is_some() && accurate { Some(if self.line.has("copyts") { start.unwrap_or(0) } else { 0 }) } else { None };
+            chain.window(from, length)?;
+            if s.kind == MediaType::Video && !g.has("noautorotate") {
+                match info.rotation.rem_euclid(360) {
+                    90 => chain.filters.push(Box::new(Transpose::turn(1))),
+                    270 => chain.filters.push(Box::new(Transpose::turn(2))),
+                    180 => {
+                        chain.filters.push(Box::new(Flip { across: true }));
+                        chain.filters.push(Box::new(Flip { across: false }));
+                    }
+                    _ => {}
+                }
+            }
+            streams.push(InStream {
+                info,
+                decoder: None,
+                chain,
+                feeds: Vec::new(),
+                copies: Vec::new(),
+                format: None,
+                tb: s.time_base,
+                next: NOPTS,
+                next_dts: NOPTS,
+                last_end: NOPTS,
+                forced,
+                count: 0,
+                ended: false,
+                skipped: false,
+                errors: 0,
+            });
+        }
+        let loops = match g.get("stream_loop") {
+            Some(n) => parse_number(n)? as i64,
+            None => 0,
+        };
+        self.inputs.push(InputFile {
+            url: g.url.clone(),
+            real_time: g.has("re"),
+            group: g,
+            demux,
+            streams,
+            offset,
+            ended: false,
+            time: f64::NEG_INFINITY,
+            loops,
+            loop_shift: 0,
+            low: i64::MAX,
+            high: i64::MIN,
+            seek: start.map(|_| stamp),
+            packets: 0,
+        });
+        Ok(())
+    }
+
+    /// Finds a stream for a label such as `0:v:1`.
+    fn find_stream(&self, label: &str, kind: MediaType) -> Option<(usize, usize)> {
+        let (file, spec) = match label.find(':') {
+            Some(at) => (&label[..at], &label[at + 1..]),
+            None => (label, ""),
+        };
+        let f = match file.parse::<usize>() {
+            Ok(f) if f < self.inputs.len() => f,
+            _ => return None,
+        };
+        let mut counts = [0usize; 4];
+        for (i, s) in self.inputs[f].streams.iter().enumerate() {
+            let k = kind_index(s.info.kind);
+            counts[k] += 1;
+            if s.info.kind == kind && covers(spec, &s.info, i, counts[k] - 1) {
+                return Some((f, i));
+            }
+        }
+        None
+    }
+
+    fn complex_graphs(&mut self) -> Result<()> {
+        let mut texts = Vec::new();
+        for o in &self.line.global {
+            if o.name == "filter_complex" {
+                texts.push(o.value.clone());
+            } else if o.name == "filter_complex_script" {
+                texts.push(std::fs::read_to_string(&o.value)?.trim().to_string());
+            }
+        }
+        for t in texts {
+            let graph = match Graph::new(&t) {
+                Ok(g) => g,
+                Err(e) => return Err(e.context("Error initializing complex filters")),
+            };
+            let mut run = GraphRun { routes: vec![None; graph.sinks.len()], graph, sources: Vec::new(), simple: false, text: t };
+            for i in 0..run.graph.inputs.len() {
+                let label = run.graph.inputs[i].label.clone();
+                let kind = run.graph.input_kind(i);
+                let mut found = None;
+                if label.is_empty() {
+                    // The first stream of that kind that nothing uses yet.
+                    for (f, file) in self.inputs.iter().enumerate() {
+                        for (s, st) in file.streams.iter().enumerate() {
+                            if found.is_none() && st.info.kind == kind && st.feeds.is_empty() && !run.sources.contains(&(f, s)) {
+                                found = Some((f, s));
+                            }
+                        }
+                    }
+                } else {
+                    found = self.find_stream(&label, kind);
+                }
+                match found {
+                    Some(at) => run.sources.push(at),
+                    None if label.is_empty() => {
+                        return fail(format!("Cannot find a matching stream for unlabeled input pad {} of '{}'", i, run.text))
+                    }
+                    None => {
+                        return fail(format!(
+                            "Stream specifier '{}' in filtergraph description {} matches no streams.",
+                            label, run.text
+                        ))
+                    }
+                }
+            }
+            let g = self.graphs.len();
+            for (i, (f, s)) in run.sources.iter().enumerate() {
+                self.inputs[*f].streams[*s].feeds.push((g, i));
+            }
+            self.graphs.push(run);
+        }
+        Ok(())
+    }
+
+    /// Reads the `-map` options, or chooses the best stream of each kind.
+    fn choose(&self, g: &Group, format: &FormatEntry) -> Result<Vec<Mapped>> {
+        let mut found: Vec<Mapped> = Vec::new();
+        let mut any = false;
+        for o in &g.opts {
+            if o.name != "map" {
+                continue;
+            }
+            any = true;
+            let mut t = o.value.as_str();
+            if t.starts_with('[') && t.ends_with(']') {
+                found.push(Mapped::Label(t[1..t.len() - 1].to_string()));
+                continue;
+            }
+            let remove = t.starts_with('-');
+            if remove {
+                t = &t[1..];
+            }
+            let optional = t.ends_with('?');
+            if optional {
+                t = &t[..t.len() - 1];
+            }
+            let (file, spec) = match t.find(':') {
+                Some(at) => (&t[..at], &t[at + 1..]),
+                None => (t, ""),
+            };
+            let f = match file.parse::<usize>() {
+                Ok(f) if f < self.inputs.len() => f,
+                Ok(f) => return fail(format!("Invalid input file index: {}.", f)),
+                Err(_) => return fail(format!("Invalid map '{}'.", o.value)),
+            };
+            let mut counts = [0usize; 4];
+            let mut hit = false;
+            for (i, s) in self.inputs[f].streams.iter().enumerate() {
+                let k = kind_index(s.info.kind);
+                counts[k] += 1;
+                if !covers(spec, &s.info, i, counts[k] - 1) {
+                    continue;
+                }
+                hit = true;
+                if remove {
+                    found.retain(|m| !matches!(m, Mapped::Stream(a, b) if *a == f && *b == i));
+                } else {
+                    found.push(Mapped::Stream(f, i));
+                }
+            }
+            if !hit && !optional && !remove {
+                return fail(format!(
+                    "Stream map '{}' matches no streams.\nTo ignore this, add a trailing '?' to the map.",
+                    o.value
+                ));
+            }
+        }
+        if any {
+            found.retain(|m| match m {
+                Mapped::Stream(f, s) => !off(g, self.inputs[*f].streams[*s].info.kind),
+                _ => true,
+            });
+            return Ok(found);
+        }
+        let mut have = [false; 4];
+        if self.outputs.is_empty() {
+            for run in &self.graphs {
+                for (s, r) in run.routes.iter().enumerate() {
+                    if r.is_none() && run.graph.sinks[s].label.is_empty() && !run.simple {
+                        found.push(Mapped::Label(String::new()));
+                        have[kind_index(run.graph.sinks[s].kind)] = true;
+                    }
+                }
+            }
+        }
+        for (kind, codec) in [(MediaType::Video, format.video), (MediaType::Audio, format.audio)] {
+            if codec == CodecId::None || off(g, kind) || have[kind_index(kind)] {
+                continue;
+            }
+            let mut best: Option<(i64, usize, usize)> = None;
+            for (f, file) in self.inputs.iter().enumerate() {
+                for (i, s) in file.streams.iter().enumerate() {
+                    if s.info.kind != kind || off(&file.group, kind) {
+                        continue;
+                    }
+                    let mut score = if s.info.is_default { 5_000_000 } else { 0 };
+                    score += if kind == MediaType::Video {
+                        s.info.width as i64 * s.info.height as i64
+                    } else {
+                        s.info.channels as i64
+                    };
+                    let better = match best {
+                        Some((b, _, _)) => score > b,
+                        None => true,
+                    };
+                    if better {
+                        best = Some((score, f, i));
+                    }
+                }
+            }
+            if let Some((_, f, i)) = best {
+                found.push(Mapped::Stream(f, i));
+            }
+        }
+        Ok(found)
+    }
+
+    fn may_write(&self, url: &str, format: &FormatEntry) -> Result<()> {
+        if format.name == "null" || url.starts_with("pipe:") || url == "-" || url.contains('%') || url.starts_with("/dev/") {
+            return Ok(());
+        }
+        let path = if url.starts_with("file:") { &url[5..] } else { url };
+        let p = std::path::Path::new(path);
+        for (i, f) in self.inputs.iter().enumerate() {
+            if f.url == url && p.exists() && f.group.get("f") != Some("lavfi") {
+                return fail(format!("Output {} same as Input #{} - exiting\nFFmpeg cannot edit existing files in-place.", url, i));
+            }
+        }
+        if !p.exists() || self.line.has("y") {
+            return Ok(());
+        }
+        if self.line.has("n") {
+            return fail(format!("File '{}' already exists. Exiting.", path));
+        }
+        eprint!("File '{}' already exists. Overwrite? [y/N] ", path);
+        let mut answer = String::new();
+        if !self.line.has("nostdin") {
+            std::io::stdin().read_line(&mut answer)?;
+        }
+        if answer.trim().eq_ignore_ascii_case("y") || answer.trim().eq_ignore_ascii_case("yes") {
+            return Ok(());
+        }
+        fail("Not overwriting - exiting".to_string())
+    }
+
+    fn open_output(&mut self, g: Group) -> Result<()> {
+        let format = match g.get("f") {
+            Some(n) => match find_format(n) {
+                Some(f) if f.writes => f,
+                _ => return fail(format!("Requested output format '{}' is not known.", n)),
+            },
+            None => match guess_format(&g.url) {
+                Some(f) => f,
+                None if g.url == "-" || g.url.starts_with("pipe:") => {
+                    return fail(format!("Unable to choose an output format for '{}'; use a standard extension for the filename or specify the format manually.", g.url))
+                }
+                None => return fail(format!("Unable to choose an output format for '{}'; use a standard extension for the filename or specify the format manually.", g.url)),
+            },
+        };
+        let chosen = self.choose(&g, format)?;
+        let exact = g.has("bitexact") || flagged(&g, "fflags", "bitexact") || flagged(&g, "flags", "bitexact");
+        self.exact |= exact;
+        let mut options = Dict::new();
+        if exact {
+            options.set("bitexact", "1");
+        }
+        for k in [
+            "loop", "final_delay", "start_number", "update", "movflags", "write_xing", "id3v2_version", "cluster_time_limit",
+            "reserve_index_space", "video_track_timescale", "framerate",
+        ] {
+            if let Some(v) = g.get(k) {
+                options.set(k, v);
+            }
+        }
+        self.may_write(&g.url, format)?;
+        let muxer = match open_output(&g.url, format.name, &options) {
+            Ok(m) => m,
+            Err(e) => return Err(e.context(&format!("Error opening output file {}", g.url))),
+        };
+        let mut out = OutputFile::new(&g.url, format, muxer);
+        out.start = time_option(&g, "ss")?;
+        out.length = time_option(&g, "t")?;
+        if let (None, Some(to)) = (out.length, time_option(&g, "to")?) {
+            let l = to - out.start.unwrap_or(0);
+            if l <= 0 {
+                return fail("-to value smaller than -ss; aborting.".to_string());
+            }
+            out.length = Some(l);
+        }
+        if let Some(n) = g.get("fs") {
+            out.limit = parse_number(n)? as u64;
+        }
+        out.shortest = g.has("shortest");
+        out.keep_non_key = g.has("copyinkf");
+        self.output_metadata(&g, &mut out, exact)?;
+        let index = self.outputs.len();
+        let mut counts = [0usize; 4];
+        for m in &chosen {
+            let nth = out.streams.len();
+            let made = match m {
+                Mapped::Stream(f, s) => {
+                    let info = self.inputs[*f].streams[*s].info.clone();
+                    let k = kind_index(info.kind);
+                    counts[k] += 1;
+                    self.add_stream(&g, &out, index, nth, counts[k] - 1, *f, *s, &info)?
+                }
+                Mapped::Label(l) => {
+                    let mut at = None;
+                    for (gi, run) in self.graphs.iter().enumerate() {
+                        for (si, s) in run.graph.sinks.iter().enumerate() {
+                            if at.is_none() && s.label == *l && run.routes[si].is_none() && !run.simple {
+                                at = Some((gi, si));
+                            }
+                        }
+                    }
+                    let (gi, si) = match at {
+                        Some(at) => at,
+                        None => return fail(format!("Output with label '{}' does not exist in any defined filter graph, or was already used elsewhere.", l)),
+                    };
+                    let kind = self.graphs[gi].graph.sinks[si].kind;
+                    let k = kind_index(kind);
+                    counts[k] += 1;
+                    let info = StreamInfo::new(kind, CodecId::None);
+                    let o = self.coded_stream(&g, &out, nth, counts[k] - 1, Origin::Graph(gi, si), &info)?;
+                    if o.codec == CodecId::None {
+                        return fail(format!("Streamcopy requested for output stream fed from a complex filtergraph. Filtering and streamcopy cannot be used together. ({})", l));
+                    }
+                    self.graphs[gi].routes[si] = Some((index, nth));
+                    self.limit_sink(&g, gi, si, &o, &info, nth, counts[k] - 1)?;
+                    o
+                }
+            };
+            out.streams.push(made);
+        }
+        if out.streams.is_empty() {
+            return fail(format!("Output file #{} does not contain any stream", index));
+        }
+        self.outputs.push(out);
+        Ok(())
+    }
+
+    fn output_metadata(&self, g: &Group, out: &mut OutputFile, exact: bool) -> Result<()> {
+        let from = match g.get("map_metadata") {
+            Some(v) => {
+                let head = v.split(':').next().unwrap_or("0");
+                match head.parse::<i64>() {
+                    Ok(n) => n,
+                    Err(_) => return fail(format!("Invalid metadata map '{}'.", v)),
+                }
+            }
+            None => 0,
+        };
+        if from >= 0 && (from as usize) < self.inputs.len() {
+            for (k, v) in &self.inputs[from as usize].demux.container().metadata.items {
+                let internal = match k.as_str() {
+                    "encoder" | "creation_time" | "major_brand" | "minor_version" | "compatible_brands" | "duration"
+                    | "company_name" | "product_name" | "product_version" => true,
+                    _ => false,
+                };
+                if !internal || k == "encoder" && exact && out.format.name == "wav" {
+                    out.metadata.set(k, v);
+                }
+            }
+        }
+        for o in &g.opts {
+            if o.name == "metadata" && (o.spec.is_empty() || o.spec == "g") {
+                match o.value.find('=') {
+                    Some(at) => out.metadata.set(&o.value[..at], &o.value[at + 1..]),
+                    None => return fail(format!("No '=' character in metadata string {}.", o.value)),
+                }
+            }
+        }
+        if !exact && out.metadata.get("encoder").is_none() {
+            out.metadata.set("encoder", "rattle-ffmpeg");
+        }
+        Ok(())
+    }
+
+    /// Makes an output stream that some input stream goes to.
+    fn add_stream(
+        &mut self,
+        g: &Group,
+        out: &OutputFile,
+        index: usize,
+        nth: usize,
+        of_kind: usize,
+        f: usize,
+        s: usize,
+        info: &StreamInfo,
+    ) -> Result<OutStream> {
+        let mut o = self.coded_stream(g, out, nth, of_kind, Origin::Copy(f, s), info)?;
+        for (k, v) in &info.metadata.items {
+            if k != "encoder" && k != "rotate" && k != "DURATION" && o.metadata.get(k).is_none() {
+                o.metadata.set(k, v);
+            }
+        }
+        if o.codec == CodecId::None {
+            o.codec = info.codec;
+            self.inputs[f].streams[s].copies.push((index, nth));
+            return Ok(o);
+        }
+        let mut text = match (g.stream("filter", info, nth, of_kind), g.stream("filter_script", info, nth, of_kind)) {
+            (Some(t), _) => t.to_string(),
+            (None, Some(name)) => std::fs::read_to_string(name)?.trim().to_string(),
+            _ => String::new(),
+        };
+        if text.is_empty() {
+            text = if info.kind == MediaType::Video { "null" } else { "anull" }.to_string();
+        }
+        if info.kind == MediaType::Video {
+            if let Some(size) = g.stream("s", info, nth, of_kind) {
+                let (w, h) = parse_size(size)?;
+                text = format!("{},scale={}:{}", text, w, h);
+            }
+        }
+        let graph = match Graph::new(&text) {
+            Ok(g) => g,
+            Err(e) => return Err(e.context(&format!("Error reinitializing filters '{}'", text))),
+        };
+        if graph.inputs.len() != 1 || graph.sinks.len() != 1 {
+            return fail(format!(
+                "Simple filtergraph '{}' was expected to have exactly 1 input and 1 output. However, it had {} input(s) and {} output(s). Please adjust, or use a complex filtergraph (-filter_complex) instead.",
+                text, graph.inputs.len(), graph.sinks.len()
+            ));
+        }
+        let gi = self.graphs.len();
+        self.graphs.push(GraphRun { graph, routes: vec![Some((index, nth))], sources: vec![(f, s)], simple: true, text });
+        self.inputs[f].streams[s].feeds.push((gi, 0));
+        o.origin = Origin::Graph(gi, 0);
+        self.limit_sink(g, gi, 0, &o, info, nth, of_kind)?;
+        Ok(o)
+    }
+
+    /// Chooses the codec, and reads the options for the encoder. Without a codec, the stream is copied.
+    fn coded_stream(&self, g: &Group, out: &OutputFile, nth: usize, of_kind: usize, origin: Origin, info: &StreamInfo) -> Result<OutStream> {
+        let default = if info.kind == MediaType::Video {
+            if out.format.name == "image2" && image2::codec_for(&g.url) != CodecId::None {
+                image2::codec_for(&g.url)
+            } else {
+                out.format.video
+            }
+        } else {
+            out.format.audio
+        };
+        let codec = match g.stream("codec", info, nth, of_kind) {
+            Some("copy") => CodecId::None,
+            Some(name) => match CodecId::parse(name) {
+                Some(c) if has_encoder(c) => c,
+                _ => return fail(format!("Unknown encoder '{}'", name)),
+            },
+            None => {
+                if info.kind != MediaType::Video && info.kind != MediaType::Audio {
+                    CodecId::None
+                } else if default == CodecId::None {
+                    return fail(format!(
+                        "The format {} doesn't take {} streams; choose a codec with -c, or leave the stream out.",
+                        out.format.name,
+                        info.kind.name()
+                    ));
+                } else if !has_encoder(default) {
+                    return fail(format!(
+                        "Automatic encoder selection failed. Default encoder for format {} (codec {}) is probably disabled. Please choose an encoder manually.",
+                        out.format.name,
+                        default.name()
+                    ));
+                } else {
+                    default
+                }
+            }
+        };
+        if codec != CodecId::None && codec.kind() != info.kind {
+            return fail(format!("The encoder {} is for {}, not {}.", codec.name(), codec.kind().name(), info.kind.name()));
+        }
+        let mut o = OutStream::new(info.kind, origin, codec);
+        o.is_default = of_kind == 0 || info.is_default && info.codec != CodecId::None;
+        o.tag = g.stream("tag", info, nth, of_kind).unwrap_or("").to_string();
+        for m in &g.opts {
+            if m.name == "metadata" && m.spec.starts_with('s') {
+                let spec = if m.spec.len() > 2 { &m.spec[2..] } else { "" };
+                if covers(spec, info, nth, of_kind) {
+                    if let Some(at) = m.value.find('=') {
+                        o.metadata.set(&m.value[..at], &m.value[at + 1..]);
+                    }
+                }
+            }
+        }
+        if let Some(n) = g.stream("frames", info, nth, of_kind) {
+            o.max_frames = parse_number(n)? as u64;
+        }
+        if info.kind == MediaType::Video {
+            if let Some(r) = g.stream("r", info, nth, of_kind) {
+                o.rate = Some(rate_of(r)?);
+            }
+            if let Some(a) = g.stream("aspect", info, nth, of_kind) {
+                o.aspect = Some(rate_of(&a.replace(':', "/"))?);
+            }
+        }
+        if codec == CodecId::None {
+            return Ok(o);
+        }
+        o.trim.window(out.start, out.length)?;
+        let way = g.stream("fps_mode", info, nth, of_kind).or(self.line.get("vsync"));
+        o.fit = match way {
+            Some("passthrough") | Some("0") | Some("drop") => Fit::Passthrough,
+            Some("cfr") | Some("1") => Fit::Constant,
+            Some("vfr") | Some("2") => Fit::Variable,
+            None | Some("auto") | Some("-1") => match out.format.name {
+                "null" => Fit::Passthrough,
+                "avi" | "gif" | "mp4" | "matroska" | "mpegts" | "framecrc" | "framemd5" | "crc" | "md5" => Fit::Variable,
+                _ => match o.origin {
+                    Origin::Copy(f, _) if self.inputs[f].streams.len() == 1 && self.inputs[f].group.get("itsoffset").is_none() => {
+                        Fit::ConstantFromFirst
+                    }
+                    _ => Fit::Constant,
+                },
+            },
+            Some(v) => return fail(format!("Unknown frame rate mode '{}'.", v)),
+        };
+        let mut c = EncoderConfig::new(StreamInfo::new(info.kind, codec));
+        if let Some(b) = g.stream("b", info, nth, of_kind) {
+            c.bit_rate = parse_number(b)? as i64;
+        }
+        if let Some(q) = g.stream("q", info, nth, of_kind) {
+            c.quality = parse_number(q)?;
+        }
+        if let Some(n) = g.stream("g", info, nth, of_kind) {
+            c.gop = parse_number(n)? as usize;
+        }
+        c.global_header = wants_global_header(out.format.name) || flagged(g, "flags", "global_header");
+        for x in &g.opts {
+            let known = match x.name.as_str() {
+                "map" | "metadata" | "f" | "filter" | "ss" | "t" | "to" => false,
+                _ => true,
+            };
+            if known && covers(&x.spec, info, nth, of_kind) {
+                c.options.set(&x.name, &x.value);
+            }
+        }
+        o.config = Some(c);
+        Ok(o)
+    }
+
+    /// Tells a graph what the encoder after it can take.
+    fn limit_sink(&mut self, g: &Group, gi: usize, si: usize, o: &OutStream, info: &StreamInfo, nth: usize, of_kind: usize) -> Result<()> {
+        let level = self.level;
+        let sink = &mut self.graphs[gi].graph.sinks[si];
+        if o.kind == MediaType::Video {
+            let mut list = pixel_formats(o.codec);
+            if let Some(name) = g.stream("pix_fmt", info, nth, of_kind) {
+                let name = name.trim_start_matches('+');
+                match PixFmt::parse(name) {
+                    Some(f) if list.contains(&f) => list = vec![f],
+                    Some(f) => {
+                        let near = avcodec::registry::closest_format(f, &list);
+                        if level >= WARNING {
+                            eprintln!("Incompatible pixel format '{}' for codec '{}', auto-selecting format '{}'", name, o.codec.name(), near.name());
+                        }
+                        list = vec![near];
+                    }
+                    None => return fail(format!("Unknown pixel format requested: {}.", name)),
+                }
+            } else if self.outputs_y4m(g) {
+                list = vec![PixFmt::Yuv420p, PixFmt::Yuv422p, PixFmt::Yuv444p, PixFmt::Yuv411p, PixFmt::Gray8, PixFmt::Yuvj420p, PixFmt::Yuvj422p, PixFmt::Yuvj444p];
+            }
+            let sink = &mut self.graphs[gi].graph.sinks[si];
+            sink.accept.pixels = list;
+            if let Some(f) = g.get("sws_flags") {
+                self.graphs[gi].graph.scaler = parse_scaler(f);
+            }
+            return Ok(());
+        }
+        let mut list = sample_formats(o.codec);
+        if let Some(name) = g.stream("sample_fmt", info, nth, of_kind) {
+            match SampleFmt::parse(name) {
+                Some(f) if list.contains(&f) => list = vec![f],
+                Some(_) => return fail(format!("Specified sample format {} is not supported by the {} encoder", name, o.codec.name())),
+                None => return fail(format!("Invalid sample format '{}'", name)),
+            }
+        }
+        sink.accept.samples = list;
+        sink.accept.rates = match g.stream("ar", info, nth, of_kind) {
+            Some(r) => vec![parse_number(r)? as u32],
+            None => sample_rates(o.codec),
+        };
+        let layout = g.stream("ch_layout", info, nth, of_kind).or(g.stream("channel_layout", info, nth, of_kind));
+        if let Some(n) = g.stream("ac", info, nth, of_kind) {
+            sink.accept.channels = vec![parse_number(n)? as usize];
+        } else if let Some(l) = layout {
+            match parse_layout(l) {
+                Some(n) if n > 0 => sink.accept.channels = vec![n],
+                _ => return fail(format!("Unknown channel layout: {}", l)),
+            }
+        } else if max_channels(o.codec) < 64 {
+            sink.accept.channels = (1..max_channels(o.codec) + 1).collect();
+        }
+        if sink.accept.channels.contains(&0) || sink.accept.rates.contains(&0) {
+            return fail("Invalid number of channels or sample rate.".to_string());
+        }
+        Ok(())
+    }
+
+    fn outputs_y4m(&self, g: &Group) -> bool {
+        match g.get("f") {
+            Some(f) => f.starts_with("yuv4mpeg"),
+            None => guess_format(&g.url).is_some_and(|f| f.name == "yuv4mpegpipe"),
+        }
+    }
+
+    fn open_decoders(&mut self) -> Result<()> {
+        for (f, file) in self.inputs.iter_mut().enumerate() {
+            let mut counts = [0usize; 4];
+            for (i, s) in file.streams.iter_mut().enumerate() {
+                let k = kind_index(s.info.kind);
+                counts[k] += 1;
+                if s.feeds.is_empty() {
+                    s.skipped = s.copies.is_empty();
+                    continue;
+                }
+                if let Some(name) = file.group.stream("codec", &s.info, i, counts[k] - 1) {
+                    match CodecId::parse(name) {
+                        Some(c) => s.info.codec = c,
+                        None => return fail(format!("Unknown decoder '{}'", name)),
+                    }
+                }
+                match open_decoder(&s.info) {
+                    Ok(d) => s.decoder = Some(d),
+                    Err(e) => return Err(e.context(&format!("Error while opening decoder for input stream #{}:{}", f, i))),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn print_mapping(&self) {
+        eprintln!("Stream mapping:");
+        for (g, run) in self.graphs.iter().enumerate() {
+            if run.simple {
+                continue;
+            }
+            for (i, (f, s)) in run.sources.iter().enumerate() {
+                eprintln!("  Stream #{}:{} ({}) -> graph {} input {}", f, s, self.inputs[*f].streams[*s].info.codec.name(), g, i);
+            }
+        }
+        for (oi, o) in self.outputs.iter().enumerate() {
+            for (si, s) in o.streams.iter().enumerate() {
+                match s.origin {
+                    Origin::Copy(f, i) => eprintln!("  Stream #{}:{} -> #{}:{} (copy)", f, i, oi, si),
+                    Origin::Graph(g, _) if self.graphs[g].simple => {
+                        let (f, i) = self.graphs[g].sources[0];
+                        eprintln!(
+                            "  Stream #{}:{} -> #{}:{} ({} (native) -> {} (native))",
+                            f,
+                            i,
+                            oi,
+                            si,
+                            self.inputs[f].streams[i].info.codec.name(),
+                            s.codec.name()
+                        );
+                    }
+                    Origin::Graph(g, _) => eprintln!("  graph {} -> Stream #{}:{} ({})", g, oi, si, s.codec.name()),
+                }
+            }
+        }
+    }
+
+    fn announce(&mut self, o: usize) {
+        if self.outputs[o].fresh {
+            self.outputs[o].fresh = false;
+            if self.level >= INFO {
+                let f = &self.outputs[o];
+                print_output(o, &f.url, f.format.name, &f.infos, &f.metadata);
+            }
+        }
+    }
+
+    fn configure(&mut self, g: usize) -> Result<()> {
+        if let Err(e) = self.graphs[g].graph.configure() {
+            let text = self.graphs[g].text.clone();
+            return Err(e.context(&format!("Error configuring the filters '{}'", text)));
+        }
+        self.drain(g)
+    }
+
+    /// Whether anything still needs a file's packets.
+    fn stream_wanted(&self, f: usize, s: usize) -> bool {
+        let st = &self.inputs[f].streams[s];
+        if st.ended {
+            return false;
+        }
+        for &(o, k) in &st.copies {
+            if !self.outputs[o].streams[k].done {
+                return true;
+            }
+        }
+        if st.chain.ended {
+            return false;
+        }
+        for &(g, i) in &st.feeds {
+            if self.graph_open(g) && self.graphs[g].graph.wants(i) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn graph_open(&self, g: usize) -> bool {
+        if self.graphs[g].graph.ready && self.graphs[g].graph.finished() {
+            return false;
+        }
+        for (o, k) in self.graphs[g].routes.iter().flatten() {
+            if !self.outputs[*o].streams[*k].done {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn work(&mut self) -> Result<()> {
+        loop {
+            if self.outputs.iter().all(|o| o.all_done()) {
+                return Ok(());
+            }
+            let mut best: Option<(f64, bool, usize)> = None;
+            for f in 0..self.inputs.len() {
+                if self.inputs[f].ended {
+                    continue;
+                }
+                let wanted = (0..self.inputs[f].streams.len()).any(|s| self.stream_wanted(f, s));
+                if !wanted {
+                    self.inputs[f].ended = true;
+                    self.end_input(f)?;
+                    continue;
+                }
+                let t = self.inputs[f].time;
+                if best.is_none_or(|(b, _, _)| t < b) {
+                    best = Some((t, false, f));
+                }
+            }
+            for g in 0..self.graphs.len() {
+                if !self.graphs[g].graph.ready || !self.graph_open(g) {
+                    continue;
+                }
+                if let Some(t) = self.graphs[g].graph.source_time() {
+                    if best.is_none_or(|(b, _, _)| t < b) {
+                        best = Some((t, true, g));
+                    }
+                }
+            }
+            match best {
+                Some((_, true, g)) => {
+                    self.graphs[g].graph.pull()?;
+                    self.drain(g)?;
+                }
+                Some((_, false, f)) => self.read(f)?,
+                None => return Ok(()),
+            }
+            for o in &mut self.outputs {
+                if o.shortest {
+                    o.trim_shortest()?;
+                }
+            }
+            if self.printed.elapsed() >= Duration::from_millis(500) {
+                self.printed = Instant::now();
+                self.report(false)?;
+            }
+        }
+    }
+
+    fn read(&mut self, f: usize) -> Result<()> {
+        let packet = match self.inputs[f].demux.next_packet() {
+            Ok(p) => p,
+            Err(e) => {
+                if self.level >= ERROR {
+                    eprintln!("{}: {}", self.inputs[f].url, e);
+                }
+                None
+            }
+        };
+        let mut p = match packet {
+            Some(p) => p,
+            None => {
+                let file = &mut self.inputs[f];
+                if file.loops != 0 && file.high > file.low {
+                    if file.loops > 0 {
+                        file.loops -= 1;
+                    }
+                    file.loop_shift += file.high - file.low;
+                    file.low = i64::MAX;
+                    file.high = i64::MIN;
+                    let at = file.seek.unwrap_or(0);
+                    if file.demux.seek_to(at)? {
+                        // Decoders give what they hold before the file starts again.
+                        for s in 0..self.inputs[f].streams.len() {
+                            self.flush_decoder(f, s)?;
+                            self.inputs[f].streams[s].next = NOPTS;
+                            self.inputs[f].streams[s].next_dts = NOPTS;
+                        }
+                        return Ok(());
+                    }
+                }
+                self.inputs[f].ended = true;
+                return self.end_input(f);
+            }
+        };
+        let file = &mut self.inputs[f];
+        file.packets += 1;
+        let s = p.stream;
+        if s >= file.streams.len() {
+            return Ok(());
+        }
+        let tb = file.streams[s].info.time_base;
+        for t in [p.pts, p.dts] {
+            if t != NOPTS {
+                let us = rescale(t, tb, MICROS);
+                file.low = if us < file.low { us } else { file.low };
+                let end = rescale(t + p.duration, tb, MICROS);
+                file.high = if end > file.high { end } else { file.high };
+            }
+        }
+        let shift = rescale_with(file.offset + file.loop_shift, MICROS, tb, Rounding::Near);
+        if p.pts != NOPTS {
+            p.pts += shift;
+        }
+        if p.dts != NOPTS {
+            p.dts += shift;
+        }
+        let st = &mut file.streams[s];
+        let mut estimate = p.dts;
+        if estimate == NOPTS {
+            estimate = if st.next_dts != NOPTS { st.next_dts } else if p.pts != NOPTS { p.pts } else { 0 };
+        }
+        let mut step = p.duration;
+        if step == 0 && st.info.frame_rate.is_valid() {
+            step = rescale(1, st.info.frame_rate.inverse(), tb);
+        }
+        st.next_dts = estimate + step;
+        let t = estimate as f64 * tb.to_f64();
+        file.time = if t > file.time { t } else { file.time };
+        if file.real_time {
+            let now = self.begun.elapsed().as_secs_f64();
+            if t > now && t.is_finite() {
+                std::thread::sleep(Duration::from_micros(((t - now) * 1e6) as u64));
+            }
+        }
+        if self.inputs[f].streams[s].skipped {
+            return Ok(());
+        }
+        for (o, k) in self.inputs[f].streams[s].copies.clone() {
+            self.outputs[o].copy(k, &p, estimate)?;
+        }
+        if self.inputs[f].streams[s].decoder.is_some() && !self.inputs[f].streams[s].chain.ended {
+            self.decode(f, s, &p)?;
+        }
+        Ok(())
+    }
+
+    fn decode(&mut self, f: usize, s: usize, p: &Packet) -> Result<()> {
+        let mut frames = Vec::new();
+        let level = self.level;
+        let st = &mut self.inputs[f].streams[s];
+        if let Some(d) = &mut st.decoder {
+            if let Err(e) = d.decode(p, &mut frames) {
+                st.errors += 1;
+                if level >= ERROR {
+                    eprintln!("[{}] Error while decoding stream #{}:{}: {}", st.info.codec.name(), f, s, e);
+                }
+            }
+        }
+        for x in frames {
+            self.decoded(f, s, x)?;
+        }
+        Ok(())
+    }
+
+    fn flush_decoder(&mut self, f: usize, s: usize) -> Result<()> {
+        let mut frames = Vec::new();
+        if let Some(d) = &mut self.inputs[f].streams[s].decoder {
+            if let Err(e) = d.flush(&mut frames) {
+                if self.level >= ERROR {
+                    eprintln!("Error while decoding stream #{}:{}: {}", f, s, e);
+                }
+            }
+        }
+        for x in frames {
+            self.decoded(f, s, x)?;
+        }
+        Ok(())
+    }
+
+    /// Gives a decoded frame its time, and passes it to the graphs.
+    fn decoded(&mut self, f: usize, s: usize, mut frame: Frame) -> Result<()> {
+        let st = &mut self.inputs[f].streams[s];
+        if st.chain.ended {
+            return Ok(());
+        }
+        match &mut frame {
+            Frame::Video(v) => {
+                let mut tb = st.info.time_base;
+                if let Some(r) = st.forced {
+                    tb = r.inverse();
+                    v.pts = st.count;
+                    v.duration = 1;
+                } else {
+                    if v.pts == NOPTS {
+                        v.pts = if st.next == NOPTS { 0 } else { st.next };
+                    }
+                    let mut d = v.duration;
+                    if d == 0 && st.info.frame_rate.is_valid() {
+                        d = rescale(1, st.info.frame_rate.inverse(), tb);
+                    }
+                    st.next = v.pts + if d > 0 { d } else { 1 };
+                }
+                st.count += 1;
+                st.tb = tb;
+                if !st.chain.ready {
+                    let mut i = picture_info(&st.info, v);
+                    i.time_base = tb;
+                    i.rotation = 0;
+                    st.format = Some(st.chain.setup(&i)?);
+                }
+            }
+            Frame::Audio(a) => {
+                let count = a.count() as i64;
+                let to = Rational::new(1, a.sample_rate as i64);
+                a.pts = if a.pts == NOPTS {
+                    if st.last_end == NOPTS { 0 } else { st.last_end }
+                } else {
+                    smooth(a.pts, st.info.time_base, to, st.last_end)
+                };
+                st.last_end = a.pts + count;
+                st.tb = to;
+                if !st.chain.ready {
+                    let mut i = st.info.clone();
+                    i.sample_rate = a.sample_rate;
+                    i.channels = a.channels;
+                    i.sample_fmt = a.fmt();
+                    i.time_base = to;
+                    i.extradata = Vec::new();
+                    st.format = Some(st.chain.setup(&i)?);
+                }
+            }
+        }
+        let frames = st.chain.push(frame)?;
+        let ended = st.chain.ended;
+        let format = st.format.clone();
+        let feeds = st.feeds.clone();
+        for x in frames {
+            for (n, &(g, i)) in feeds.iter().enumerate() {
+                if !self.graph_open(g) || !self.graphs[g].graph.wants(i) {
+                    continue;
+                }
+                if self.graphs[g].graph.inputs[i].format.is_none() {
+                    if let Some(f) = &format {
+                        self.graphs[g].graph.set_input(i, f.clone());
+                        if self.graphs[g].graph.can_configure() {
+                            self.configure(g)?;
+                        }
+                    }
+                }
+                if n + 1 == feeds.len() {
+                    self.graphs[g].graph.push(i, x)?;
+                    self.drain(g)?;
+                    break;
+                }
+                self.graphs[g].graph.push(i, x.clone())?;
+                self.drain(g)?;
+            }
+        }
+        if ended {
+            self.end_feeds(f, s)?;
+        }
+        Ok(())
+    }
+
+    /// Tells the graphs that a stream gives no more frames.
+    fn end_feeds(&mut self, f: usize, s: usize) -> Result<()> {
+        for (g, i) in self.inputs[f].streams[s].feeds.clone() {
+            if self.graphs[g].graph.inputs[i].format.is_none() {
+                // No frame ever came, so the container's word has to do.
+                let mut info = self.inputs[f].streams[s].info.clone();
+                if info.kind == MediaType::Video && info.pix_fmt == PixFmt::None {
+                    info.pix_fmt = PixFmt::Yuv420p;
+                }
+                if info.kind == MediaType::Audio {
+                    if info.sample_fmt == SampleFmt::None {
+                        info.sample_fmt = SampleFmt::S16;
+                    }
+                    if info.sample_rate == 0 || info.channels == 0 {
+                        return fail(format!("Could not find codec parameters for stream #{}:{}", f, s));
+                    }
+                    info.time_base = Rational::new(1, info.sample_rate as i64);
+                } else if info.width == 0 {
+                    return fail(format!("Could not find codec parameters for stream #{}:{}", f, s));
+                }
+                self.graphs[g].graph.set_input(i, info);
+                if self.graphs[g].graph.can_configure() {
+                    self.configure(g)?;
+                }
+            }
+            self.graphs[g].graph.end_input(i)?;
+            self.drain(g)?;
+        }
+        Ok(())
+    }
+
+    fn end_input(&mut self, f: usize) -> Result<()> {
+        for s in 0..self.inputs[f].streams.len() {
+            if self.inputs[f].streams[s].ended || self.inputs[f].streams[s].skipped {
+                continue;
+            }
+            self.flush_decoder(f, s)?;
+            self.inputs[f].streams[s].ended = true;
+            if !self.inputs[f].streams[s].chain.ended {
+                self.end_feeds(f, s)?;
+            }
+            for (o, k) in self.inputs[f].streams[s].copies.clone() {
+                self.outputs[o].end_stream(k)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Takes what a graph has made to the outputs.
+    fn drain(&mut self, g: usize) -> Result<()> {
+        for s in 0..self.graphs[g].routes.len() {
+            let (o, k) = match self.graphs[g].routes[s] {
+                Some(r) => r,
+                None => {
+                    self.graphs[g].graph.sinks[s].frames.clear();
+                    continue;
+                }
+            };
+            while let Some(frame) = self.graphs[g].graph.sinks[s].frames.pop_front() {
+                if let Some(format) = &self.graphs[g].graph.sinks[s].format {
+                    self.outputs[o].open(k, format)?;
+                }
+                self.announce(o);
+                self.outputs[o].frame(k, frame)?;
+            }
+            if self.graphs[g].graph.sinks[s].ended && !self.outputs[o].streams[k].done {
+                if let Some(format) = &self.graphs[g].graph.sinks[s].format {
+                    self.outputs[o].open(k, format)?;
+                }
+                self.announce(o);
+                self.outputs[o].end_stream(k)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<i32> {
+        for f in 0..self.inputs.len() {
+            if !self.inputs[f].ended && !self.outputs.iter().all(|o| o.all_done()) {
+                self.inputs[f].ended = true;
+                self.end_input(f)?;
+            }
+        }
+        let mut code = 0;
+        for o in 0..self.outputs.len() {
+            if let Err(e) = self.outputs[o].close() {
+                if self.level >= ERROR {
+                    eprintln!("{}", e);
+                }
+                code = 1;
+            }
+        }
+        self.report(true)?;
+        if self.level >= WARNING {
+            for o in &self.outputs {
+                if o.streams.iter().all(|s| s.packets == 0) {
+                    eprintln!("Output file is empty, nothing was encoded (check -ss / -t / -frames parameters if used)");
+                }
+            }
+        }
+        for f in &self.inputs {
+            for s in &f.streams {
+                // A stream of which nothing could be decoded makes the run fail.
+                if s.errors > 0 && s.count == 0 && s.last_end == NOPTS {
+                    code = 1;
+                }
+            }
+        }
+        Ok(code)
+    }
+
+    fn report(&mut self, last: bool) -> Result<()> {
+        if !self.stats && self.progress.is_none() {
+            return Ok(());
+        }
+        let mut frames: Option<(u64, u64, u64)> = None;
+        let mut size = 0u64;
+        let mut reached = 0.0;
+        for o in &self.outputs {
+            for s in &o.streams {
+                if s.kind == MediaType::Video && frames.is_none() {
+                    frames = Some((s.frames, s.doubled, s.dropped));
+                }
+            }
+            if size == 0 {
+                size = o.muxer.size();
+            }
+            reached = if o.reached() > reached { o.reached() } else { reached };
+        }
+        let spent = self.begun.elapsed().as_secs_f64();
+        let spent = if spent < 0.001 { 0.001 } else { spent };
+        let rate = if reached > 0.0 { size as f64 * 8.0 / reached / 1000.0 } else { 0.0 };
+        let us = (reached * 1e6).round() as i64;
+        if self.stats {
+            let mut t = String::new();
+            if let Some((n, _, _)) = frames {
+                let fps = n as f64 / spent;
+                t.push_str(&if fps < 9.95 { format!("frame={:5} fps={:3.1} ", n, fps) } else { format!("frame={:5} fps={:3.0} ", n, fps) });
+            }
+            t.push_str(&format!("{}size={:8.0}kB time={} bitrate={:6.1}kbits/s", if last { "L" } else { "" }, size as f64 / 1024.0, format_clock(us), rate));
+            if let Some((_, d, r)) = frames {
+                if d + r > 0 {
+                    t.push_str(&format!(" dup={} drop={}", d, r));
+                }
+            }
+            let speed = reached / spent;
+            t.push_str(&if speed < 9.95 { format!(" speed={:4.2}x", speed) } else { format!(" speed={:4.0}x", speed) });
+            eprint!("{}{}", t, if last { "\n" } else { "\r" });
+        }
+        if let Some(p) = &mut self.progress {
+            let mut t = String::new();
+            if let Some((n, d, r)) = frames {
+                t.push_str(&format!("frame={}\nfps={:.2}\ndup_frames={}\ndrop_frames={}\n", n, n as f64 / spent, d, r));
+            }
+            t.push_str(&format!("bitrate={:6.1}kbits/s\ntotal_size={}\nout_time_us={}\nout_time_ms={}\n", rate, size, us, us));
+            t.push_str(&format!("out_time={:02}:{:02}:{:02}.{:06}\n", us / 3_600_000_000, us / 60_000_000 % 60, us / 1_000_000 % 60, us % 1_000_000));
+            t.push_str(&format!("speed={:4.3}x\nprogress={}\n", reached / spent, if last { "end" } else { "continue" }));
+            p.write_all(t.as_bytes())?;
+            p.flush()?;
+        }
+        Ok(())
+    }
+}
+
+fn kind_index(k: MediaType) -> usize {
+    match k {
+        MediaType::Video => 0,
+        MediaType::Audio => 1,
+        MediaType::Subtitle => 2,
+        MediaType::Other => 3,
+    }
+}
+
+/// Whether `-vn`, `-an`, `-sn` or `-dn` leaves out a kind of stream.
+fn off(g: &Group, kind: MediaType) -> bool {
+    g.has(match kind {
+        MediaType::Video => "vn",
+        MediaType::Audio => "an",
+        MediaType::Subtitle => "sn",
+        MediaType::Other => "dn",
+    })
+}
+
+fn flagged(g: &Group, option: &str, flag: &str) -> bool {
+    match g.get(option) {
+        Some(v) => v.split('+').any(|f| f == flag),
+        None => false,
+    }
+}
+
+/// Turns a rough time into a count of samples, and stays with the count so far when the time allows it.
+fn smooth(pts: i64, from: Rational, to: Rational, expected: i64) -> i64 {
+    let plain = rescale(pts, from, to);
+    if expected == NOPTS || from.num as i128 * to.den as i128 <= to.num as i128 * from.den as i128 {
+        return plain;
+    }
+    let half = Rational::new(from.num, from.den * 2);
+    let low = rescale_with(2 * pts - 1, half, to, Rounding::Down);
+    let high = rescale_with(2 * pts + 1, half, to, Rounding::Up);
+    if expected < 2 * low - high || expected > 2 * high - low {
+        return plain;
+    }
+    if expected < low {
+        low
+    } else if expected > high {
+        high
+    } else {
+        expected
+    }
+}

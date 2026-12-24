@@ -1,0 +1,188 @@
+//! Fixed-width numbers in byte slices, and a cursor whose reads can fail.
+
+use crate::error::{err, Result};
+
+pub fn le16(b: &[u8], at: usize) -> u32 {
+    b[at] as u32 | (b[at + 1] as u32) << 8
+}
+
+pub fn le24(b: &[u8], at: usize) -> u32 {
+    le16(b, at) | (b[at + 2] as u32) << 16
+}
+
+pub fn le32(b: &[u8], at: usize) -> u32 {
+    le16(b, at) | le16(b, at + 2) << 16
+}
+
+pub fn le64(b: &[u8], at: usize) -> u64 {
+    le32(b, at) as u64 | (le32(b, at + 4) as u64) << 32
+}
+
+pub fn be16(b: &[u8], at: usize) -> u32 {
+    (b[at] as u32) << 8 | b[at + 1] as u32
+}
+
+pub fn be24(b: &[u8], at: usize) -> u32 {
+    be16(b, at) << 8 | b[at + 2] as u32
+}
+
+pub fn be32(b: &[u8], at: usize) -> u32 {
+    be16(b, at) << 16 | be16(b, at + 2)
+}
+
+pub fn be64(b: &[u8], at: usize) -> u64 {
+    (be32(b, at) as u64) << 32 | be32(b, at + 4) as u64
+}
+
+pub fn put_le16(o: &mut Vec<u8>, v: u32) {
+    o.push((v & 255) as u8);
+    o.push((v >> 8 & 255) as u8);
+}
+
+pub fn put_le24(o: &mut Vec<u8>, v: u32) {
+    put_le16(o, v);
+    o.push((v >> 16 & 255) as u8);
+}
+
+pub fn put_le32(o: &mut Vec<u8>, v: u32) {
+    put_le16(o, v);
+    put_le16(o, v >> 16);
+}
+
+pub fn put_le64(o: &mut Vec<u8>, v: u64) {
+    put_le32(o, (v & 0xffff_ffff) as u32);
+    put_le32(o, (v >> 32) as u32);
+}
+
+pub fn put_be16(o: &mut Vec<u8>, v: u32) {
+    o.push((v >> 8 & 255) as u8);
+    o.push((v & 255) as u8);
+}
+
+pub fn put_be24(o: &mut Vec<u8>, v: u32) {
+    o.push((v >> 16 & 255) as u8);
+    put_be16(o, v);
+}
+
+pub fn put_be32(o: &mut Vec<u8>, v: u32) {
+    put_be16(o, v >> 16);
+    put_be16(o, v);
+}
+
+pub fn put_be64(o: &mut Vec<u8>, v: u64) {
+    put_be32(o, (v >> 32) as u32);
+    put_be32(o, (v & 0xffff_ffff) as u32);
+}
+
+pub fn set_be32(o: &mut [u8], at: usize, v: u32) {
+    o[at] = (v >> 24) as u8;
+    o[at + 1] = (v >> 16 & 255) as u8;
+    o[at + 2] = (v >> 8 & 255) as u8;
+    o[at + 3] = (v & 255) as u8;
+}
+
+pub fn set_le32(o: &mut [u8], at: usize, v: u32) {
+    o[at] = (v & 255) as u8;
+    o[at + 1] = (v >> 8 & 255) as u8;
+    o[at + 2] = (v >> 16 & 255) as u8;
+    o[at + 3] = (v >> 24) as u8;
+}
+
+pub fn starts_with(b: &[u8], prefix: &[u8]) -> bool {
+    b.len() >= prefix.len() && &b[..prefix.len()] == prefix
+}
+
+pub fn has_at(b: &[u8], at: usize, tag: &[u8]) -> bool {
+    b.len() >= at + tag.len() && &b[at..at + tag.len()] == tag
+}
+
+/// A cursor over a slice whose reads fail at the end, and never panic.
+#[derive(Clone)]
+pub struct ByteReader<'a> {
+    pub bytes: &'a [u8],
+    pub pos: usize,
+}
+
+impl<'a> ByteReader<'a> {
+    pub fn new(bytes: &'a [u8]) -> ByteReader<'a> {
+        ByteReader { bytes, pos: 0 }
+    }
+
+    pub fn left(&self) -> usize {
+        if self.pos >= self.bytes.len() {
+            0
+        } else {
+            self.bytes.len() - self.pos
+        }
+    }
+
+    pub fn take(&mut self, n: usize) -> Result<&'a [u8]> {
+        if n > self.left() {
+            return err("unexpected end of input");
+        }
+        let bytes = self.bytes;
+        let s = &bytes[self.pos..self.pos + n];
+        self.pos += n;
+        Ok(s)
+    }
+
+    pub fn rest(&mut self) -> &'a [u8] {
+        let bytes = self.bytes;
+        let at = if self.pos > bytes.len() { bytes.len() } else { self.pos };
+        self.pos = bytes.len();
+        &bytes[at..]
+    }
+
+    pub fn skip(&mut self, n: usize) -> Result<()> {
+        if n > self.left() {
+            return err("unexpected end of input");
+        }
+        self.pos += n;
+        Ok(())
+    }
+
+    pub fn u8(&mut self) -> Result<u32> {
+        let s = self.take(1)?;
+        Ok(s[0] as u32)
+    }
+
+    pub fn be16(&mut self) -> Result<u32> {
+        let s = self.take(2)?;
+        Ok(be16(s, 0))
+    }
+
+    pub fn be24(&mut self) -> Result<u32> {
+        let s = self.take(3)?;
+        Ok(be24(s, 0))
+    }
+
+    pub fn be32(&mut self) -> Result<u32> {
+        let s = self.take(4)?;
+        Ok(be32(s, 0))
+    }
+
+    pub fn be64(&mut self) -> Result<u64> {
+        let s = self.take(8)?;
+        Ok(be64(s, 0))
+    }
+
+    pub fn le16(&mut self) -> Result<u32> {
+        let s = self.take(2)?;
+        Ok(le16(s, 0))
+    }
+
+    pub fn le24(&mut self) -> Result<u32> {
+        let s = self.take(3)?;
+        Ok(le24(s, 0))
+    }
+
+    pub fn le32(&mut self) -> Result<u32> {
+        let s = self.take(4)?;
+        Ok(le32(s, 0))
+    }
+
+    pub fn le64(&mut self) -> Result<u64> {
+        let s = self.take(8)?;
+        Ok(le64(s, 0))
+    }
+}

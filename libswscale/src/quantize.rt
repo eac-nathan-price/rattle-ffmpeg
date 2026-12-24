@@ -1,0 +1,238 @@
+//! Picks 256 colors for a picture by median cut, and maps pixels to them.
+
+struct Bucket {
+    /// Colors as `0xRRGGBB`, each with how often it occurs.
+    colors: Vec<(u32, u32)>,
+    weight: u64,
+}
+
+fn channel(c: u32, k: u32) -> u32 {
+    c >> (16 - 8 * k) & 255
+}
+
+fn widest(b: &Bucket) -> (u32, u32) {
+    let mut best = (0, 0);
+    for k in 0..3 {
+        let mut low = 255;
+        let mut high = 0;
+        for &(c, _) in &b.colors {
+            let v = channel(c, k);
+            if v < low {
+                low = v;
+            }
+            if v > high {
+                high = v;
+            }
+        }
+        // Eyes see differences in green best, and in blue least.
+        let scale = if k == 1 { 4 } else if k == 0 { 3 } else { 2 };
+        let spread = if high >= low { (high - low) * scale } else { 0 };
+        if spread > best.1 {
+            best = (k, spread);
+        }
+    }
+    best
+}
+
+/// Chooses up to `limit` colors for these counts of colors.
+pub fn median_cut(counts: Vec<(u32, u32)>, limit: usize) -> Vec<u32> {
+    let mut weight = 0u64;
+    for &(_, n) in &counts {
+        weight += n as u64;
+    }
+    if counts.len() <= limit {
+        let mut all: Vec<u32> = Vec::new();
+        for &(c, _) in &counts {
+            all.push(c);
+        }
+        return all;
+    }
+    let mut buckets = vec![Bucket { colors: counts, weight }];
+    while buckets.len() < limit {
+        let mut pick = usize::MAX;
+        let mut best = 0u64;
+        for i in 0..buckets.len() {
+            if buckets[i].colors.len() < 2 {
+                continue;
+            }
+            let (_, spread) = widest(&buckets[i]);
+            let score = spread as u64 * spread as u64 * (1 + buckets[i].weight / 64);
+            if score > best {
+                best = score;
+                pick = i;
+            }
+        }
+        if pick == usize::MAX {
+            break;
+        }
+        let mut b = buckets.swap_remove(pick);
+        let (k, _) = widest(&b);
+        b.colors.sort_by_key(|p| channel(p.0, k) << 24 | p.0);
+        let mut acc = 0u64;
+        let mut cut = 1;
+        for i in 0..b.colors.len() - 1 {
+            acc += b.colors[i].1 as u64;
+            cut = i + 1;
+            if acc * 2 >= b.weight {
+                break;
+            }
+        }
+        let right = b.colors.split_off(cut);
+        let mut rw = 0u64;
+        for &(_, n) in &right {
+            rw += n as u64;
+        }
+        let lw = b.weight - rw;
+        buckets.push(Bucket { colors: b.colors, weight: lw });
+        buckets.push(Bucket { colors: right, weight: rw });
+    }
+    let mut out = Vec::new();
+    for b in &buckets {
+        let mut sums = [0u64; 3];
+        let mut n = 0u64;
+        for &(c, m) in &b.colors {
+            for k in 0..3 {
+                sums[k] += channel(c, k as u32) as u64 * m as u64;
+            }
+            n += m as u64;
+        }
+        if n > 0 {
+            let r = (sums[0] + n / 2) / n;
+            let g = (sums[1] + n / 2) / n;
+            let bl = (sums[2] + n / 2) / n;
+            out.push((r << 16 | g << 8 | bl) as u32);
+        }
+    }
+    out
+}
+
+/// Counts a picture's colors. Two bits of each channel are dropped if there are very many.
+pub fn histogram(r: &[u8], g: &[u8], b: &[u8]) -> Vec<(u32, u32)> {
+    let mut all: Vec<u32> = Vec::with_capacity(r.len());
+    let mask = if r.len() > 40000 { 0xF8F8F8 } else { 0xFFFFFF };
+    for i in 0..r.len() {
+        all.push(((r[i] as u32) << 16 | (g[i] as u32) << 8 | b[i] as u32) & mask);
+    }
+    all.sort_unstable();
+    let mut out: Vec<(u32, u32)> = Vec::new();
+    for c in all {
+        let c = if mask == 0xF8F8F8 { c | c >> 5 & 0x070707 } else { c };
+        let n = out.len();
+        if n > 0 && out[n - 1].0 == c {
+            out[n - 1].1 += 1;
+        } else {
+            out.push((c, 1));
+        }
+    }
+    out
+}
+
+/// Finds the nearest color of a palette, and remembers the answers.
+pub struct Nearest {
+    palette: Vec<u32>,
+    cache: Vec<u16>,
+}
+
+impl Nearest {
+    pub fn new(palette: &[u32]) -> Nearest {
+        Nearest { palette: palette.to_vec(), cache: vec![0xffff; 32768] }
+    }
+
+    pub fn find(&mut self, r: i32, g: i32, b: i32) -> usize {
+        let key = ((r >> 3) << 10 | (g >> 3) << 5 | b >> 3) as usize;
+        let hit = self.cache[key];
+        // Only an exact match may use the coarse cache for small palettes with fine steps.
+        if hit != 0xffff {
+            let c = self.palette[hit as usize];
+            let dr = channel(c, 0) as i32 - r;
+            let dg = channel(c, 1) as i32 - g;
+            let db = channel(c, 2) as i32 - b;
+            if dr * dr + dg * dg + db * db < 50 {
+                return hit as usize;
+            }
+        }
+        let mut best = 0;
+        let mut least = i32::MAX;
+        for i in 0..self.palette.len() {
+            let c = self.palette[i];
+            let dr = channel(c, 0) as i32 - r;
+            let dg = channel(c, 1) as i32 - g;
+            let db = channel(c, 2) as i32 - b;
+            let d = 3 * dr * dr + 4 * dg * dg + 2 * db * db;
+            if d < least {
+                least = d;
+                best = i;
+            }
+        }
+        self.cache[key] = best as u16;
+        best
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dither {
+    None,
+    Bayer,
+    FloydSteinberg,
+}
+
+fn clip(v: i32) -> i32 {
+    if v < 0 {
+        0
+    } else if v > 255 {
+        255
+    } else {
+        v
+    }
+}
+
+const BAYER: [i32; 16] = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
+
+/// Maps each pixel to a color of the palette.
+pub fn map(r: &[u8], g: &[u8], b: &[u8], width: usize, palette: &[u32], dither: Dither) -> Vec<u8> {
+    let mut near = Nearest::new(palette);
+    let mut out = Vec::with_capacity(r.len());
+    if width == 0 {
+        return out;
+    }
+    let height = r.len() / width;
+    let mut errors = vec![[0i32; 3]; width + 2];
+    let mut below = vec![[0i32; 3]; width + 2];
+    for y in 0..height {
+        for x in 0..width {
+            let i = y * width + x;
+            let mut v = [r[i] as i32, g[i] as i32, b[i] as i32];
+            match dither {
+                Dither::None => {}
+                Dither::Bayer => {
+                    let d = BAYER[(y & 3) * 4 + (x & 3)] - 8;
+                    for k in 0..3 {
+                        v[k] = clip(v[k] + d);
+                    }
+                }
+                Dither::FloydSteinberg => {
+                    for k in 0..3 {
+                        v[k] = clip(v[k] + ((errors[x + 1][k] + 8) >> 4));
+                    }
+                }
+            }
+            let at = near.find(v[0], v[1], v[2]);
+            out.push(at as u8);
+            if dither == Dither::FloydSteinberg {
+                let c = palette[at];
+                for k in 0..3 {
+                    let e = v[k] - channel(c, k as u32) as i32;
+                    errors[x + 2][k] += e * 7;
+                    below[x][k] += e * 3;
+                    below[x + 1][k] += e * 5;
+                    below[x + 2][k] += e;
+                }
+            }
+        }
+        std::mem::swap(&mut errors, &mut below);
+        for e in &mut below {
+            *e = [0, 0, 0];
+        }
+    }
+    out
+}

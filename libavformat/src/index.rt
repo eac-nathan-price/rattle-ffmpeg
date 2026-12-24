@@ -1,0 +1,123 @@
+//! Reading by a list of all the packets, for formats that have one.
+
+use avutil::error::Result;
+use avutil::frame::Packet;
+use avutil::io::Source;
+use avutil::rational::{compare_ts, rescale, Rational, NOPTS};
+use avutil::stream::{MediaType, StreamInfo};
+
+#[derive(Debug, Clone, Copy)]
+pub struct Entry {
+    pub offset: u64,
+    pub size: u32,
+    pub key: bool,
+    pub pts: i64,
+    pub dts: i64,
+    pub duration: i64,
+}
+
+/// The entries of each stream, and how far each was read.
+pub struct Index {
+    pub entries: Vec<Vec<Entry>>,
+    next: Vec<usize>,
+}
+
+const MICROS: Rational = Rational::new(1, 1_000_000);
+
+impl Index {
+    pub fn new(entries: Vec<Vec<Entry>>) -> Index {
+        let next = vec![0; entries.len()];
+        Index { entries, next }
+    }
+
+    /// Reads the entry that comes first in time, or in the file if times are close.
+    pub fn read(&mut self, source: &mut Source, streams: &[StreamInfo]) -> Result<Option<Packet>> {
+        let mut best = usize::MAX;
+        for i in 0..self.entries.len() {
+            if self.next[i] >= self.entries[i].len() {
+                continue;
+            }
+            if best == usize::MAX {
+                best = i;
+                continue;
+            }
+            let e = self.entries[i][self.next[i]];
+            let b = self.entries[best][self.next[best]];
+            let te = rescale(e.dts, streams[i].time_base, MICROS);
+            let tb = rescale(b.dts, streams[best].time_base, MICROS);
+            // Within a second, the order in the file saves seeking.
+            let earlier = if (te - tb).abs() < 1_000_000 {
+                e.offset < b.offset
+            } else {
+                compare_ts(e.dts, streams[i].time_base, b.dts, streams[best].time_base) < 0
+            };
+            if earlier {
+                best = i;
+            }
+        }
+        if best == usize::MAX {
+            return Ok(None);
+        }
+        let e = self.entries[best][self.next[best]];
+        self.next[best] += 1;
+        source.seek(e.offset);
+        let bytes = source.read_up_to(e.size as usize)?;
+        if bytes.len() < e.size as usize {
+            // The file was cut off.
+            self.next[best] = self.entries[best].len();
+            return self.read(source, streams);
+        }
+        let mut p = Packet::new(bytes);
+        p.stream = best;
+        p.pts = e.pts;
+        p.dts = e.dts;
+        p.duration = e.duration;
+        p.key = e.key;
+        p.pos = e.offset as i64;
+        Ok(Some(p))
+    }
+
+    /// Moves every stream to the key packet of the leading stream at or before a time.
+    pub fn seek(&mut self, us: i64, streams: &[StreamInfo]) {
+        let mut lead = 0;
+        for i in 0..streams.len() {
+            if streams[i].kind == MediaType::Video && !self.entries[i].is_empty() {
+                lead = i;
+                break;
+            }
+        }
+        if self.entries.is_empty() {
+            return;
+        }
+        let wanted = rescale(us, MICROS, streams[lead].time_base);
+        let mut at = 0;
+        for i in 0..self.entries[lead].len() {
+            let e = &self.entries[lead][i];
+            if e.dts > wanted {
+                break;
+            }
+            let t = if e.pts == NOPTS { e.dts } else { e.pts };
+            if e.key && t <= wanted {
+                at = i;
+            }
+        }
+        self.next[lead] = at;
+        if at >= self.entries[lead].len() {
+            return;
+        }
+        let start = self.entries[lead][at].dts;
+        for i in 0..streams.len() {
+            if i == lead {
+                continue;
+            }
+            let list = &self.entries[i];
+            let mut k = 0;
+            while k < list.len()
+                && compare_ts(list[k].dts + list[k].duration, streams[i].time_base, start, streams[lead].time_base) <= 0
+            {
+                k += 1;
+            }
+            self.next[i] = k;
+        }
+    }
+}

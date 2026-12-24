@@ -1,0 +1,80 @@
+//! Changes the rate, the channels and the format of sound.
+
+#![dialect(Rust)]
+
+pub mod mix;
+pub mod rate;
+
+use avutil::frame::AudioFrame;
+use avutil::rational::NOPTS;
+use avutil::samplefmt::{SampleFmt, Samples};
+
+/// Converts a stream of frames. Call `flush` at the end for what the filter still holds.
+pub struct Resampler {
+    pub sample_rate: u32,
+    pub channels: usize,
+    pub fmt: SampleFmt,
+    rate: Option<rate::RateConverter>,
+    from_rate: u32,
+    from_channels: usize,
+    next_pts: i64,
+}
+
+impl Resampler {
+    pub fn new(sample_rate: u32, channels: usize, fmt: SampleFmt) -> Resampler {
+        Resampler { sample_rate, channels, fmt, rate: None, from_rate: 0, from_channels: 0, next_pts: NOPTS }
+    }
+
+    /// Converts one frame. Timestamps count samples, in the frame's rate before and the new one after.
+    pub fn convert(&mut self, f: &AudioFrame) -> Option<AudioFrame> {
+        let same_rate = f.sample_rate == self.sample_rate;
+        if same_rate && f.channels == self.channels {
+            let mut o = AudioFrame::new(self.channels, self.sample_rate, f.samples.convert(self.fmt));
+            o.pts = f.pts;
+            return Some(o);
+        }
+        let mut v = f.samples.to_f64();
+        if f.channels != self.channels {
+            v = mix::remix(&v, f.channels, self.channels);
+        }
+        if same_rate {
+            let mut o = AudioFrame::new(self.channels, self.sample_rate, Samples::from_f64(&v, self.fmt));
+            o.pts = f.pts;
+            return Some(o);
+        }
+        if self.rate.is_none() || self.from_rate != f.sample_rate || self.from_channels != f.channels {
+            self.rate = Some(rate::RateConverter::new(f.sample_rate, self.sample_rate, self.channels));
+            self.from_rate = f.sample_rate;
+            self.from_channels = f.channels;
+        }
+        if self.next_pts == NOPTS && f.pts != NOPTS {
+            self.next_pts = (f.pts as i128 * self.sample_rate as i128 / f.sample_rate as i128) as i64;
+        }
+        let out = match &mut self.rate {
+            Some(r) => r.push(&v),
+            None => Vec::new(),
+        };
+        self.wrap(out)
+    }
+
+    fn wrap(&mut self, v: Vec<f64>) -> Option<AudioFrame> {
+        if v.is_empty() {
+            return None;
+        }
+        let mut o = AudioFrame::new(self.channels, self.sample_rate, Samples::from_f64(&v, self.fmt));
+        o.pts = self.next_pts;
+        if self.next_pts != NOPTS {
+            self.next_pts += o.count() as i64;
+        }
+        Some(o)
+    }
+
+    pub fn flush(&mut self) -> Option<AudioFrame> {
+        let out = match &mut self.rate {
+            Some(r) => r.finish(),
+            None => return None,
+        };
+        self.rate = None;
+        self.wrap(out)
+    }
+}

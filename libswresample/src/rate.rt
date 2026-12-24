@@ -1,0 +1,126 @@
+//! Changes the sample rate with a windowed sinc filter, one set of weights for each phase.
+
+use avutil::rational::gcd;
+
+const HALF_TAPS: usize = 16;
+
+pub struct RateConverter {
+    channels: usize,
+    up: usize,
+    down: usize,
+    taps: usize,
+    bank: Vec<f64>,
+    /// Input that is still needed, starting with silence so that the filter's delay cancels out.
+    held: Vec<f64>,
+    phase: usize,
+    taken: u64,
+    given: u64,
+}
+
+/// The modified Bessel function of order zero, for the Kaiser window.
+pub fn bessel_i0(x: f64) -> f64 {
+    let mut sum = 1.0;
+    let mut term = 1.0;
+    let half = x / 2.0;
+    let mut k = 1.0;
+    while k < 60.0 {
+        term *= (half / k) * (half / k);
+        sum += term;
+        if term < sum * 1e-18 {
+            break;
+        }
+        k += 1.0;
+    }
+    sum
+}
+
+impl RateConverter {
+    pub fn new(from: u32, to: u32, channels: usize) -> RateConverter {
+        let g = gcd(from as i64, to as i64) as usize;
+        let mut up = to as usize / g;
+        let mut down = from as usize / g;
+        // Rates with no small ratio would need a huge bank, so those are rounded to 1024 phases.
+        if up > 4096 {
+            down = ((down as f64) * 4096.0 / up as f64).round() as usize;
+            up = 4096;
+        }
+        let ratio = up as f64 / down as f64;
+        let cut = if ratio < 1.0 { ratio * 0.97 } else { 0.97 };
+        let half = (HALF_TAPS as f64 / cut).ceil() as usize;
+        let taps = half * 2;
+        let beta = 9.0;
+        let norm = bessel_i0(beta);
+        let mut bank = Vec::with_capacity(up * taps);
+        for p in 0..up {
+            let shift = p as f64 / up as f64;
+            let base = bank.len();
+            let mut sum = 0.0;
+            for t in 0..taps {
+                let x = t as f64 - (half as f64 - 1.0) - shift;
+                let w = x / half as f64;
+                let window = if w.abs() >= 1.0 { 0.0 } else { bessel_i0(beta * (1.0 - w * w).sqrt()) / norm };
+                let a = std::f64::consts::PI * x * cut;
+                let s = if a.abs() < 1e-12 { 1.0 } else { a.sin() / a };
+                let v = s * window;
+                bank.push(v);
+                sum += v;
+            }
+            for t in 0..taps {
+                bank[base + t] /= sum;
+            }
+        }
+        RateConverter {
+            channels,
+            up,
+            down,
+            taps,
+            bank,
+            held: vec![0.0; (half - 1) * channels],
+            phase: 0,
+            taken: 0,
+            given: 0,
+        }
+    }
+
+    fn run(&mut self, limit: u64) -> Vec<f64> {
+        let ch = self.channels;
+        let have = self.held.len() / ch;
+        let mut at = 0;
+        let mut out = Vec::new();
+        while at + self.taps <= have && self.given < limit {
+            let w = &self.bank[self.phase * self.taps..(self.phase + 1) * self.taps];
+            for c in 0..ch {
+                let mut s = 0.0;
+                let mut i = at * ch + c;
+                for t in 0..self.taps {
+                    s += w[t] * self.held[i];
+                    i += ch;
+                }
+                out.push(s);
+            }
+            self.given += 1;
+            self.phase += self.down;
+            at += self.phase / self.up;
+            self.phase %= self.up;
+        }
+        if at > have {
+            at = have;
+        }
+        self.held.drain(..at * ch);
+        out
+    }
+
+    pub fn push(&mut self, v: &[f64]) -> Vec<f64> {
+        self.taken += (v.len() / self.channels) as u64;
+        self.held.extend_from_slice(v);
+        self.run(u64::MAX)
+    }
+
+    /// Gives the rest, so that the output lasts as long as the input did.
+    pub fn finish(&mut self) -> Vec<f64> {
+        let total = (self.taken as u128 * self.up as u128).div_ceil(self.down as u128) as u64;
+        let pad = self.taps * self.channels;
+        self.held.resize(self.held.len() + pad, 0.0);
+        self.run(total)
+    }
+}

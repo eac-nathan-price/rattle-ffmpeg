@@ -1,0 +1,230 @@
+//! Decoded pictures and sound, and the packets that hold them when coded.
+
+use crate::pixfmt::PixFmt;
+use crate::rational::{Rational, NOPTS};
+use crate::samplefmt::{SampleFmt, Samples};
+
+#[derive(Debug, Clone)]
+pub struct Plane {
+    pub bytes: Vec<u8>,
+    pub stride: usize,
+    /// The bytes of a row that are in use.
+    pub width: usize,
+    pub height: usize,
+}
+
+impl Plane {
+    pub fn new(width: usize, height: usize, value: u8) -> Plane {
+        Plane { bytes: vec![value; width * height], stride: width, width, height }
+    }
+
+    #[inline]
+    pub fn row(&self, y: usize) -> &[u8] {
+        let at = y * self.stride;
+        &self.bytes[at..at + self.width]
+    }
+
+    #[inline]
+    pub fn row_mut(&mut self, y: usize) -> &mut [u8] {
+        let at = y * self.stride;
+        let w = self.width;
+        &mut self.bytes[at..at + w]
+    }
+
+    #[inline]
+    pub fn at(&self, x: usize, y: usize) -> u8 {
+        self.bytes[y * self.stride + x]
+    }
+
+    #[inline]
+    pub fn set(&mut self, x: usize, y: usize, v: u8) {
+        self.bytes[y * self.stride + x] = v;
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PictureType {
+    Unknown,
+    I,
+    P,
+    B,
+}
+
+#[derive(Debug, Clone)]
+pub struct VideoFrame {
+    pub width: usize,
+    pub height: usize,
+    pub fmt: PixFmt,
+    pub planes: Vec<Plane>,
+    /// For `Pal8`: 256 colors, each `0xAARRGGBB`.
+    pub palette: Vec<u32>,
+    pub pts: i64,
+    pub duration: i64,
+    pub key: bool,
+    pub kind: PictureType,
+    pub sar: Rational,
+    pub color: crate::color::ColorInfo,
+}
+
+impl VideoFrame {
+    /// A black picture.
+    pub fn new(width: usize, height: usize, fmt: PixFmt) -> VideoFrame {
+        let mut planes = Vec::new();
+        for p in 0..fmt.planes() {
+            let (w, h) = fmt.plane_size(p, width, height);
+            let value = if fmt.is_yuv() && p == 0 && !fmt.is_full_range() {
+                16
+            } else if fmt.is_yuv() && (p == 1 || p == 2) {
+                128
+            } else if p == 3 {
+                255
+            } else {
+                0
+            };
+            planes.push(Plane::new(w, h, value));
+        }
+        VideoFrame {
+            width,
+            height,
+            fmt,
+            planes,
+            palette: Vec::new(),
+            pts: NOPTS,
+            duration: 0,
+            key: false,
+            kind: PictureType::Unknown,
+            sar: Rational::new(0, 1),
+            color: crate::color::ColorInfo::unknown(),
+        }
+    }
+
+    /// An empty picture of another size or format that keeps this one's time and aspect.
+    pub fn like(&self, width: usize, height: usize, fmt: PixFmt) -> VideoFrame {
+        let mut f = VideoFrame::new(width, height, fmt);
+        f.copy_props(self);
+        f
+    }
+
+    pub fn copy_props(&mut self, other: &VideoFrame) {
+        self.pts = other.pts;
+        self.duration = other.duration;
+        self.key = other.key;
+        self.kind = other.kind;
+        self.sar = other.sar;
+        self.color = other.color;
+    }
+
+    /// The picture's bytes with no padding, plane after plane.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut o = Vec::with_capacity(self.fmt.image_size(self.width, self.height));
+        for p in &self.planes {
+            if p.stride == p.width {
+                o.extend_from_slice(&p.bytes[..p.width * p.height]);
+            } else {
+                for y in 0..p.height {
+                    o.extend_from_slice(p.row(y));
+                }
+            }
+        }
+        if self.fmt == PixFmt::Pal8 {
+            for i in 0..256 {
+                let c = if i < self.palette.len() { self.palette[i] } else { 0xff00_0000 };
+                o.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        o
+    }
+
+    /// The reverse of `to_bytes`. It gives nothing if there are too few bytes.
+    pub fn from_bytes(width: usize, height: usize, fmt: PixFmt, bytes: &[u8]) -> Option<VideoFrame> {
+        if bytes.len() < fmt.image_size(width, height) {
+            return None;
+        }
+        let mut f = VideoFrame::new(width, height, fmt);
+        let mut at = 0;
+        for p in &mut f.planes {
+            let n = p.width * p.height;
+            p.bytes.copy_from_slice(&bytes[at..at + n]);
+            at += n;
+        }
+        if fmt == PixFmt::Pal8 {
+            for i in 0..256 {
+                let c = if at + 4 <= bytes.len() {
+                    crate::bytes::le32(bytes, at)
+                } else {
+                    0xff00_0000 | (i as u32 * 0x01_0101)
+                };
+                f.palette.push(c);
+                at += 4;
+            }
+        }
+        Some(f)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AudioFrame {
+    pub channels: usize,
+    pub sample_rate: u32,
+    pub samples: Samples,
+    pub pts: i64,
+}
+
+impl AudioFrame {
+    pub fn new(channels: usize, sample_rate: u32, samples: Samples) -> AudioFrame {
+        AudioFrame { channels, sample_rate, samples, pts: NOPTS }
+    }
+
+    /// Samples in each channel.
+    pub fn count(&self) -> usize {
+        if self.channels == 0 {
+            0
+        } else {
+            self.samples.len() / self.channels
+        }
+    }
+
+    pub fn fmt(&self) -> SampleFmt {
+        self.samples.fmt()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum Frame {
+    Video(VideoFrame),
+    Audio(AudioFrame),
+}
+
+impl Frame {
+    pub fn pts(&self) -> i64 {
+        match self {
+            Frame::Video(v) => v.pts,
+            Frame::Audio(a) => a.pts,
+        }
+    }
+
+    pub fn set_pts(&mut self, pts: i64) {
+        match self {
+            Frame::Video(v) => v.pts = pts,
+            Frame::Audio(a) => a.pts = pts,
+        }
+    }
+}
+
+/// A piece of a coded stream.
+#[derive(Debug, Clone)]
+pub struct Packet {
+    pub stream: usize,
+    pub pts: i64,
+    pub dts: i64,
+    pub duration: i64,
+    pub key: bool,
+    pub bytes: Vec<u8>,
+    pub pos: i64,
+}
+
+impl Packet {
+    pub fn new(bytes: Vec<u8>) -> Packet {
+        Packet { stream: 0, pts: NOPTS, dts: NOPTS, duration: 0, key: true, bytes, pos: -1 }
+    }
+}

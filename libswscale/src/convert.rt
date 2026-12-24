@@ -1,0 +1,314 @@
+//! Changes a picture's size and format in one step.
+
+use crate::pack::{pack, unpack, Comp};
+use crate::quantize;
+use crate::resample::{resize, Kernel};
+use avutil::color::{Matrix, Range};
+use avutil::frame::{Plane, VideoFrame};
+use avutil::pixfmt::PixFmt;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Space {
+    Yuv,
+    Rgb,
+    Gray,
+}
+
+fn space(fmt: PixFmt) -> Space {
+    if fmt.is_yuv() {
+        Space::Yuv
+    } else if fmt.is_rgb() {
+        Space::Rgb
+    } else {
+        Space::Gray
+    }
+}
+
+/// How a picture is converted. `new` has ffmpeg's defaults.
+#[derive(Debug, Clone, Copy)]
+pub struct Scaler {
+    pub kernel: Kernel,
+    pub dither: quantize::Dither,
+}
+
+impl Scaler {
+    pub fn new() -> Scaler {
+        Scaler { kernel: Kernel::Bicubic, dither: quantize::Dither::FloydSteinberg }
+    }
+}
+
+#[inline]
+fn clip(v: i32) -> u8 {
+    if v < 0 {
+        0
+    } else if v > 255 {
+        255
+    } else {
+        v as u8
+    }
+}
+
+fn is_full(f: &VideoFrame) -> bool {
+    if f.fmt.is_full_range() || space(f.fmt) != Space::Yuv {
+        return true;
+    }
+    f.color.range == Range::Full
+}
+
+/// The weights of red and blue in luma.
+fn luma_weights(m: Matrix) -> (f64, f64) {
+    match m {
+        Matrix::Bt709 => (0.2126, 0.0722),
+        Matrix::Bt2020 => (0.2627, 0.0593),
+        _ => (0.299, 0.114),
+    }
+}
+
+fn fixed(x: f64) -> i32 {
+    (x * 65536.0).round() as i32
+}
+
+/// Turns R, G, B into Y, U, V at full resolution.
+fn rgb_to_yuv(c: &mut Vec<Comp>, m: Matrix, full: bool) {
+    let (kr, kb) = luma_weights(m);
+    let kg = 1.0 - kr - kb;
+    let (ys, cs, y0) = if full { (1.0, 1.0, 0) } else { (219.0 / 255.0, 224.0 / 255.0, 16) };
+    let (yr, yg, yb) = (fixed(kr * ys), fixed(kg * ys), fixed(kb * ys));
+    let us = cs / (2.0 * (1.0 - kb));
+    let vs = cs / (2.0 * (1.0 - kr));
+    let (ur, ug, ub) = (fixed(-kr * us), fixed(-kg * us), fixed((1.0 - kb) * us));
+    let (vr, vg, vb) = (fixed((1.0 - kr) * vs), fixed(-kg * vs), fixed(-kb * vs));
+    let y_bias = (y0 << 16) + 32768;
+    let c_bias = (128 << 16) + 32768;
+    let n = c[0].v.len();
+    for i in 0..n {
+        let r = c[0].v[i] as i32;
+        let g = c[1].v[i] as i32;
+        let b = c[2].v[i] as i32;
+        c[0].v[i] = clip((yr * r + yg * g + yb * b + y_bias) >> 16);
+        c[1].v[i] = clip((ur * r + ug * g + ub * b + c_bias) >> 16);
+        c[2].v[i] = clip((vr * r + vg * g + vb * b + c_bias) >> 16);
+    }
+}
+
+/// The reverse, also at full resolution.
+fn yuv_to_rgb(c: &mut Vec<Comp>, m: Matrix, full: bool) {
+    let (kr, kb) = luma_weights(m);
+    let kg = 1.0 - kr - kb;
+    let (ys, cs, y0) = if full { (1.0, 1.0, 0) } else { (255.0 / 219.0, 255.0 / 224.0, 16) };
+    let ym = fixed(ys);
+    let rv = fixed(2.0 * (1.0 - kr) * cs);
+    let bu = fixed(2.0 * (1.0 - kb) * cs);
+    let gu = fixed(-2.0 * (1.0 - kb) * kb / kg * cs);
+    let gv = fixed(-2.0 * (1.0 - kr) * kr / kg * cs);
+    let n = c[0].v.len();
+    for i in 0..n {
+        let y = (c[0].v[i] as i32 - y0) * ym + 32768;
+        let u = c[1].v[i] as i32 - 128;
+        let v = c[2].v[i] as i32 - 128;
+        c[0].v[i] = clip((y + rv * v) >> 16);
+        c[1].v[i] = clip((y + gu * u + gv * v) >> 16);
+        c[2].v[i] = clip((y + bu * u) >> 16);
+    }
+}
+
+fn change_range(c: &mut Vec<Comp>, to_full: bool, has_chroma: bool) {
+    let mut luma = [0u8; 256];
+    let mut chroma = [0u8; 256];
+    for i in 0..256 {
+        let v = i as f64;
+        if to_full {
+            luma[i] = clip(((v - 16.0) * 255.0 / 219.0).round() as i32);
+            chroma[i] = clip(((v - 128.0) * 255.0 / 224.0).round() as i32 + 128);
+        } else {
+            luma[i] = clip((v * 219.0 / 255.0).round() as i32 + 16);
+            chroma[i] = clip(((v - 128.0) * 224.0 / 255.0).round() as i32 + 128);
+        }
+    }
+    for x in &mut c[0].v {
+        *x = luma[*x as usize];
+    }
+    if has_chroma {
+        for k in 1..3 {
+            for x in &mut c[k].v {
+                *x = chroma[*x as usize];
+            }
+        }
+    }
+}
+
+/// Moves a component to another size. `sited` says that chroma samples lie at the left of each pair of pixels.
+fn fit(c: &Comp, w: usize, h: usize, kernel: Kernel, from_sub: u32, to_sub: u32, sited: bool) -> Comp {
+    let mut offset = 0.0;
+    if sited && from_sub != to_sub && w > 0 {
+        // The first output sample's place, and the first input sample's, in pixels of the input picture.
+        let ratio = c.w as f64 / w as f64;
+        let from_shift = ((1u32 << from_sub) as f64 - 1.0) / 2.0 / (1u32 << from_sub) as f64;
+        let to_shift = ((1u32 << to_sub) as f64 - 1.0) / 2.0 / (1u32 << to_sub) as f64;
+        offset = from_shift - to_shift * ratio;
+    }
+    Comp { w, h, v: resize(&c.v, c.w, c.h, w, h, kernel, offset, 0.0) }
+}
+
+fn same_layout(a: PixFmt, b: PixFmt) -> bool {
+    a == b || (a.is_yuv() && b.is_yuv() && a.planes() == 3 && b.planes() == 3 && a.chroma_shift() == b.chroma_shift())
+}
+
+/// Converts a picture to another size and format. It keeps the picture's time and aspect.
+pub fn convert(f: &VideoFrame, width: usize, height: usize, fmt: PixFmt, how: Scaler) -> VideoFrame {
+    let from_full = is_full(f);
+    let to_space = space(fmt);
+    let to_full = if to_space != Space::Yuv {
+        true
+    } else if fmt.is_full_range() {
+        true
+    } else {
+        // A format that says nothing of its range keeps a range that was asked for by name.
+        f.color.range == Range::Full && f.fmt.is_yuv() && !f.fmt.is_full_range()
+    };
+    let same_size = f.width == width && f.height == height;
+    if same_size && f.fmt == fmt {
+        return f.clone();
+    }
+    let mut out = f.like(1, 1, PixFmt::Gray8);
+    out.width = width;
+    out.height = height;
+    out.fmt = fmt;
+    out.color.range = if to_space == Space::Yuv {
+        if to_full {
+            Range::Full
+        } else {
+            Range::Limited
+        }
+    } else {
+        Range::Unknown
+    };
+    if same_size && same_layout(f.fmt, fmt) && from_full == to_full {
+        out.planes = f.planes.clone();
+        return out;
+    }
+
+    let from_space = space(f.fmt);
+    let mut c = unpack(f);
+    let mut alpha: Option<Comp> = None;
+    if f.fmt.has_alpha() {
+        alpha = c.pop();
+    }
+    let matrix = f.color.matrix;
+    let (fx, fy) = f.fmt.chroma_shift();
+    let (tx, ty) = fmt.chroma_shift();
+    let cw = (width + (1 << tx) - 1) >> tx;
+    let ch = (height + (1 << ty) - 1) >> ty;
+    let sited = !(f.fmt.is_full_range() || fmt.is_full_range());
+    let k = how.kernel;
+
+    if from_space == Space::Rgb && to_space == Space::Gray {
+        rgb_to_yuv(&mut c, matrix, true);
+        c.truncate(1);
+    }
+    if from_space == Space::Yuv && to_space == Space::Gray {
+        c.truncate(1);
+        if !from_full {
+            change_range(&mut c, true, false);
+        }
+    }
+    let mut comps: Vec<Comp> = Vec::new();
+    match (from_space, to_space) {
+        (Space::Rgb, Space::Yuv) => {
+            rgb_to_yuv(&mut c, matrix, to_full);
+            comps.push(fit(&c[0], width, height, k, 0, 0, false));
+            comps.push(fit(&c[1], cw, ch, k, 0, tx, sited));
+            comps.push(fit(&c[2], cw, ch, k, 0, tx, sited));
+        }
+        (Space::Yuv, Space::Yuv) => {
+            if from_full != to_full {
+                change_range(&mut c, to_full, true);
+            }
+            comps.push(fit(&c[0], width, height, k, 0, 0, false));
+            comps.push(fit(&c[1], cw, ch, k, fx, tx, sited));
+            comps.push(fit(&c[2], cw, ch, k, fx, tx, sited));
+        }
+        (Space::Yuv, Space::Rgb) => {
+            comps.push(fit(&c[0], width, height, k, 0, 0, false));
+            // Doubling chroma needs no sharper filter than this, and it is much quicker.
+            let ck = if same_size && k != Kernel::Neighbor { Kernel::Bilinear } else { k };
+            comps.push(fit(&c[1], width, height, ck, fx, 0, sited));
+            comps.push(fit(&c[2], width, height, ck, fx, 0, sited));
+            yuv_to_rgb(&mut comps, matrix, from_full);
+        }
+        (Space::Gray, Space::Yuv) => {
+            if !to_full {
+                change_range(&mut c, false, false);
+            }
+            comps.push(fit(&c[0], width, height, k, 0, 0, false));
+            comps.push(Comp { w: cw, h: ch, v: vec![128; cw * ch] });
+            comps.push(Comp { w: cw, h: ch, v: vec![128; cw * ch] });
+        }
+        (Space::Gray, Space::Rgb) => {
+            let g = fit(&c[0], width, height, k, 0, 0, false);
+            comps.push(g.clone());
+            comps.push(g.clone());
+            comps.push(g);
+        }
+        _ => {
+            for i in 0..c.len() {
+                comps.push(fit(&c[i], width, height, k, 0, 0, false));
+            }
+        }
+    }
+    let _ = fy;
+
+    let scaled_alpha = match &alpha {
+        Some(a) => Some(fit(a, width, height, k, 0, 0, false)),
+        None => None,
+    };
+    if fmt == PixFmt::Pal8 {
+        quantized(&mut out, &comps, scaled_alpha, how.dither);
+        return out;
+    }
+    if fmt.has_alpha() {
+        comps.push(match scaled_alpha {
+            Some(a) => a,
+            None => Comp { w: width, h: height, v: vec![255; width * height] },
+        });
+    }
+    out.planes = pack(comps, fmt, width, height);
+    out
+}
+
+/// Fills in a `Pal8` picture. If any pixel is transparent, the last color stands for that.
+fn quantized(out: &mut VideoFrame, c: &[Comp], alpha: Option<Comp>, dither: quantize::Dither) {
+    let mut clear = false;
+    if let Some(a) = &alpha {
+        for &v in &a.v {
+            if v < 128 {
+                clear = true;
+                break;
+            }
+        }
+    }
+    let limit = if clear { 255 } else { 256 };
+    let counts = quantize::histogram(&c[0].v, &c[1].v, &c[2].v);
+    let exact = counts.len() <= limit;
+    let colors = quantize::median_cut(counts, limit);
+    let how = if exact { quantize::Dither::None } else { dither };
+    let mut indices = quantize::map(&c[0].v, &c[1].v, &c[2].v, out.width, &colors, how);
+    out.palette = Vec::with_capacity(256);
+    for &x in &colors {
+        out.palette.push(0xff00_0000 | x);
+    }
+    while out.palette.len() < 256 {
+        out.palette.push(0xff00_0000);
+    }
+    if clear {
+        out.palette[255] = 0;
+        if let Some(a) = &alpha {
+            for i in 0..indices.len() {
+                if a.v[i] < 128 {
+                    indices[i] = 255;
+                }
+            }
+        }
+    }
+    out.planes = vec![Plane { bytes: indices, stride: out.width, width: out.width, height: out.height }];
+}

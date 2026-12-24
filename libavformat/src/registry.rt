@@ -1,0 +1,332 @@
+//! The list of formats, how an input's format is recognized, and how an output's is chosen.
+
+use crate::avi::{AviDemuxer, AviMuxer};
+use crate::flacfile::{FlacDemuxer, FlacMuxer};
+use crate::format::{Demuxer, Muxer};
+use crate::giffile::{GifDemuxer, GifMuxer};
+use crate::hash::{HashKind, HashMuxer};
+use crate::image2::{self, ImageDemuxer, ImageMuxer};
+use crate::pcmfile::{PcmDemuxer, PcmMuxer};
+use crate::rawfile::{ListDemuxer, RawMuxer, RawVideoDemuxer};
+use crate::wav::{WavDemuxer, WavMuxer};
+use crate::y4m::{Y4mDemuxer, Y4mMuxer};
+use avutil::dict::Dict;
+use avutil::error::{fail, Error, Result};
+use avutil::io::{Sink, Source};
+use avutil::pixfmt::PixFmt;
+use avutil::rational::Rational;
+use avutil::stream::CodecId;
+use avutil::text::{parse_number, parse_size};
+
+pub struct FormatEntry {
+    pub name: &'static str,
+    pub long_name: &'static str,
+    /// Separated by commas.
+    pub extensions: &'static str,
+    pub reads: bool,
+    pub writes: bool,
+    pub video: CodecId,
+    pub audio: CodecId,
+}
+
+const fn entry(
+    name: &'static str,
+    long_name: &'static str,
+    extensions: &'static str,
+    ways: u32,
+    video: CodecId,
+    audio: CodecId,
+) -> FormatEntry {
+    FormatEntry { name, long_name, extensions, reads: ways & 1 != 0, writes: ways & 2 != 0, video, audio }
+}
+
+const NONE: CodecId = CodecId::None;
+
+pub static FORMATS: [FormatEntry; 36] = [
+    entry("aiff", "Audio IFF", "aif,aiff,afc,aifc", 3, NONE, CodecId::PcmS16be),
+    entry("au", "Sun AU", "au", 3, NONE, CodecId::PcmS16be),
+    entry("avi", "AVI (Audio Video Interleaved)", "avi", 3, CodecId::H264, CodecId::PcmS16le),
+    entry("crc", "CRC testing", "", 2, CodecId::RawVideo, CodecId::PcmS16le),
+    entry("flac", "raw FLAC", "flac", 3, NONE, CodecId::Flac),
+    entry("framecrc", "framecrc testing", "", 2, CodecId::RawVideo, CodecId::PcmS16le),
+    entry("framemd5", "Per-frame MD5 testing", "", 2, CodecId::RawVideo, CodecId::PcmS16le),
+    entry("gif", "CompuServe Graphics Interchange Format (GIF)", "gif", 3, CodecId::Gif, NONE),
+    entry("h264", "raw H.264 video", "h264,264,avc,h26l", 3, CodecId::H264, NONE),
+    entry("image2", "image2 sequence", "png,jpg,jpeg,bmp,ppm,pgm,pnm,pam,qoi", 3, CodecId::Mjpeg, NONE),
+    entry("image2pipe", "piped image2 sequence", "", 3, CodecId::Mjpeg, NONE),
+    entry("md5", "MD5 testing", "", 2, CodecId::RawVideo, CodecId::PcmS16le),
+    entry("mjpeg", "raw MJPEG video", "mjpg,mjpeg", 3, CodecId::Mjpeg, NONE),
+    entry("null", "raw null video", "", 2, CodecId::RawVideo, CodecId::PcmS16le),
+    entry("rawvideo", "raw video", "yuv,rgb", 3, CodecId::RawVideo, NONE),
+    entry("wav", "WAV / WAVE (Waveform Audio)", "wav", 3, NONE, CodecId::PcmS16le),
+    entry("yuv4mpegpipe", "YUV4MPEG pipe", "y4m", 3, CodecId::RawVideo, NONE),
+    entry("u8", "PCM unsigned 8-bit", "ub", 3, NONE, CodecId::PcmU8),
+    entry("s8", "PCM signed 8-bit", "sb", 3, NONE, CodecId::PcmS8),
+    entry("s16le", "PCM signed 16-bit little-endian", "sw", 3, NONE, CodecId::PcmS16le),
+    entry("s16be", "PCM signed 16-bit big-endian", "", 3, NONE, CodecId::PcmS16be),
+    entry("s24le", "PCM signed 24-bit little-endian", "", 3, NONE, CodecId::PcmS24le),
+    entry("s24be", "PCM signed 24-bit big-endian", "", 3, NONE, CodecId::PcmS24be),
+    entry("s32le", "PCM signed 32-bit little-endian", "", 3, NONE, CodecId::PcmS32le),
+    entry("s32be", "PCM signed 32-bit big-endian", "", 3, NONE, CodecId::PcmS32be),
+    entry("f32le", "PCM 32-bit floating-point little-endian", "", 3, NONE, CodecId::PcmF32le),
+    entry("f32be", "PCM 32-bit floating-point big-endian", "", 3, NONE, CodecId::PcmF32be),
+    entry("f64le", "PCM 64-bit floating-point little-endian", "", 3, NONE, CodecId::PcmF64le),
+    entry("f64be", "PCM 64-bit floating-point big-endian", "", 3, NONE, CodecId::PcmF64be),
+    entry("alaw", "PCM A-law", "al", 3, NONE, CodecId::PcmAlaw),
+    entry("mulaw", "PCM mu-law", "ul", 3, NONE, CodecId::PcmMulaw),
+    entry("adts", "ADTS AAC (Advanced Audio Coding)", "aac,adts", 3, NONE, CodecId::Aac),
+    entry("mp3", "MP3 (MPEG audio layer 3)", "mp3", 3, NONE, CodecId::Mp3),
+    entry("matroska", "Matroska / WebM", "mkv,mka,webm", 3, CodecId::H264, CodecId::Aac),
+    entry("mp4", "MP4 / QuickTime", "mp4,m4a,m4v,mov", 3, CodecId::H264, CodecId::Aac),
+    entry("mpegts", "MPEG-TS (MPEG-2 Transport Stream)", "ts,m2t,m2ts,mts", 3, CodecId::H264, CodecId::Aac),
+];
+
+pub fn find_format(name: &str) -> Option<&'static FormatEntry> {
+    let wanted = match name {
+        "ismv" | "mov" | "ipod" | "m4a" | "3gp" => "mp4",
+        "webm" => "matroska",
+        "aac" => "adts",
+        "yuv4mpeg" => "yuv4mpegpipe",
+        other => other,
+    };
+    for f in FORMATS.iter() {
+        if f.name == wanted {
+            return Some(f);
+        }
+    }
+    None
+}
+
+fn extension(url: &str) -> String {
+    match url.rfind('.') {
+        Some(at) => url[at + 1..].to_ascii_lowercase(),
+        None => String::new(),
+    }
+}
+
+/// Chooses a format by the name's extension.
+pub fn guess_format(url: &str) -> Option<&'static FormatEntry> {
+    let ext = extension(url);
+    if ext.is_empty() {
+        return None;
+    }
+    for f in FORMATS.iter() {
+        for e in f.extensions.split(',') {
+            if e == ext.as_str() {
+                return Some(f);
+            }
+        }
+    }
+    None
+}
+
+fn raw_pcm(name: &str) -> Option<&'static FormatEntry> {
+    match find_format(name) {
+        Some(f) if f.audio.is_pcm() && f.video == NONE && f.name != "wav" && f.name != "aiff" && f.name != "au" => Some(f),
+        _ => None,
+    }
+}
+
+fn probe(b: &[u8], url: &str) -> Option<&'static str> {
+    if b.len() >= 12 && (b.starts_with(b"RIFF") || b.starts_with(b"RF64")) {
+        if &b[8..12] == b"WAVE" {
+            return Some("wav");
+        }
+        if &b[8..12] == b"AVI " {
+            return Some("avi");
+        }
+    }
+    if b.len() >= 12 && b.starts_with(b"FORM") && (&b[8..12] == b"AIFF" || &b[8..12] == b"AIFC") {
+        return Some("aiff");
+    }
+    if b.starts_with(b".snd") {
+        return Some("au");
+    }
+    if b.starts_with(b"fLaC") {
+        return Some("flac");
+    }
+    if b.starts_with(b"GIF8") {
+        return Some("gif");
+    }
+    if b.starts_with(b"YUV4MPEG2") {
+        return Some("yuv4mpegpipe");
+    }
+    if b.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) {
+        return Some("matroska");
+    }
+    if b.len() >= 12 {
+        match &b[4..8] {
+            b"ftyp" | b"moov" | b"mdat" | b"wide" | b"free" | b"skip" => return Some("mp4"),
+            _ => {}
+        }
+    }
+    if image2::sniff(b) != NONE {
+        let ext = extension(url);
+        return Some(if ext == "mjpeg" || ext == "mjpg" { "mjpeg" } else { "image2" });
+    }
+    if b.len() > 188 * 3 && b[0] == 0x47 && b[188] == 0x47 && b[376] == 0x47 {
+        return Some("mpegts");
+    }
+    if b.starts_with(b"ID3") {
+        let n = (b[6] as usize) << 21 | (b[7] as usize) << 14 | (b[8] as usize) << 7 | b[9] as usize;
+        if n + 14 <= b.len() && &b[n + 10..n + 14] == b"fLaC" {
+            return Some("flac");
+        }
+        if n + 12 <= b.len() && b[n + 10] == 0xff && b[n + 11] & 0xf6 == 0xf0 {
+            return Some("adts");
+        }
+        return Some("mp3");
+    }
+    if b.len() > 7 && b[0] == 0xff && b[1] & 0xf6 == 0xf0 {
+        return Some("adts");
+    }
+    if b.len() > 4 && b[0] == 0xff && b[1] & 0xe6 == 0xe2 {
+        return Some("mp3");
+    }
+    if b.len() > 5 && b[0] == 0 && b[1] == 0 && (b[2] == 1 || b[2] == 0 && b[3] == 1) {
+        let kind = if b[2] == 1 { b[3] } else { b[4] } & 31;
+        if kind == 7 || kind == 9 || kind == 6 {
+            return Some("h264");
+        }
+    }
+    None
+}
+
+fn number(options: &Dict, key: &str, default: f64) -> Result<f64> {
+    match options.get(key) {
+        Some(v) => parse_number(v),
+        None => Ok(default),
+    }
+}
+
+fn rate_option(options: &Dict) -> Result<Option<Rational>> {
+    match options.get("framerate") {
+        Some(v) => match Rational::parse(v) {
+            Some(r) if r.is_valid() => Ok(Some(r)),
+            _ => fail(format!("invalid frame rate '{}'", v)),
+        },
+        None => Ok(None),
+    }
+}
+
+/// Opens an input. `format` is the name after `-f`.
+pub fn open_input(url: &str, format: Option<&str>, options: &Dict) -> Result<Box<dyn Demuxer>> {
+    let piped = avutil::io::is_stdin(url);
+    let is_file = piped || std::path::Path::new(if url.starts_with("file:") { &url[5..] } else { url }).is_file();
+    let series = !is_file && image2::codec_for(url) != NONE;
+    if format == Some("image2") || format.is_none() && (series || options.get("loop") == Some("1")) {
+        if !piped && (format.is_some() || series || image2::codec_for(url) != NONE) {
+            return Ok(Box::new(ImageDemuxer::open(url, options)?));
+        }
+    }
+    let mut source = Source::open(url)?;
+    let name = match format {
+        Some(f) => match find_format(f) {
+            Some(e) if e.reads => e.name,
+            _ => return fail(format!("unknown input format '{}'", f)),
+        },
+        None => {
+            let head = source.peek(1 << 16)?;
+            match probe(&head, url) {
+                Some(n) => n,
+                None => match guess_format(url) {
+                    Some(e) if e.reads => e.name,
+                    _ => return fail(format!("{}: the format isn't known", url)),
+                },
+            }
+        }
+    };
+    open_named(source, name, options)
+}
+
+fn open_named(mut source: Source, name: &'static str, options: &Dict) -> Result<Box<dyn Demuxer>> {
+    if let Some(f) = raw_pcm(name) {
+        let rate = number(options, "sample_rate", 44100.0)? as u32;
+        let channels = number(options, "channels", 1.0)? as usize;
+        return Ok(Box::new(PcmDemuxer::raw(source, f.name, f.audio, rate, channels)?));
+    }
+    Ok(match name {
+        "wav" => Box::new(WavDemuxer::new(source)?),
+        "avi" => Box::new(AviDemuxer::new(source)?),
+        "aiff" => Box::new(PcmDemuxer::aiff(source)?),
+        "au" => Box::new(PcmDemuxer::au(source)?),
+        "flac" => Box::new(FlacDemuxer::new(source)?),
+        "gif" => Box::new(GifDemuxer::new(source)?),
+        "yuv4mpegpipe" => Box::new(Y4mDemuxer::new(source)?),
+        "h264" => Box::new(ListDemuxer::h264(source, rate_option(options)?)?),
+        "mjpeg" => Box::new(ListDemuxer::pictures(source, CodecId::Mjpeg, rate_option(options)?)?),
+        "image2" => {
+            let b = source.read_all()?;
+            Box::new(ImageDemuxer::from_bytes(b, options)?)
+        }
+        "image2pipe" => {
+            let codec = image2::sniff(&source.peek(64)?);
+            if codec == CodecId::Mjpeg || codec == CodecId::Png {
+                Box::new(ListDemuxer::pictures(source, codec, rate_option(options)?)?)
+            } else {
+                let b = source.read_all()?;
+                Box::new(ImageDemuxer::from_bytes(b, options)?)
+            }
+        }
+        "rawvideo" => {
+            let (w, h) = match options.get("video_size") {
+                Some(v) => parse_size(v)?,
+                None => (0, 0),
+            };
+            let fmt = match options.get("pixel_format") {
+                Some(v) => match PixFmt::parse(v) {
+                    Some(f) => f,
+                    None => return fail(format!("unknown pixel format '{}'", v)),
+                },
+                None => PixFmt::Yuv420p,
+            };
+            let rate = match rate_option(options)? {
+                Some(r) => r,
+                None => Rational::new(25, 1),
+            };
+            Box::new(RawVideoDemuxer::new(source, w, h, fmt, rate)?)
+        }
+        other => return fail(format!("the format {} can't be read", other)),
+    })
+}
+
+/// Opens an output in the format with this name.
+pub fn open_output(url: &str, name: &str, options: &Dict) -> Result<Box<dyn Muxer>> {
+    let f = match find_format(name) {
+        Some(f) if f.writes => f,
+        _ => return fail(format!("unknown output format '{}'", name)),
+    };
+    let exact = options.get("bitexact").is_some();
+    match f.name {
+        "image2" => return Ok(Box::new(ImageMuxer::new(url, options)?)),
+        "null" => return Ok(Box::new(HashMuxer::new(HashKind::Null, None, exact))),
+        _ => {}
+    }
+    let sink = Sink::create(url)?;
+    if raw_pcm(f.name).is_some() {
+        return Ok(Box::new(RawMuxer::new(sink)));
+    }
+    Ok(match f.name {
+        "md5" => Box::new(HashMuxer::new(HashKind::Md5, Some(sink), exact)),
+        "crc" => Box::new(HashMuxer::new(HashKind::Crc, Some(sink), exact)),
+        "framemd5" => Box::new(HashMuxer::new(HashKind::FrameMd5, Some(sink), exact)),
+        "framecrc" => Box::new(HashMuxer::new(HashKind::FrameCrc, Some(sink), exact)),
+        "wav" => Box::new(WavMuxer::new(sink)),
+        "avi" => Box::new(AviMuxer::new(sink)),
+        "aiff" => Box::new(PcmMuxer::aiff(sink)),
+        "au" => Box::new(PcmMuxer::au(sink)),
+        "flac" => Box::new(FlacMuxer::new(sink)),
+        "gif" => Box::new(GifMuxer::new(sink, options)?),
+        "yuv4mpegpipe" => Box::new(Y4mMuxer::new(sink)),
+        "h264" | "mjpeg" | "rawvideo" | "image2pipe" => Box::new(RawMuxer::new(sink)),
+        other => return Err(Error::new(&format!("the format {} can't be written", other))),
+    })
+}
+
+/// Whether a format keeps codec headers apart from the packets.
+pub fn wants_global_header(name: &str) -> bool {
+    match find_format(name) {
+        Some(f) => f.name == "mp4" || f.name == "matroska",
+        None => false,
+    }
+}

@@ -1,0 +1,411 @@
+//! PNG images.
+
+use crate::codec::{Decoder, Encoder, EncoderConfig};
+use crate::deflate;
+use avutil::bytes::{be32, ByteReader};
+use avutil::checksum::Crc32;
+use avutil::error::{err, fail, Result};
+use avutil::frame::{Frame, Packet, PictureType, Plane, VideoFrame};
+use avutil::pixfmt::PixFmt;
+use avutil::rational::Rational;
+use avutil::stream::{CodecId, StreamInfo};
+
+pub const SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 13, 10, 26, 10];
+
+fn paeth(a: u8, b: u8, c: u8) -> u8 {
+    let p = a as i32 + b as i32 - c as i32;
+    let pa = (p - a as i32).abs();
+    let pb = (p - b as i32).abs();
+    let pc = (p - c as i32).abs();
+    if pa <= pb && pa <= pc {
+        a
+    } else if pb <= pc {
+        b
+    } else {
+        c
+    }
+}
+
+/// Undoes a row's filter in place.
+fn unfilter(kind: u8, row: &mut [u8], above: &[u8], step: usize) -> Result<()> {
+    let n = row.len();
+    match kind {
+        0 => {}
+        1 => {
+            for i in step..n {
+                row[i] = row[i].wrapping_add(row[i - step]);
+            }
+        }
+        2 => {
+            for i in 0..n {
+                row[i] = row[i].wrapping_add(above[i]);
+            }
+        }
+        3 => {
+            for i in 0..n {
+                let left = if i >= step { row[i - step] as u32 } else { 0 };
+                row[i] = row[i].wrapping_add(((left + above[i] as u32) / 2) as u8);
+            }
+        }
+        4 => {
+            for i in 0..n {
+                let (a, c) = if i >= step { (row[i - step], above[i - step]) } else { (0, 0) };
+                row[i] = row[i].wrapping_add(paeth(a, above[i], c));
+            }
+        }
+        _ => return err("png: unknown filter"),
+    }
+    Ok(())
+}
+
+pub struct Header {
+    pub width: usize,
+    pub height: usize,
+    pub depth: usize,
+    pub color: u8,
+    pub interlaced: bool,
+}
+
+impl Header {
+    pub fn fmt(&self) -> PixFmt {
+        match self.color {
+            0 => PixFmt::Gray8,
+            2 => PixFmt::Rgb24,
+            3 => PixFmt::Pal8,
+            4 => PixFmt::Ya8,
+            _ => PixFmt::Rgba,
+        }
+    }
+
+    fn channels(&self) -> usize {
+        match self.color {
+            0 | 3 => 1,
+            4 => 2,
+            2 => 3,
+            _ => 4,
+        }
+    }
+}
+
+pub fn read_header(b: &[u8]) -> Result<Header> {
+    if b.len() < 33 || b[..8] != SIGNATURE || &b[12..16] != b"IHDR" {
+        return err("not a PNG image");
+    }
+    let h = Header {
+        width: be32(b, 16) as usize,
+        height: be32(b, 20) as usize,
+        depth: b[24] as usize,
+        color: b[25],
+        interlaced: b[28] == 1,
+    };
+    let ok = match h.color {
+        0 => h.depth == 1 || h.depth == 2 || h.depth == 4 || h.depth == 8 || h.depth == 16,
+        3 => h.depth == 1 || h.depth == 2 || h.depth == 4 || h.depth == 8,
+        2 | 4 | 6 => h.depth == 8 || h.depth == 16,
+        _ => false,
+    };
+    if !ok || h.width == 0 || h.height == 0 || h.width > 65535 || h.height > 65535 {
+        return err("png: unsupported header");
+    }
+    Ok(h)
+}
+
+pub fn decode(b: &[u8]) -> Result<VideoFrame> {
+    let h = read_header(b)?;
+    let mut r = ByteReader::new(b);
+    r.skip(8)?;
+    let mut packed: Vec<u8> = Vec::new();
+    let mut palette: Vec<u32> = Vec::new();
+    let mut sar = Rational::new(0, 1);
+    let mut key: Option<[u32; 3]> = None;
+    while r.left() >= 12 {
+        let n = r.be32()? as usize;
+        let tag = r.take(4)?;
+        let body = r.take(n)?;
+        r.skip(4)?;
+        if tag == b"IDAT" {
+            packed.extend_from_slice(body);
+        } else if tag == b"PLTE" {
+            for c in body.chunks(3) {
+                if c.len() == 3 {
+                    palette.push(0xff00_0000 | (c[0] as u32) << 16 | (c[1] as u32) << 8 | c[2] as u32);
+                }
+            }
+        } else if tag == b"tRNS" {
+            if h.color == 3 {
+                for i in 0..body.len() {
+                    if i < palette.len() {
+                        palette[i] = palette[i] & 0xff_ffff | (body[i] as u32) << 24;
+                    }
+                }
+            } else if h.color == 0 && n >= 2 {
+                let v = (body[0] as u32) << 8 | body[1] as u32;
+                key = Some([v, v, v]);
+            } else if h.color == 2 && n >= 6 {
+                let v = |i: usize| (body[2 * i] as u32) << 8 | body[2 * i + 1] as u32;
+                key = Some([v(0), v(1), v(2)]);
+            }
+        } else if tag == b"pHYs" && n >= 9 {
+            sar = Rational::new(be32(body, 4) as i64, be32(body, 0) as i64);
+            if !sar.is_valid() {
+                sar = Rational::new(0, 1);
+            }
+            sar = sar.reduced();
+        } else if tag == b"IEND" {
+            break;
+        }
+    }
+    let ch = h.channels();
+    let bits = ch * h.depth;
+    let step = if bits < 8 { 1 } else { bits / 8 };
+    let bound = (h.width * bits / 8 + 2) * (h.height + 8) * 2 + 1024;
+    let raw = deflate::zlib_decompress(&packed, bound)?;
+
+    let bytes = ch;
+    let mut pixels = vec![0u8; h.width * h.height * bytes];
+    let mut keep: Vec<u8> = Vec::new();
+    if key.is_some() {
+        keep = vec![255u8; h.width * h.height];
+    }
+    let passes: Vec<(usize, usize, usize, usize)> = if h.interlaced {
+        vec![(0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2)]
+    } else {
+        vec![(0, 0, 1, 1)]
+    };
+    let scale = if h.color == 0 && h.depth < 8 { 255 / ((1u32 << h.depth) - 1) } else { 1 };
+    let mut at = 0;
+    for (x0, y0, dx, dy) in passes {
+        if x0 >= h.width || y0 >= h.height {
+            continue;
+        }
+        let pw = (h.width - x0 + dx - 1) / dx;
+        let ph = (h.height - y0 + dy - 1) / dy;
+        let rb = (pw * bits + 7) / 8;
+        let mut above = vec![0u8; rb];
+        for y in 0..ph {
+            if at + 1 + rb > raw.len() {
+                return err("png: too few rows");
+            }
+            let mut row = raw[at + 1..at + 1 + rb].to_vec();
+            unfilter(raw[at], &mut row, &above, step)?;
+            at += 1 + rb;
+            let line = (y0 + y * dy) * h.width;
+            if h.depth == 8 && dx == 1 && key.is_none() {
+                let to = line * bytes;
+                pixels[to..to + rb].copy_from_slice(&row);
+            } else {
+                for x in 0..pw {
+                    let to = line + x0 + x * dx;
+                    let mut full = [0u32; 4];
+                    for c in 0..ch {
+                        let v = match h.depth {
+                            8 => row[x * ch + c] as u32,
+                            16 => (row[2 * (x * ch + c)] as u32) << 8 | row[2 * (x * ch + c) + 1] as u32,
+                            d => {
+                                let bit = x * d;
+                                row[bit / 8] as u32 >> (8 - d - bit % 8) & ((1 << d) - 1)
+                            }
+                        };
+                        full[c] = v;
+                        pixels[to * bytes + c] = if h.depth == 16 { (v >> 8) as u8 } else { (v * scale) as u8 };
+                    }
+                    if let Some(k) = key {
+                        if full[0] == k[0] && (ch < 3 || (full[1] == k[1] && full[2] == k[2])) {
+                            keep[to] = 0;
+                        }
+                    }
+                }
+            }
+            above = row;
+        }
+    }
+
+    let mut fmt = h.fmt();
+    if key.is_some() {
+        // A transparent color becomes an alpha channel.
+        let mut wide = Vec::with_capacity(h.width * h.height * (bytes + 1));
+        for i in 0..h.width * h.height {
+            wide.extend_from_slice(&pixels[i * bytes..i * bytes + bytes]);
+            wide.push(keep[i]);
+        }
+        pixels = wide;
+        fmt = if ch == 1 { PixFmt::Ya8 } else { PixFmt::Rgba };
+    }
+    let mut f = VideoFrame::new(1, 1, PixFmt::Gray8);
+    f.width = h.width;
+    f.height = h.height;
+    f.fmt = fmt;
+    let rb = h.width * fmt.pixel_bytes();
+    f.planes = vec![Plane { bytes: pixels, stride: rb, width: rb, height: h.height }];
+    if fmt == PixFmt::Pal8 {
+        while palette.len() < 256 {
+            palette.push(0xff00_0000);
+        }
+        f.palette = palette;
+    }
+    f.sar = sar;
+    f.key = true;
+    f.kind = PictureType::I;
+    Ok(f)
+}
+
+fn chunk(o: &mut Vec<u8>, crc: &Crc32, tag: &[u8; 4], body: &[u8]) {
+    o.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    let at = o.len();
+    o.extend_from_slice(tag);
+    o.extend_from_slice(body);
+    let sum = crc.of(&o[at..]);
+    o.extend_from_slice(&sum.to_be_bytes());
+}
+
+/// Filters a row all five ways, and keeps the one whose bytes stay smallest.
+fn best_filter(row: &[u8], above: &[u8], step: usize, out: &mut Vec<u8>, tries: &mut [Vec<u8>]) {
+    let n = row.len();
+    let mut best = 0;
+    let mut least = u64::MAX;
+    for kind in 0..5 {
+        let t = &mut tries[kind];
+        t.clear();
+        let mut sum = 0u64;
+        for i in 0..n {
+            let a = if i >= step { row[i - step] } else { 0 };
+            let b = above[i];
+            let c = if i >= step { above[i - step] } else { 0 };
+            let guess = match kind {
+                0 => 0,
+                1 => a,
+                2 => b,
+                3 => ((a as u32 + b as u32) / 2) as u8,
+                _ => paeth(a, b, c),
+            };
+            let v = row[i].wrapping_sub(guess);
+            sum += if v < 128 { v as u64 } else { 256 - v as u64 };
+            t.push(v);
+        }
+        if sum < least {
+            least = sum;
+            best = kind;
+        }
+    }
+    out.push(best as u8);
+    out.extend_from_slice(&tries[best]);
+}
+
+pub fn encode(f: &VideoFrame, level: u32) -> Result<Vec<u8>> {
+    let (color, depth, step) = match f.fmt {
+        PixFmt::Gray8 => (0u8, 8u8, 1),
+        PixFmt::Monob => (0, 1, 1),
+        PixFmt::Rgb24 => (2, 8, 3),
+        PixFmt::Pal8 => (3, 8, 1),
+        PixFmt::Ya8 => (4, 8, 2),
+        PixFmt::Rgba => (6, 8, 4),
+        other => return fail(format!("png can't hold {}", other.name())),
+    };
+    let crc = Crc32::new();
+    let mut o = SIGNATURE.to_vec();
+    let mut head = Vec::new();
+    head.extend_from_slice(&(f.width as u32).to_be_bytes());
+    head.extend_from_slice(&(f.height as u32).to_be_bytes());
+    head.extend_from_slice(&[depth, color, 0, 0, 0]);
+    chunk(&mut o, &crc, b"IHDR", &head);
+    if f.sar.is_valid() && f.sar.num != f.sar.den {
+        let mut p = Vec::new();
+        p.extend_from_slice(&(f.sar.den as u32).to_be_bytes());
+        p.extend_from_slice(&(f.sar.num as u32).to_be_bytes());
+        p.push(0);
+        chunk(&mut o, &crc, b"pHYs", &p);
+    }
+    if f.fmt == PixFmt::Pal8 {
+        let mut colors = Vec::new();
+        let mut alphas = Vec::new();
+        let mut clear = false;
+        for i in 0..256 {
+            let c = if i < f.palette.len() { f.palette[i] } else { 0xff00_0000 };
+            colors.extend_from_slice(&[(c >> 16 & 255) as u8, (c >> 8 & 255) as u8, (c & 255) as u8]);
+            alphas.push((c >> 24) as u8);
+            clear |= c >> 24 != 255;
+        }
+        chunk(&mut o, &crc, b"PLTE", &colors);
+        if clear {
+            chunk(&mut o, &crc, b"tRNS", &alphas);
+        }
+    }
+    let p = &f.planes[0];
+    let mut raw = Vec::with_capacity((p.width + 1) * p.height);
+    let blank = vec![0u8; p.width];
+    let mut tries: Vec<Vec<u8>> = vec![Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    for y in 0..p.height {
+        let row = p.row(y);
+        if f.fmt == PixFmt::Pal8 || depth < 8 {
+            raw.push(0);
+            raw.extend_from_slice(row);
+        } else {
+            let above = if y > 0 { p.row(y - 1) } else { &blank[..] };
+            best_filter(row, above, step, &mut raw, &mut tries);
+        }
+    }
+    let packed = deflate::zlib_compress(&raw, level);
+    for part in packed.chunks(1 << 20) {
+        chunk(&mut o, &crc, b"IDAT", part);
+    }
+    chunk(&mut o, &crc, b"IEND", &[]);
+    Ok(o)
+}
+
+pub struct PngDecoder {}
+
+impl Decoder for PngDecoder {
+    fn decode(&mut self, packet: &Packet, out: &mut Vec<Frame>) -> Result<()> {
+        let mut f = decode(&packet.bytes)?;
+        f.pts = packet.pts;
+        f.duration = packet.duration;
+        out.push(Frame::Video(f));
+        Ok(())
+    }
+
+    fn flush(&mut self, _out: &mut Vec<Frame>) -> Result<()> {
+        Ok(())
+    }
+}
+
+pub struct PngEncoder {
+    info: StreamInfo,
+    level: u32,
+}
+
+impl PngEncoder {
+    pub fn new(config: &EncoderConfig) -> Result<PngEncoder> {
+        let mut info = config.input.clone();
+        info.codec = CodecId::Png;
+        info.extradata.clear();
+        let mut level = 6;
+        if let Some(v) = config.options.get("compression_level") {
+            level = match v.parse::<u32>() {
+                Ok(n) if n <= 9 => n,
+                _ => return fail(format!("invalid compression level '{}'", v)),
+            };
+        }
+        Ok(PngEncoder { info, level })
+    }
+}
+
+impl Encoder for PngEncoder {
+    fn info(&self) -> StreamInfo {
+        self.info.clone()
+    }
+
+    fn encode(&mut self, frame: &Frame, out: &mut Vec<Packet>) -> Result<()> {
+        if let Frame::Video(v) = frame {
+            let mut p = Packet::new(encode(v, self.level)?);
+            p.pts = v.pts;
+            p.dts = v.pts;
+            p.duration = v.duration;
+            out.push(p);
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self, _out: &mut Vec<Packet>) -> Result<()> {
+        Ok(())
+    }
+}

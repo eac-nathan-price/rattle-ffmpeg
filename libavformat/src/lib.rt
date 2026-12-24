@@ -1,0 +1,17 @@
+//! Containers: how coded streams are kept in files.
+
+#![dialect(Rust)]
+
+pub mod avi;
+pub mod flacfile;
+pub mod format;
+pub mod giffile;
+pub mod hash;
+pub mod image2;
+pub mod index;
+pub mod pcmfile;
+pub mod rawfile;
+pub mod registry;
+pub mod riff;
+pub mod wav;
+pub mod y4m;

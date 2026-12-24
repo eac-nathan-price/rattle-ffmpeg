@@ -1,0 +1,344 @@
+//! Readers and writers of bits, in both orders.
+
+use crate::error::{err, Result};
+
+/// Reads bits from the most significant end. Past the end it gives zeros, and `overread` says so.
+#[derive(Clone)]
+pub struct BitReader<'a> {
+    pub bytes: &'a [u8],
+    pub pos: usize,
+}
+
+impl<'a> BitReader<'a> {
+    pub fn new(bytes: &'a [u8]) -> BitReader<'a> {
+        BitReader { bytes, pos: 0 }
+    }
+
+    #[inline]
+    fn window(&self) -> u64 {
+        let at = self.pos >> 3;
+        let s = self.bytes;
+        if at + 8 <= s.len() {
+            return u64::from_be_bytes([
+                s[at],
+                s[at + 1],
+                s[at + 2],
+                s[at + 3],
+                s[at + 4],
+                s[at + 5],
+                s[at + 6],
+                s[at + 7],
+            ]);
+        }
+        let mut v = 0u64;
+        let mut i = 0;
+        while i < 8 {
+            v <<= 8;
+            if at + i < s.len() {
+                v |= s[at + i] as u64;
+            }
+            i += 1;
+        }
+        v
+    }
+
+    /// Looks at the next `n` bits, for `n` of 0 to 32.
+    #[inline]
+    pub fn peek(&self, n: u32) -> u32 {
+        if n == 0 {
+            return 0;
+        }
+        ((self.window() << (self.pos & 7)) >> (64 - n)) as u32
+    }
+
+    #[inline]
+    pub fn skip(&mut self, n: usize) {
+        self.pos += n;
+    }
+
+    #[inline]
+    pub fn get(&mut self, n: u32) -> u32 {
+        let v = self.peek(n);
+        self.pos += n as usize;
+        v
+    }
+
+    #[inline]
+    pub fn bit(&mut self) -> u32 {
+        let at = self.pos >> 3;
+        let v = if at < self.bytes.len() { (self.bytes[at] >> (7 - (self.pos & 7))) & 1 } else { 0 };
+        self.pos += 1;
+        v as u32
+    }
+
+    #[inline]
+    pub fn flag(&mut self) -> bool {
+        self.bit() != 0
+    }
+
+    pub fn get64(&mut self, n: u32) -> u64 {
+        if n <= 32 {
+            return self.get(n) as u64;
+        }
+        let high = self.get(n - 32) as u64;
+        (high << 32) | self.get(32) as u64
+    }
+
+    /// A two's complement number of `n` bits.
+    pub fn signed(&mut self, n: u32) -> i32 {
+        if n == 0 {
+            return 0;
+        }
+        let v = self.get(n);
+        sign_extend(v, n)
+    }
+
+    /// Exp-Golomb, `ue(v)`.
+    #[inline]
+    pub fn ue(&mut self) -> u32 {
+        let w = self.peek(32);
+        let zeros = w.leading_zeros();
+        if zeros >= 16 {
+            if zeros >= 32 {
+                self.pos += 32;
+                return u32::MAX;
+            }
+            self.pos += zeros as usize;
+            let v = self.get(zeros + 1);
+            return v.wrapping_sub(1);
+        }
+        let len = 2 * zeros + 1;
+        self.pos += len as usize;
+        (w >> (32 - len)) - 1
+    }
+
+    /// Signed Exp-Golomb, `se(v)`.
+    #[inline]
+    pub fn se(&mut self) -> i32 {
+        let k = self.ue();
+        let half = (k >> 1) as i32;
+        if k & 1 == 1 {
+            half.wrapping_add(1)
+        } else {
+            -half
+        }
+    }
+
+    /// Counts zeros up to the next one, and takes that one too.
+    pub fn unary(&mut self) -> Result<u32> {
+        let mut n = 0u32;
+        loop {
+            let w = self.peek(32);
+            if w == 0 {
+                n += 32;
+                self.pos += 32;
+                if self.overread() {
+                    return err("unary code runs past the end");
+                }
+                continue;
+            }
+            let z = w.leading_zeros();
+            self.pos += z as usize + 1;
+            return Ok(n + z);
+        }
+    }
+
+    pub fn align(&mut self) {
+        self.pos = (self.pos + 7) & !7;
+    }
+
+    pub fn is_aligned(&self) -> bool {
+        self.pos & 7 == 0
+    }
+
+    pub fn left(&self) -> usize {
+        let total = self.bytes.len() * 8;
+        if self.pos >= total {
+            0
+        } else {
+            total - self.pos
+        }
+    }
+
+    pub fn overread(&self) -> bool {
+        self.pos > self.bytes.len() * 8
+    }
+}
+
+#[inline]
+pub fn sign_extend(v: u32, n: u32) -> i32 {
+    let shift = 32 - n;
+    ((v << shift) as i32) >> shift
+}
+
+/// Reads bits from the least significant end, as Deflate and GIF do.
+pub struct LsbReader<'a> {
+    pub bytes: &'a [u8],
+    pub pos: usize,
+}
+
+impl<'a> LsbReader<'a> {
+    pub fn new(bytes: &'a [u8]) -> LsbReader<'a> {
+        LsbReader { bytes, pos: 0 }
+    }
+
+    #[inline]
+    pub fn peek(&self, n: u32) -> u32 {
+        let at = self.pos >> 3;
+        let s = self.bytes;
+        let mut v = 0u64;
+        if at + 8 <= s.len() {
+            v = u64::from_le_bytes([
+                s[at],
+                s[at + 1],
+                s[at + 2],
+                s[at + 3],
+                s[at + 4],
+                s[at + 5],
+                s[at + 6],
+                s[at + 7],
+            ]);
+        } else {
+            let mut i = 0;
+            while at + i < s.len() {
+                v |= (s[at + i] as u64) << (8 * i);
+                i += 1;
+            }
+        }
+        ((v >> (self.pos & 7)) & ((1u64 << n) - 1)) as u32
+    }
+
+    #[inline]
+    pub fn get(&mut self, n: u32) -> u32 {
+        let v = self.peek(n);
+        self.pos += n as usize;
+        v
+    }
+
+    pub fn align(&mut self) {
+        self.pos = (self.pos + 7) & !7;
+    }
+
+    pub fn overread(&self) -> bool {
+        self.pos > self.bytes.len() * 8
+    }
+}
+
+/// Writes bits from the most significant end.
+pub struct BitWriter {
+    pub out: Vec<u8>,
+    acc: u64,
+    count: u32,
+}
+
+impl BitWriter {
+    pub fn new() -> BitWriter {
+        BitWriter { out: Vec::new(), acc: 0, count: 0 }
+    }
+
+    #[inline]
+    pub fn put(&mut self, n: u32, v: u32) {
+        if n == 0 {
+            return;
+        }
+        let mask = (1u64 << n) - 1;
+        self.acc = (self.acc << n) | (v as u64 & mask);
+        self.count += n;
+        while self.count >= 8 {
+            self.count -= 8;
+            self.out.push(((self.acc >> self.count) & 0xff) as u8);
+        }
+        self.acc &= (1u64 << self.count) - 1;
+    }
+
+    #[inline]
+    pub fn bit(&mut self, v: bool) {
+        self.put(1, v as u32);
+    }
+
+    pub fn put64(&mut self, n: u32, v: u64) {
+        if n > 32 {
+            self.put(n - 32, (v >> 32) as u32);
+            self.put(32, (v & 0xffff_ffff) as u32);
+        } else {
+            self.put(n, (v & 0xffff_ffff) as u32);
+        }
+    }
+
+    pub fn ue(&mut self, v: u32) {
+        let x = v as u64 + 1;
+        let len = 64 - x.leading_zeros();
+        if len > 1 {
+            self.put(len - 1, 0);
+        }
+        self.put64(len, x);
+    }
+
+    pub fn se(&mut self, v: i32) {
+        let k = if v > 0 { 2 * v as u32 - 1 } else { 2 * v.unsigned_abs() };
+        self.ue(k);
+    }
+
+    pub fn bit_count(&self) -> usize {
+        self.out.len() * 8 + self.count as usize
+    }
+
+    pub fn is_aligned(&self) -> bool {
+        self.count == 0
+    }
+
+    pub fn align_zero(&mut self) {
+        if self.count > 0 {
+            let n = 8 - self.count;
+            self.put(n, 0);
+        }
+    }
+
+    /// Ends an H.264 payload: a one, and then zeros up to a byte.
+    pub fn trailing(&mut self) {
+        self.put(1, 1);
+        self.align_zero();
+    }
+
+    pub fn finish(mut self) -> Vec<u8> {
+        self.align_zero();
+        self.out
+    }
+}
+
+/// Writes bits from the least significant end.
+pub struct LsbWriter {
+    pub out: Vec<u8>,
+    acc: u64,
+    count: u32,
+}
+
+impl LsbWriter {
+    pub fn new() -> LsbWriter {
+        LsbWriter { out: Vec::new(), acc: 0, count: 0 }
+    }
+
+    #[inline]
+    pub fn put(&mut self, n: u32, v: u32) {
+        self.acc |= (v as u64) << self.count;
+        self.count += n;
+        while self.count >= 8 {
+            self.out.push((self.acc & 0xff) as u8);
+            self.acc >>= 8;
+            self.count -= 8;
+        }
+    }
+
+    pub fn align(&mut self) {
+        if self.count > 0 {
+            self.out.push((self.acc & 0xff) as u8);
+            self.acc = 0;
+            self.count = 0;
+        }
+    }
+
+    pub fn finish(mut self) -> Vec<u8> {
+        self.align();
+        self.out
+    }
+}

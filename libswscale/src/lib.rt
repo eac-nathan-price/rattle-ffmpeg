@@ -1,0 +1,11 @@
+//! Scaling, and conversion between pixel formats.
+
+#![dialect(Rust)]
+
+pub mod convert;
+pub mod pack;
+pub mod quantize;
+pub mod resample;
+
+pub use convert::{convert, Scaler};
+pub use resample::Kernel;

@@ -1,0 +1,341 @@
+//! What is known of a stream before any of it is decoded.
+
+use crate::color::ColorInfo;
+use crate::dict::Dict;
+use crate::pixfmt::PixFmt;
+use crate::rational::{Rational, NOPTS};
+use crate::samplefmt::SampleFmt;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaType {
+    Video,
+    Audio,
+    Subtitle,
+    Other,
+}
+
+impl MediaType {
+    pub fn name(self) -> &'static str {
+        match self {
+            MediaType::Video => "video",
+            MediaType::Audio => "audio",
+            MediaType::Subtitle => "subtitle",
+            MediaType::Other => "data",
+        }
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            MediaType::Video => "Video",
+            MediaType::Audio => "Audio",
+            MediaType::Subtitle => "Subtitle",
+            MediaType::Other => "Data",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodecId {
+    None,
+    RawVideo,
+    WrappedFrame,
+    H264,
+    Mjpeg,
+    Png,
+    Gif,
+    Bmp,
+    Ppm,
+    Pgm,
+    Pam,
+    Qoi,
+    PcmU8,
+    PcmS8,
+    PcmS16le,
+    PcmS16be,
+    PcmS24le,
+    PcmS24be,
+    PcmS32le,
+    PcmS32be,
+    PcmF32le,
+    PcmF32be,
+    PcmF64le,
+    PcmF64be,
+    PcmAlaw,
+    PcmMulaw,
+    AdpcmImaWav,
+    AdpcmMs,
+    Flac,
+    Aac,
+    Mp3,
+    Vorbis,
+    Opus,
+    Hevc,
+    Vp8,
+    Vp9,
+    Av1,
+    Mpeg4,
+    Mpeg2Video,
+    Mpeg1Video,
+    Ac3,
+    Subrip,
+    MovText,
+}
+
+pub struct CodecEntry {
+    pub id: CodecId,
+    pub name: &'static str,
+    pub long_name: &'static str,
+    pub kind: MediaType,
+}
+
+const fn entry(id: CodecId, name: &'static str, kind: MediaType, long_name: &'static str) -> CodecEntry {
+    CodecEntry { id, name, long_name, kind }
+}
+
+pub static CODECS: [CodecEntry; 42] = [
+    entry(CodecId::RawVideo, "rawvideo", MediaType::Video, "raw video"),
+    entry(CodecId::WrappedFrame, "wrapped_avframe", MediaType::Video, "frames passed as they are"),
+    entry(CodecId::H264, "h264", MediaType::Video, "H.264 / AVC / MPEG-4 AVC / MPEG-4 part 10"),
+    entry(CodecId::Mjpeg, "mjpeg", MediaType::Video, "Motion JPEG"),
+    entry(CodecId::Png, "png", MediaType::Video, "PNG (Portable Network Graphics) image"),
+    entry(CodecId::Gif, "gif", MediaType::Video, "CompuServe GIF (Graphics Interchange Format)"),
+    entry(CodecId::Bmp, "bmp", MediaType::Video, "BMP (Windows and OS/2 bitmap)"),
+    entry(CodecId::Ppm, "ppm", MediaType::Video, "PPM (Portable PixelMap) image"),
+    entry(CodecId::Pgm, "pgm", MediaType::Video, "PGM (Portable GrayMap) image"),
+    entry(CodecId::Pam, "pam", MediaType::Video, "PAM (Portable AnyMap) image"),
+    entry(CodecId::Qoi, "qoi", MediaType::Video, "QOI (Quite OK Image)"),
+    entry(CodecId::PcmU8, "pcm_u8", MediaType::Audio, "PCM unsigned 8-bit"),
+    entry(CodecId::PcmS8, "pcm_s8", MediaType::Audio, "PCM signed 8-bit"),
+    entry(CodecId::PcmS16le, "pcm_s16le", MediaType::Audio, "PCM signed 16-bit little-endian"),
+    entry(CodecId::PcmS16be, "pcm_s16be", MediaType::Audio, "PCM signed 16-bit big-endian"),
+    entry(CodecId::PcmS24le, "pcm_s24le", MediaType::Audio, "PCM signed 24-bit little-endian"),
+    entry(CodecId::PcmS24be, "pcm_s24be", MediaType::Audio, "PCM signed 24-bit big-endian"),
+    entry(CodecId::PcmS32le, "pcm_s32le", MediaType::Audio, "PCM signed 32-bit little-endian"),
+    entry(CodecId::PcmS32be, "pcm_s32be", MediaType::Audio, "PCM signed 32-bit big-endian"),
+    entry(CodecId::PcmF32le, "pcm_f32le", MediaType::Audio, "PCM 32-bit floating point little-endian"),
+    entry(CodecId::PcmF32be, "pcm_f32be", MediaType::Audio, "PCM 32-bit floating point big-endian"),
+    entry(CodecId::PcmF64le, "pcm_f64le", MediaType::Audio, "PCM 64-bit floating point little-endian"),
+    entry(CodecId::PcmF64be, "pcm_f64be", MediaType::Audio, "PCM 64-bit floating point big-endian"),
+    entry(CodecId::PcmAlaw, "pcm_alaw", MediaType::Audio, "PCM A-law / G.711 A-law"),
+    entry(CodecId::PcmMulaw, "pcm_mulaw", MediaType::Audio, "PCM mu-law / G.711 mu-law"),
+    entry(CodecId::AdpcmImaWav, "adpcm_ima_wav", MediaType::Audio, "ADPCM IMA WAV"),
+    entry(CodecId::AdpcmMs, "adpcm_ms", MediaType::Audio, "ADPCM Microsoft"),
+    entry(CodecId::Flac, "flac", MediaType::Audio, "FLAC (Free Lossless Audio Codec)"),
+    entry(CodecId::Aac, "aac", MediaType::Audio, "AAC (Advanced Audio Coding)"),
+    entry(CodecId::Mp3, "mp3", MediaType::Audio, "MP3 (MPEG audio layer 3)"),
+    entry(CodecId::Vorbis, "vorbis", MediaType::Audio, "Vorbis"),
+    entry(CodecId::Opus, "opus", MediaType::Audio, "Opus (Opus Interactive Audio Codec)"),
+    entry(CodecId::Hevc, "hevc", MediaType::Video, "H.265 / HEVC (High Efficiency Video Coding)"),
+    entry(CodecId::Vp8, "vp8", MediaType::Video, "On2 VP8"),
+    entry(CodecId::Vp9, "vp9", MediaType::Video, "Google VP9"),
+    entry(CodecId::Av1, "av1", MediaType::Video, "Alliance for Open Media AV1"),
+    entry(CodecId::Mpeg4, "mpeg4", MediaType::Video, "MPEG-4 part 2"),
+    entry(CodecId::Mpeg2Video, "mpeg2video", MediaType::Video, "MPEG-2 video"),
+    entry(CodecId::Mpeg1Video, "mpeg1video", MediaType::Video, "MPEG-1 video"),
+    entry(CodecId::Ac3, "ac3", MediaType::Audio, "ATSC A/52A (AC-3)"),
+    entry(CodecId::Subrip, "subrip", MediaType::Subtitle, "SubRip subtitle"),
+    entry(CodecId::MovText, "mov_text", MediaType::Subtitle, "MOV text"),
+];
+
+impl CodecId {
+    fn lookup(self) -> Option<&'static CodecEntry> {
+        for e in CODECS.iter() {
+            if e.id == self {
+                return Some(e);
+            }
+        }
+        None
+    }
+
+    pub fn name(self) -> &'static str {
+        match self.lookup() {
+            Some(e) => e.name,
+            None => "unknown",
+        }
+    }
+
+    pub fn long_name(self) -> &'static str {
+        match self.lookup() {
+            Some(e) => e.long_name,
+            None => "unknown codec",
+        }
+    }
+
+    pub fn kind(self) -> MediaType {
+        match self.lookup() {
+            Some(e) => e.kind,
+            None => MediaType::Other,
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<CodecId> {
+        let wanted = match name {
+            "libx264" | "avc" | "x264" => "h264",
+            "libmp3lame" => "mp3",
+            other => other,
+        };
+        for e in CODECS.iter() {
+            if e.name == wanted {
+                return Some(e.id);
+            }
+        }
+        None
+    }
+
+    pub fn is_pcm(self) -> bool {
+        match self {
+            CodecId::PcmU8
+            | CodecId::PcmS8
+            | CodecId::PcmS16le
+            | CodecId::PcmS16be
+            | CodecId::PcmS24le
+            | CodecId::PcmS24be
+            | CodecId::PcmS32le
+            | CodecId::PcmS32be
+            | CodecId::PcmF32le
+            | CodecId::PcmF32be
+            | CodecId::PcmF64le
+            | CodecId::PcmF64be
+            | CodecId::PcmAlaw
+            | CodecId::PcmMulaw => true,
+            _ => false,
+        }
+    }
+
+    /// The bits of each coded sample, for PCM.
+    pub fn pcm_bits(self) -> u32 {
+        match self {
+            CodecId::PcmU8 | CodecId::PcmS8 | CodecId::PcmAlaw | CodecId::PcmMulaw => 8,
+            CodecId::PcmS16le | CodecId::PcmS16be => 16,
+            CodecId::PcmS24le | CodecId::PcmS24be => 24,
+            CodecId::PcmS32le | CodecId::PcmS32be | CodecId::PcmF32le | CodecId::PcmF32be => 32,
+            CodecId::PcmF64le | CodecId::PcmF64be => 64,
+            _ => 0,
+        }
+    }
+}
+
+/// A stream's parameters. Fields that a stream's kind doesn't use stay at zero.
+#[derive(Debug, Clone)]
+pub struct StreamInfo {
+    pub kind: MediaType,
+    pub codec: CodecId,
+    /// The container's own name for the codec, such as `avc1`.
+    pub tag: String,
+    pub time_base: Rational,
+    pub start_time: i64,
+    pub duration: i64,
+    pub frames: i64,
+    pub bit_rate: i64,
+    pub extradata: Vec<u8>,
+    pub metadata: Dict,
+    pub is_default: bool,
+    pub profile: String,
+    pub level: i32,
+
+    pub width: usize,
+    pub height: usize,
+    pub pix_fmt: PixFmt,
+    pub sar: Rational,
+    pub frame_rate: Rational,
+    pub color: ColorInfo,
+    pub has_b_frames: u32,
+    /// Degrees that a player turns the picture by, clockwise.
+    pub rotation: i32,
+
+    pub sample_rate: u32,
+    pub channels: usize,
+    pub sample_fmt: SampleFmt,
+    pub bits_per_sample: u32,
+    pub block_align: usize,
+    pub frame_size: usize,
+    /// Samples at the start that a player leaves out.
+    pub priming: usize,
+}
+
+impl StreamInfo {
+    pub fn new(kind: MediaType, codec: CodecId) -> StreamInfo {
+        StreamInfo {
+            kind,
+            codec,
+            tag: String::new(),
+            time_base: Rational::new(1, 1000),
+            start_time: NOPTS,
+            duration: NOPTS,
+            frames: 0,
+            bit_rate: 0,
+            extradata: Vec::new(),
+            metadata: Dict::new(),
+            is_default: true,
+            profile: String::new(),
+            level: 0,
+            width: 0,
+            height: 0,
+            pix_fmt: PixFmt::None,
+            sar: Rational::new(0, 1),
+            frame_rate: Rational::new(0, 1),
+            color: ColorInfo::unknown(),
+            has_b_frames: 0,
+            rotation: 0,
+            sample_rate: 0,
+            channels: 0,
+            sample_fmt: SampleFmt::None,
+            bits_per_sample: 0,
+            block_align: 0,
+            frame_size: 0,
+            priming: 0,
+        }
+    }
+
+    pub fn video(codec: CodecId, width: usize, height: usize, rate: Rational) -> StreamInfo {
+        let mut s = StreamInfo::new(MediaType::Video, codec);
+        s.width = width;
+        s.height = height;
+        s.frame_rate = rate;
+        if rate.is_valid() {
+            s.time_base = rate.inverse();
+        }
+        s
+    }
+
+    pub fn audio(codec: CodecId, sample_rate: u32, channels: usize) -> StreamInfo {
+        let mut s = StreamInfo::new(MediaType::Audio, codec);
+        s.sample_rate = sample_rate;
+        s.channels = channels;
+        if sample_rate > 0 {
+            s.time_base = Rational::new(1, sample_rate as i64);
+        }
+        s
+    }
+}
+
+pub fn layout_name(channels: usize) -> String {
+    match channels {
+        1 => "mono".to_string(),
+        2 => "stereo".to_string(),
+        3 => "2.1".to_string(),
+        4 => "4.0".to_string(),
+        5 => "5.0".to_string(),
+        6 => "5.1".to_string(),
+        7 => "6.1".to_string(),
+        8 => "7.1".to_string(),
+        n => format!("{} channels", n),
+    }
+}
+
+pub fn parse_layout(name: &str) -> Option<usize> {
+    match name {
+        "mono" => Some(1),
+        "stereo" | "downmix" => Some(2),
+        "2.1" | "3.0" => Some(3),
+        "quad" | "4.0" => Some(4),
+        "5.0" => Some(5),
+        "5.1" => Some(6),
+        "6.1" => Some(7),
+        "7.1" => Some(8),
+        other => {
+            let digits = other.trim_end_matches('c');
+            digits.parse::<usize>().ok()
+        }
+    }
+}
