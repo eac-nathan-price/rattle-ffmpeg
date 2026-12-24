@@ -10,8 +10,9 @@ Each case is one of these:
   near    both write raw data, which must agree to a PSNR in decibels
   h264    the reference's x264 or libvpx writes a stream, and both must decode it to the same pictures
   vp8
+  vp9
 """
-import argparse, math, os, re, struct, subprocess, sys
+import argparse, math, os, re, shutil, struct, subprocess, sys
 from array import array
 
 V = "-f lavfi -i testsrc=duration=1:size=320x240:rate=25"
@@ -70,6 +71,8 @@ SETUP = [
     f"{SS} -c:a libvorbis vorbis.ogg",
     f"{SS} -c:a libvorbis -q:a 1 vorbis.mka",
     f"{V} {SS} -c:v libvpx -b:v 300k -c:a libvorbis -pix_fmt yuv420p vp8.webm",
+    f"{V} -c:v libvpx-vp9 -deadline realtime -cpu-used 8 vp9.ivf",
+    f"{V} -c:v libvpx -deadline realtime -cpu-used 8 vp8.ivf",
     f"{SS} -c:a flac flac.ogg",
     f"{SS} -c:a libopus opus.ogg",
     f"{SS} -c:a libopus -application voip -b:a 20k voice.ogg",
@@ -113,6 +116,10 @@ SAME = {
     "ogg-opus-copy": "-i opus.ogg -c copy",
     "ts-opus-copy": "-i opus.ts -c copy",
     "webm-copy": "-i vp9.webm -map 0 -c copy",
+    "ivf-copy": "-i vp9.ivf -c copy",
+    "ivf-seek": "-ss 0.5 -i vp9.ivf",
+    "vp9-resize": "-i resize.ivf -autoscale 0",
+    "vp9-resize-crop": "-i resize.ivf -vf crop=32:32",
     "ts-copy": "-i av.ts -map 0 -c copy",
     "adts-copy": "-i stereo.aac -c copy",
     "mp3-copy": "-i stereo.mp3 -c copy",
@@ -360,6 +367,7 @@ BACK = {
     "mp4-mkv-back": ("-i av.mp4 -map 0 -c copy", "mkv", "~-map 0 -c copy"),
     "mkv-mp4-back": ("-i av.mkv -map 0 -c copy", "mp4", "~-map 0 -c copy"),
     "ogg-flac-back": (PCM, "ogg", ""),
+    "ivf-copy-back": ("-i vp8.ivf -c copy", "ivf", "-c copy"),
     "webm-copy-back": ("-i vp9.webm -map 0 -c copy", "webm", "-map 0 -c copy"),
     "mkv-flac-back": (PCM + " -c:a flac", "mka", "~"),
     "mkv-pcm-back": (PCM + " -c:a pcm_s24le", "mkv", "~"),
@@ -450,7 +458,7 @@ NEAR = {
 # What ffprobe says must be the same to the letter. `%` stands for the file.
 STREAMS = "-show_format -show_streams"
 PROBE = {
-    "default": (f"{STREAMS} %", "av.mp4 av.mkv stereo.mp3 stereo.wav s24.wav ima.wav alaw.wav stereo.flac rgb1.png vorbis.ogg opus.ogg opus.mp4 opus.webm flac.ogg vp8.webm sub.srt sub.vtt sub.ass sub.mkv"),
+    "default": (f"{STREAMS} %", "av.mp4 av.mkv stereo.mp3 stereo.wav s24.wav ima.wav alaw.wav stereo.flac rgb1.png vorbis.ogg opus.ogg opus.mp4 opus.webm flac.ogg vp8.webm vp9.webm sub.srt sub.vtt sub.ass sub.mkv"),
     "json": (f"{STREAMS} -of json %", "av.mp4 stereo.wav"),
     "json-compact": (f"{STREAMS} -of json=c=1 %", "av.mkv stereo.wav"),
     "csv": (f"{STREAMS} -of csv %", "av.mp4 stereo.mp3"),
@@ -459,7 +467,7 @@ PROBE = {
     "ini": (f"{STREAMS} -of ini %", "av.mkv stereo.wav"),
     "bare": ("-show_entries format=duration -of default=nw=1:nk=1 %", "av.mp4 av.mkv av.ts stereo.mp3 both.avi stereo.wav six.m4a"),
     "some": ("-show_entries stream=index,codec_name:stream_tags=language -of csv=p=0 %", "av.mp4 stereo.wav"),
-    "packets": ("-show_entries packet=stream_index,pts,pts_time,dts,duration,size,pos -of csv %", "opus.ts av.mp4 frag.mp4 stereo.mp3 stereo.aac stereo.wav both.avi stereo.flac vp9.webm vorbis.ogg opus.ogg flac.ogg"),
+    "packets": ("-show_entries packet=stream_index,pts,pts_time,dts,duration,size,pos -of csv %", "opus.ts av.mp4 frag.mp4 stereo.mp3 stereo.aac stereo.wav both.avi stereo.flac vp9.webm vp9.ivf vp8.ivf vorbis.ogg opus.ogg flac.ogg"),
     "frames": ("-show_entries frame=media_type,key_frame,pts,pts_time,pkt_dts,duration,pkt_pos,pkt_size,pict_type,nb_samples -of csv %", "av.mp4 av.mkv both.avi mp3.mp4 vbr.mp3 stereo.wav"),
     "mixed": ("-show_entries packet=pts:frame=pts,nb_samples -of flat %", "av.mp4 stereo.wav"),
     "mixed-json": ("-show_entries packet=pts,size:frame=pts,pict_type -of json %", "both.avi stereo.wav"),
@@ -490,6 +498,8 @@ COPY = {
     "avi-mp4": ("-i both.avi", "mp4"),
     "frag-mkv": ("-i frag.mp4", "mkv"),
     "webm-mkv": ("-i vp9.webm", "mkv"),
+    "webm-ivf": ("-i vp9.webm", "ivf"),
+    "ivf-webm": ("-i vp8.ivf", "webm"),
     "ogg-ogg": ("-i vorbis.ogg", "ogg"),
     "ogg-webm": ("-i vorbis.ogg", "webm"),
     "opus-mkv": ("-i opus.ogg", "mkv"),
@@ -575,6 +585,28 @@ H264 = {
 }
 
 
+P2 = "-auto-alt-ref 1 -lag-in-frames 16 -frame-parallel 0 -cpu-used 1"
+VP9 = {
+    "plain": f"{P420} -b:v 200k -cpu-used 4",
+    "slow": f"{P420} -b:v 80k -cpu-used 0",
+    "realtime": f"{P420} -b:v 200k -deadline realtime -cpu-used 8 -g 7",
+    "two-pass": f"{P420} -b:v 100k {P2}",
+    "two-pass-422": f"-pix_fmt yuv422p -b:v 100k {P2}",
+    "two-pass-440": f"-pix_fmt yuv440p -b:v 100k {P2}",
+    "two-pass-444": f"-pix_fmt yuv444p -b:v 100k {P2}",
+    "two-pass-odd": f"{P420} -vf scale=97:61 -b:v 60k {P2}",
+    "two-pass-segments": f"{P420} -vf noise=alls=20:allf=t -b:v 200k -aq-mode 2 {P2}",
+    "rgb": "-pix_fmt gbrp -b:v 200k -cpu-used 4",
+    "lossless": f"{P420} -lossless 1 -cpu-used 4",
+    "fine": f"{P420} -crf 4 -b:v 0 -cpu-used 4",
+    "coarse": f"{P420} -crf 60 -b:v 0 -cpu-used 4",
+    "cyclic": f"{P420} -b:v 60k -aq-mode 3 -cpu-used 5",
+    "tiles": f"{P420} -vf scale=640:360 -b:v 400k -tile-columns 1 -tile-rows 2 -cpu-used 5",
+    "sturdy": f"{P420} -b:v 200k -error-resilient 1 -cpu-used 5",
+    "tiny": f"{P420} -vf scale=16:10 -b:v 20k {P2}",
+}
+
+
 def run(cmd, cwd):
     return subprocess.run(cmd, shell=True, cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", timeout=300)
 
@@ -620,6 +652,8 @@ def main():
     ref = a.reference + " -v error -nostdin -y -threads 1"
     for f, text in LISTS.items():
         open(f"{work}/{f}", "w").write(text)
+    # VP9 whose size changes between key frames, which the reference can't make.
+    shutil.copy(os.path.join(os.path.dirname(os.path.abspath(__file__)), "resize.ivf"), work)
     done = os.path.join(work, ".setup")
     if not os.path.exists(done) or open(done).read() != "\n".join(SETUP):
         for s in SETUP:
@@ -751,10 +785,16 @@ def main():
         check(full, x == z and x, y.stderr.strip()[:300] or f"{same} of {len(x.splitlines())} packets agree")
     coded = [("h264-" + n, "libx264 " + args, "h264") for n, args in H264.items()]
     coded += [("vp8-" + n, f"libvpx {P420} {args}", "webm") for n, args in VP8.items()]
+    coded += [("vp9-" + n, f"libvpx-vp9 {args}", "webm") for n, args in VP9.items()]
     for name, args, ext in coded:
         if not chosen(name):
             continue
-        r = run(f"{ref} -f lavfi -i testsrc2=s=176x144:r=25:d=1 -c:v {args} coded-{name}.{ext}", work)
+        make = f"{ref} -f lavfi -i testsrc2=s=176x144:r=25:d=1 -c:v {args}"
+        if "-lag-in-frames" in args:
+            # Pictures that aren't shown need two passes.
+            run(f"{make} -pass 1 -passlogfile {name} -f null -", work)
+            make += f" -pass 2 -passlogfile {name}"
+        r = run(f"{make} coded-{name}.{ext}", work)
         if r.returncode:
             print("skip", name, "the reference failed:", r.stderr.strip()[:200])
             continue

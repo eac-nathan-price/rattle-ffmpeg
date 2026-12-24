@@ -61,6 +61,8 @@ pub struct SinkPort {
     pub format: Option<StreamInfo>,
     pub frames: VecDeque<Frame>,
     pub ended: bool,
+    /// The size that all pictures get, if they get one.
+    pub size: Option<(usize, usize)>,
     pad: Pad,
     from: (usize, usize),
 }
@@ -276,6 +278,7 @@ impl Graph {
                     format: None,
                     frames: VecDeque::new(),
                     ended: false,
+                    size: None,
                     pad: new_pad(),
                     from: (n, k),
                 });
@@ -300,6 +303,28 @@ impl Graph {
 
     pub fn set_input(&mut self, i: usize, format: StreamInfo) {
         self.inputs[i].format = Some(format);
+    }
+
+    /// Starts again from `text` with another format for an input, and leaves the sizes that come out if `fixed`.
+    pub fn restart(&mut self, text: &str, i: usize, format: StreamInfo, fixed: bool) -> Result<()> {
+        let mut new = Graph::new(text)?;
+        new.scaler = self.scaler;
+        for (k, p) in self.inputs.iter().enumerate() {
+            new.inputs[k].format = p.format.clone();
+            new.inputs[k].ended = p.ended;
+        }
+        new.inputs[i].format = Some(format);
+        for (to, from) in new.sinks.iter_mut().zip(self.sinks.iter_mut()) {
+            to.accept = from.accept.clone();
+            to.ended = from.ended;
+            to.size = from.size;
+            if fixed && to.size.is_none() {
+                to.size = from.format.as_ref().map(|f| (f.width, f.height));
+            }
+            std::mem::swap(&mut to.frames, &mut from.frames);
+        }
+        *self = new;
+        self.configure()
     }
 
     /// Whether every input's format is known, so that `configure` can run.
@@ -346,6 +371,10 @@ impl Graph {
                 if let Some(f) = self.retarget(n, k, want.pix_fmt)? {
                     want = f;
                 }
+            }
+            if let (Some((w, h)), MediaType::Video) = (self.sinks[i].size, want.kind) {
+                want.width = w;
+                want.height = h;
             }
             self.sinks[i].pad.resampler = resampler(&given, &want);
             self.sinks[i].pad.want = Some(want.clone());

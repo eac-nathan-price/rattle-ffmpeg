@@ -1,0 +1,391 @@
+//! How likely each choice in a VP9 stream is, and how that is learned from what came before.
+
+use crate::vp8::BoolReader;
+use crate::vp9tab::*;
+
+/// The largest size that a transform has for each block size: 0 for 4 by 4 up to 3 for 32 by 32.
+pub const LARGEST: [u8; 13] = [0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 3];
+
+pub const MODE_TREE: [i8; 18] = [0, 2, -9, 4, -1, 6, 8, 12, -2, 10, -4, -5, -3, 14, -8, 16, -6, -7];
+/// The nearest movement, one near it, none, and a new one.
+pub const INTER_TREE: [i8; 6] = [-2, 2, 0, 4, -1, -3];
+pub const SPLIT_TREE: [i8; 6] = [0, 2, -1, 4, -2, -3];
+pub const FILTER_TREE: [i8; 4] = [0, 2, -1, -2];
+pub const SEGMENT_TREE: [i8; 14] = [2, 4, 6, 8, 10, 12, 0, -1, -2, -3, -4, -5, -6, -7];
+/// Which of the two parts of a movement change: none, the horizontal one, the vertical one or both.
+pub const JOINT_TREE: [i8; 6] = [0, 2, -1, 4, -2, -3];
+pub const CLASS_TREE: [i8; 20] = [0, 2, -1, 4, 6, 8, -2, -3, 10, 12, -4, -5, -6, 14, 16, 18, -7, -8, -9, -10];
+pub const PART_TREE: [i8; 6] = [0, 2, -1, 4, -2, -3];
+
+/// The odds for one direction of movements.
+#[derive(Clone, Copy)]
+pub struct MoveOdds {
+    pub sign: u8,
+    pub classes: [u8; 10],
+    pub small: u8,
+    pub bits: [u8; 10],
+    pub small_parts: [[u8; 3]; 2],
+    pub parts: [u8; 3],
+    pub small_fine: u8,
+    pub fine: u8,
+}
+
+pub type CoefficientOdds = [[[[[u8; 3]; 6]; 6]; 2]; 2];
+
+#[derive(Clone)]
+pub struct Odds {
+    /// By the size of the transform, plane, reference, band and what is near.
+    pub coefficients: [CoefficientOdds; 4],
+    /// By the largest size less one, and what is near.
+    pub transforms: [[[u8; 3]; 2]; 3],
+    pub skip: [u8; 3],
+    pub inter: [u8; 4],
+    pub inter_modes: [[u8; 3]; 7],
+    pub filters: [[u8; 2]; 4],
+    pub compound: [u8; 5],
+    pub single: [[u8; 2]; 5],
+    pub pair: [u8; 5],
+    pub modes: [[u8; 9]; 4],
+    pub color_modes: [[u8; 9]; 10],
+    pub splits: [[u8; 3]; 16],
+    pub joints: [u8; 3],
+    pub moves: [MoveOdds; 2],
+}
+
+/// How often each choice was made, in the same order.
+#[derive(Clone, Copy)]
+pub struct MoveCounts {
+    pub sign: [u32; 2],
+    pub classes: [u32; 11],
+    pub small: [u32; 2],
+    pub bits: [[u32; 2]; 10],
+    pub small_parts: [[u32; 4]; 2],
+    pub parts: [u32; 4],
+    pub small_fine: [u32; 2],
+    pub fine: [u32; 2],
+}
+
+pub struct Counts {
+    /// Zeros, ones, larger ones and ends, and how often there could have been an end.
+    pub coefficients: Vec<[[[[[u32; 5]; 6]; 6]; 2]; 2]>,
+    pub transforms: [[[u32; 4]; 2]; 3],
+    pub skip: [[u32; 2]; 3],
+    pub inter: [[u32; 2]; 4],
+    pub inter_modes: [[u32; 4]; 7],
+    pub filters: [[u32; 3]; 4],
+    pub compound: [[u32; 2]; 5],
+    pub single: [[[u32; 2]; 2]; 5],
+    pub pair: [[u32; 2]; 5],
+    pub modes: [[u32; 10]; 4],
+    pub color_modes: [[u32; 10]; 10],
+    pub splits: [[u32; 4]; 16],
+    pub joints: [u32; 4],
+    pub moves: [MoveCounts; 2],
+}
+
+impl Counts {
+    pub fn new() -> Counts {
+        let none = MoveCounts {
+            sign: [0; 2],
+            classes: [0; 11],
+            small: [0; 2],
+            bits: [[0; 2]; 10],
+            small_parts: [[0; 4]; 2],
+            parts: [0; 4],
+            small_fine: [0; 2],
+            fine: [0; 2],
+        };
+        Counts {
+            coefficients: vec![[[[[[0; 5]; 6]; 6]; 2]; 2]; 4],
+            transforms: [[[0; 4]; 2]; 3],
+            skip: [[0; 2]; 3],
+            inter: [[0; 2]; 4],
+            inter_modes: [[0; 4]; 7],
+            filters: [[0; 3]; 4],
+            compound: [[0; 2]; 5],
+            single: [[[0; 2]; 2]; 5],
+            pair: [[0; 2]; 5],
+            modes: [[0; 10]; 4],
+            color_modes: [[0; 10]; 10],
+            splits: [[0; 4]; 16],
+            joints: [0; 4],
+            moves: [none; 2],
+        }
+    }
+
+    /// Counts a change to a movement: `v` isn't 0, and `k` is 0 for the vertical part.
+    pub fn count_move(&mut self, k: usize, v: i32) {
+        let c = &mut self.moves[k];
+        c.sign[(v < 0) as usize] += 1;
+        let z = v.unsigned_abs() as usize - 1;
+        let class = class_of(z);
+        c.classes[class] += 1;
+        let rest = if class == 0 { z } else { z - (2 << (class + 2)) };
+        let whole = rest >> 3;
+        let part = rest >> 1 & 3;
+        let fine = rest & 1;
+        if class == 0 {
+            c.small[whole & 1] += 1;
+            c.small_parts[whole & 1][part] += 1;
+            c.small_fine[fine] += 1;
+        } else {
+            for i in 0..class {
+                c.bits[i][whole >> i & 1] += 1;
+            }
+            c.parts[part] += 1;
+            c.fine[fine] += 1;
+        }
+    }
+}
+
+/// How large a change is: 0 for less than two pixels, and one more each time that it doubles.
+fn class_of(z: usize) -> usize {
+    let mut c = 0;
+    while c < 10 && z >= 16 << c {
+        c += 1;
+    }
+    c
+}
+
+impl Odds {
+    /// Those at the start of a stream.
+    pub fn new() -> Odds {
+        let first = MoveOdds {
+            sign: 128,
+            classes: [224, 144, 192, 168, 192, 176, 192, 198, 198, 245],
+            small: 216,
+            bits: [136, 140, 148, 160, 176, 192, 224, 234, 234, 240],
+            small_parts: [[128, 128, 64], [96, 112, 64]],
+            parts: [64, 96, 64],
+            small_fine: 160,
+            fine: 128,
+        };
+        let mut second = first;
+        second.classes = [216, 128, 176, 160, 176, 176, 192, 198, 198, 208];
+        second.small = 208;
+        Odds {
+            coefficients: COEFFICIENTS,
+            transforms: [[[100, 0, 0], [66, 0, 0]], [[20, 152, 0], [15, 101, 0]], TX_32],
+            skip: [192, 128, 64],
+            inter: [9, 102, 187, 225],
+            inter_modes: INTER_MODES,
+            filters: [[235, 162], [36, 255], [34, 3], [149, 144]],
+            compound: [239, 183, 119, 96, 41],
+            single: [[33, 16], [77, 74], [142, 142], [172, 170], [238, 247]],
+            pair: [50, 126, 123, 221, 226],
+            modes: MODES,
+            color_modes: COLOR_MODES,
+            splits: SPLITS,
+            joints: [32, 64, 96],
+            moves: [first, second],
+        }
+    }
+
+    /// Reads what changes for the coefficients of transforms up to a size.
+    pub fn read_coefficients(&mut self, r: &mut BoolReader, largest: usize) {
+        for size in self.coefficients.iter_mut().take(largest + 1) {
+            if !r.flag() {
+                continue;
+            }
+            for plane in size.iter_mut() {
+                for from in plane.iter_mut() {
+                    for (band, near) in from.iter_mut().enumerate() {
+                        for odds in near.iter_mut().take(if band == 0 { 3 } else { 6 }) {
+                            change_all(r, odds);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn read_moves(&mut self, r: &mut BoolReader, fine: bool) {
+        replace_all(r, &mut self.joints);
+        for m in self.moves.iter_mut() {
+            replace(r, &mut m.sign);
+            replace_all(r, &mut m.classes);
+            replace(r, &mut m.small);
+            replace_all(r, &mut m.bits);
+        }
+        for m in self.moves.iter_mut() {
+            replace_all(r, &mut m.small_parts[0]);
+            replace_all(r, &mut m.small_parts[1]);
+            replace_all(r, &mut m.parts);
+        }
+        if fine {
+            for m in self.moves.iter_mut() {
+                replace(r, &mut m.small_fine);
+                replace(r, &mut m.fine);
+            }
+        }
+    }
+
+    /// Learns from what a picture has. `old` is what it started with, before its own changes.
+    pub fn learn_coefficients(&mut self, old: &Odds, c: &Counts, most: u32) {
+        for t in 0..4 {
+            for p in 0..2 {
+                for k in 0..2 {
+                    for b in 0..6 {
+                        for n in 0..if b == 0 { 3 } else { 6 } {
+                            let v = &c.coefficients[t][p][k][b][n];
+                            let before = &old.coefficients[t][p][k][b][n];
+                            let now = &mut self.coefficients[t][p][k][b][n];
+                            let pairs = [[v[3], v[4] - v[3]], [v[0], v[1] + v[2]], [v[1], v[2]]];
+                            for i in 0..3 {
+                                let n = pairs[i][0] + pairs[i][1];
+                                let share = most * n.min(24) / 24;
+                                now[i] = if n == 0 { before[i] } else { mix(before[i], pairs[i], share) };
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The same for the rest. `choose_filter` and `choose_transform` say whether blocks choose those.
+    pub fn learn_modes(&mut self, old: &Odds, c: &Counts, choose_filter: bool, choose_transform: bool, fine: bool) {
+        for i in 0..4 {
+            self.inter[i] = learn(old.inter[i], c.inter[i]);
+        }
+        for i in 0..5 {
+            self.compound[i] = learn(old.compound[i], c.compound[i]);
+            self.pair[i] = learn(old.pair[i], c.pair[i]);
+            for j in 0..2 {
+                self.single[i][j] = learn(old.single[i][j], c.single[i][j]);
+            }
+        }
+        for i in 0..7 {
+            learn_tree(&INTER_TREE, 0, &old.inter_modes[i], &c.inter_modes[i], &mut self.inter_modes[i]);
+        }
+        for i in 0..4 {
+            learn_tree(&MODE_TREE, 0, &old.modes[i], &c.modes[i], &mut self.modes[i]);
+        }
+        for i in 0..10 {
+            learn_tree(&MODE_TREE, 0, &old.color_modes[i], &c.color_modes[i], &mut self.color_modes[i]);
+        }
+        for i in 0..16 {
+            learn_tree(&SPLIT_TREE, 0, &old.splits[i], &c.splits[i], &mut self.splits[i]);
+        }
+        if choose_filter {
+            for i in 0..4 {
+                learn_tree(&FILTER_TREE, 0, &old.filters[i], &c.filters[i], &mut self.filters[i]);
+            }
+        }
+        if choose_transform {
+            for k in 0..3 {
+                for i in 0..2 {
+                    let v = &c.transforms[k][i];
+                    for j in 0..k + 1 {
+                        let larger: u32 = v[j + 1..].iter().sum();
+                        self.transforms[k][i][j] = learn(old.transforms[k][i][j], [v[j], larger]);
+                    }
+                }
+            }
+        }
+        for i in 0..3 {
+            self.skip[i] = learn(old.skip[i], c.skip[i]);
+        }
+
+        learn_tree(&JOINT_TREE, 0, &old.joints, &c.joints, &mut self.joints);
+        for k in 0..2 {
+            let before = &old.moves[k];
+            let c = &c.moves[k];
+            let now = &mut self.moves[k];
+            now.sign = learn(before.sign, c.sign);
+            learn_tree(&CLASS_TREE, 0, &before.classes, &c.classes, &mut now.classes);
+            now.small = learn(before.small, c.small);
+            for i in 0..10 {
+                now.bits[i] = learn(before.bits[i], c.bits[i]);
+            }
+            for i in 0..2 {
+                learn_tree(&PART_TREE, 0, &before.small_parts[i], &c.small_parts[i], &mut now.small_parts[i]);
+            }
+            learn_tree(&PART_TREE, 0, &before.parts, &c.parts, &mut now.parts);
+            if fine {
+                now.small_fine = learn(before.small_fine, c.small_fine);
+                now.fine = learn(before.fine, c.fine);
+            }
+        }
+    }
+}
+
+/// Moves the odds towards what was counted, by `share` in 256.
+fn mix(before: u8, c: [u32; 2], share: u32) -> u8 {
+    let all = (c[0] + c[1]) as u64;
+    let seen = ((c[0] as u64 * 256 + all / 2) / all).clamp(1, 255) as u32;
+    ((before as u32 * (256 - share) + seen * share + 128) >> 8) as u8
+}
+
+const SHARES: [u32; 21] =
+    [0, 6, 12, 19, 25, 32, 38, 44, 51, 57, 64, 70, 76, 83, 89, 96, 102, 108, 115, 121, 128];
+
+fn learn(before: u8, c: [u32; 2]) -> u8 {
+    let n = c[0] + c[1];
+    if n == 0 {
+        return before;
+    }
+    mix(before, c, SHARES[n.min(20) as usize])
+}
+
+/// Learns the odds of a tree from the place `i` on, and gives how often it was reached.
+fn learn_tree(tree: &[i8], i: usize, before: &[u8], counts: &[u32], now: &mut [u8]) -> u32 {
+    let mut c = [0; 2];
+    for k in 0..2 {
+        let next = tree[i + k];
+        c[k] = if next <= 0 {
+            counts[-next as usize]
+        } else {
+            learn_tree(tree, next as usize, before, counts, now)
+        };
+    }
+    now[i >> 1] = learn(before[i >> 1], c);
+    c[0] + c[1]
+}
+
+fn replace(r: &mut BoolReader, p: &mut u8) {
+    if r.read(252) {
+        *p = (r.number(7) << 1 | 1) as u8;
+    }
+}
+
+fn replace_all(r: &mut BoolReader, odds: &mut [u8]) {
+    for p in odds.iter_mut() {
+        replace(r, p);
+    }
+}
+
+pub fn change_all(r: &mut BoolReader, odds: &mut [u8]) {
+    for p in odds.iter_mut() {
+        change(r, p);
+    }
+}
+
+/// Reads how odds change, if they do.
+pub fn change(r: &mut BoolReader, p: &mut u8) {
+    if !r.read(252) {
+        return;
+    }
+    let v = if !r.flag() {
+        r.number(4)
+    } else if !r.flag() {
+        r.number(4) + 16
+    } else if !r.flag() {
+        r.number(5) + 32
+    } else {
+        let v = r.number(7);
+        64 + if v < 65 { v } else { 2 * v - 65 + r.number(1) }
+    };
+    let v = CHANGES[v as usize] as i32;
+    let m = *p as i32 - 1;
+    let from = |m: i32| {
+        if v > 2 * m {
+            v
+        } else if v & 1 == 1 {
+            m - ((v + 1) >> 1)
+        } else {
+            m + (v >> 1)
+        }
+    };
+    *p = if 2 * m <= 255 { 1 + from(m) } else { 255 - from(254 - m) } as u8;
+}

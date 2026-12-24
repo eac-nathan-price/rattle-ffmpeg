@@ -7,6 +7,7 @@ use crate::format::{Demuxer, Muxer};
 use crate::giffile::{GifDemuxer, GifMuxer};
 use crate::hash::{HashKind, HashMuxer};
 use crate::image2::{self, ImageDemuxer, ImageMuxer};
+use crate::ivf::{IvfDemuxer, IvfMuxer};
 use crate::metafile::{MetaDemuxer, MetaMuxer};
 use crate::mkv::MkvDemuxer;
 use crate::mkvenc::MkvMuxer;
@@ -54,7 +55,7 @@ const fn entry(
 
 const NONE: CodecId = CodecId::None;
 
-pub static FORMATS: [FormatEntry; 43] = [
+pub static FORMATS: [FormatEntry; 44] = [
     entry("aiff", "Audio IFF", "aif,aiff,afc,aifc", 3, NONE, CodecId::PcmS16be),
     entry("ass", "SSA (SubStation Alpha) subtitle", "ass,ssa", 3, NONE, NONE),
     entry("au", "Sun AU", "au", 3, NONE, CodecId::PcmS16be),
@@ -69,6 +70,7 @@ pub static FORMATS: [FormatEntry; 43] = [
     entry("h264", "raw H.264 video", "h264,264,avc,h26l", 3, CodecId::H264, NONE),
     entry("image2", "image2 sequence", "png,jpg,jpeg,bmp,ppm,pgm,pnm,pam,qoi", 3, CodecId::Mjpeg, NONE),
     entry("image2pipe", "piped image2 sequence", "", 3, CodecId::Mjpeg, NONE),
+    entry("ivf", "On2 IVF", "ivf", 3, CodecId::Vp8, NONE),
     entry("md5", "MD5 testing", "", 2, CodecId::RawVideo, CodecId::PcmS16le),
     entry("mjpeg", "raw MJPEG video", "mjpg,mjpeg", 3, CodecId::Mjpeg, NONE),
     entry("null", "raw null video", "", 2, CodecId::RawVideo, CodecId::PcmS16le),
@@ -181,6 +183,9 @@ fn probe(b: &[u8], url: &str) -> Option<&'static str> {
     }
     if b.starts_with(b"GIF8") {
         return Some("gif");
+    }
+    if b.starts_with(b"DKIF\0\0") {
+        return Some("ivf");
     }
     if b.starts_with(b"YUV4MPEG2") {
         return Some("yuv4mpegpipe");
@@ -303,6 +308,7 @@ fn open_named(mut source: Source, name: &'static str, options: &Dict) -> Result<
         "ffmetadata" => Box::new(MetaDemuxer::new(source)?),
         "ogg" => Box::new(OggDemuxer::new(source)?),
         "gif" => Box::new(GifDemuxer::new(source)?),
+        "ivf" => Box::new(IvfDemuxer::new(source)?),
         "yuv4mpegpipe" => Box::new(Y4mDemuxer::new(source)?),
         "h264" => Box::new(ListDemuxer::h264(source, rate_option(options)?)?),
         "mjpeg" => Box::new(ListDemuxer::pictures(source, CodecId::Mjpeg, rate_option(options)?)?),
@@ -376,6 +382,7 @@ pub fn open_output(url: &str, name: &str, options: &Dict) -> Result<Box<dyn Muxe
         "ffmetadata" => Box::new(MetaMuxer::new(sink)),
         "srt" | "webvtt" | "ass" => Box::new(TextMuxer::new(sink, f.name)),
         "gif" => Box::new(GifMuxer::new(sink, options)?),
+        "ivf" => Box::new(IvfMuxer::new(sink)),
         "yuv4mpegpipe" => Box::new(Y4mMuxer::new(sink)),
         "mp2" | "h264" | "mjpeg" | "rawvideo" | "image2pipe" => Box::new(RawMuxer::new(sink)),
         other => return Err(Error::new(&format!("the format {} can't be written", other))),

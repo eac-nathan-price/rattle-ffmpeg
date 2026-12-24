@@ -1,0 +1,1274 @@
+//! The blocks of a VP9 picture: what the stream says of them, and the pixels that come from it.
+
+use crate::vp8::BoolReader;
+use crate::vp9::{Header, Picture, Segments};
+use crate::vp9idct::{add, add_lossless};
+use crate::vp9loop::{Cell, Edges, HIGH, WIDE};
+use crate::vp9odds::*;
+use crate::vp9pred::{inter, intra, Around, Room, Source};
+use crate::vp9tab::*;
+use avutil::error::{err, Result};
+
+/// A movement in eighths of pixels.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Move {
+    x: i32,
+    y: i32,
+}
+
+const STILL: Move = Move { x: 0, y: 0 };
+
+impl Move {
+    fn turned(self) -> Move {
+        Move { x: -self.x, y: -self.y }
+    }
+
+    /// Whether it's short enough to be in eighths of pixels.
+    fn is_short(&self) -> bool {
+        self.x.abs() < 64 && self.y.abs() < 64
+    }
+
+    /// Leaves out the eighths, if those aren't in use.
+    fn coarse(self, fine: bool) -> Move {
+        if fine && self.is_short() {
+            return self;
+        }
+        let even = |v: i32| if v & 1 == 0 { v } else { v - v.signum() };
+        Move { x: even(self.x), y: even(self.y) }
+    }
+}
+
+/// What the next picture knows of 8 by 8 pixels.
+#[derive(Clone, Copy)]
+pub struct Old {
+    refs: [i8; 2],
+    moves: [Move; 2],
+}
+
+/// The order in which coefficients come, and the two before each one that say how likely it is.
+pub struct Scan {
+    order: Vec<u16>,
+    near: Vec<[u16; 2]>,
+}
+
+impl Scan {
+    /// For each size those in the usual order, by rows and by columns.
+    pub fn all() -> Vec<Scan> {
+        let mut all = Vec::new();
+        for i in 0..3 {
+            all.push(Scan::new(&SCAN_4[i], 4, i));
+        }
+        for i in 0..3 {
+            all.push(Scan::new(&SCAN_8[i], 8, i));
+        }
+        for i in 0..3 {
+            all.push(Scan::new(&SCAN_16[i], 16, i));
+        }
+        all.push(Scan::new(&SCAN_32, 32, 0));
+        all
+    }
+
+    fn new(order: &[u16], n: usize, kind: usize) -> Scan {
+        let mut near = vec![[0; 2]; order.len() + 1];
+        for (i, &at) in order.iter().enumerate().skip(1) {
+            let at = at as usize;
+            let (y, x) = (at / n, at % n);
+            let both = y > 0 && x > 0;
+            let above = if y > 0 { at - n } else { at - 1 } as u16;
+            let left = if x > 0 { at - 1 } else { at - n } as u16;
+            near[i] = if both && kind == 1 {
+                [left, left]
+            } else if both && kind == 2 {
+                [above, above]
+            } else {
+                [above, left]
+            };
+        }
+        Scan { order: order.to_vec(), near }
+    }
+}
+
+// The ways to find a movement: the nearest one, one near it, none, and a new one.
+const NEAREST: u8 = 10;
+const NEAR: u8 = 11;
+const ZERO: u8 = 12;
+const NEW: u8 = 13;
+
+#[derive(Clone, Copy)]
+struct Block {
+    /// From 4 by 4 at 0 to 64 by 64 at 12. Each square one comes after its halves.
+    size: u8,
+    skip: bool,
+    transform: u8,
+    segment: u8,
+    /// Whether its segment is the same as before.
+    same: bool,
+    /// The pictures that it's taken from, or 0 for this one and -1 for none.
+    refs: [i8; 2],
+    /// How it's predicted: a direction, or from 10 on a way to find a movement.
+    mode: u8,
+    color_mode: u8,
+    filter: u8,
+    /// Those of its quarters.
+    modes: [u8; 4],
+    moves: [[Move; 2]; 4],
+}
+
+impl Block {
+    fn is_inter(&self) -> bool {
+        self.refs[0] > 0
+    }
+
+    fn is_pair(&self) -> bool {
+        self.refs[1] > 0
+    }
+
+    fn uses(&self, k: i8) -> bool {
+        self.refs[0] == k || self.refs[1] == k
+    }
+}
+
+/// How another picture's size differs from this one's.
+#[derive(Clone, Copy)]
+struct Scale {
+    /// The ratio of the sizes, times 16384.
+    x: i64,
+    y: i64,
+    step_x: usize,
+    step_y: usize,
+    same: bool,
+}
+
+const RATIO: i64 = 1 << 14;
+
+fn scaled(v: i32, ratio: i64) -> i32 {
+    (v as i64 * ratio >> 14) as i32
+}
+
+pub struct Blocks<'a> {
+    h: &'a Header,
+    segments: &'a Segments,
+    odds: &'a Odds,
+    refs: [Option<&'a Picture>; 3],
+    scales: [Scale; 3],
+    pub picture: &'a mut Picture,
+    scans: &'a [Scan],
+    /// The segments and the movements of the picture before.
+    old_map: &'a [u8],
+    old: &'a [Old],
+    pub counts: Counts,
+    pub map: Vec<u8>,
+    pub moves: Vec<Old>,
+    /// What the loop filter needs, for each 8 by 8 pixels and for each 64 by 64.
+    pub cells: Vec<Cell>,
+    pub edges: Vec<Edges>,
+    blocks: Vec<Block>,
+    /// The block at each 8 by 8 pixels.
+    places: Vec<u32>,
+    /// Whether there were coefficients above and to the left, for each 4 by 4 pixels of a plane.
+    above_used: [Vec<u8>; 3],
+    left_used: [[u8; 16]; 3],
+    /// How far the blocks above and to the left were split.
+    above_split: Vec<u8>,
+    left_split: [u8; 8],
+    coefficients: Vec<i32>,
+    seen: Vec<u8>,
+    room: Room,
+    /// The columns of the tile.
+    from: usize,
+    to: usize,
+}
+
+const BANDS_4: [u8; 16] = [0, 1, 1, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 5, 5, 5];
+const BANDS: [u8; 21] = [0, 1, 1, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4];
+
+/// The odds of the bits of large coefficients, and the least of each kind.
+const LARGE: [(i32, &[u8]); 6] = [
+    (5, &[159]),
+    (7, &[165, 145]),
+    (11, &[173, 148, 140]),
+    (19, &[176, 155, 140, 135]),
+    (35, &[180, 157, 141, 134, 130]),
+    (67, &[254, 254, 254, 252, 249, 243, 230, 196, 177, 153, 140, 133, 130, 129]),
+];
+
+/// The transforms that go with each way to predict: 1 for sines down the columns, 2 for sines along the rows.
+const KINDS: [usize; 10] = [0, 1, 2, 0, 3, 1, 2, 2, 1, 3];
+
+/// How split a block is for those below it and on its right, by size.
+const SPLIT_ABOVE: [u8; 13] = [15, 15, 14, 14, 14, 12, 12, 12, 8, 8, 8, 0, 0];
+const SPLIT_LEFT: [u8; 13] = [15, 14, 15, 14, 12, 14, 12, 8, 12, 8, 0, 8, 0];
+
+/// What a way to find a movement counts, and what two of them say.
+const AROUND_COUNTS: [usize; 14] = [9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 0, 0, 3, 1];
+const AROUND_SAYS: [usize; 19] = [2, 3, 4, 1, 3, 0, 0, 0, 0, 5, 5, 0, 5, 0, 0, 0, 0, 0, 6];
+
+/// Up to two different movements.
+struct Found {
+    moves: [Move; 2],
+    count: usize,
+}
+
+impl Found {
+    /// Adds one, and says whether there are two now.
+    fn add(&mut self, m: Move) -> bool {
+        if self.count == 0 {
+            self.moves[0] = m;
+            self.count = 1;
+        } else if m != self.moves[0] {
+            self.moves[1] = m;
+            self.count = 2;
+        }
+        self.count == 2
+    }
+}
+
+impl<'a> Blocks<'a> {
+    pub fn new(
+        h: &'a Header,
+        segments: &'a Segments,
+        odds: &'a Odds,
+        refs: [Option<&'a Picture>; 3],
+        picture: &'a mut Picture,
+        scans: &'a [Scan],
+        old_map: &'a [u8],
+        old: &'a [Old],
+    ) -> Blocks<'a> {
+        let count = h.columns * h.rows;
+        let across = (h.columns + 7) / 8;
+        let mut scales = [Scale { x: RATIO, y: RATIO, step_x: 16, step_y: 16, same: true }; 3];
+        for (s, p) in scales.iter_mut().zip(refs.iter()) {
+            if let Some(p) = p {
+                s.x = ((p.width << 14) / h.width) as i64;
+                s.y = ((p.height << 14) / h.height) as i64;
+                s.step_x = scaled(16, s.x) as usize;
+                s.step_y = scaled(16, s.y) as usize;
+                s.same = s.x == RATIO && s.y == RATIO;
+            }
+        }
+        let cell = Cell { size: 0, transform: 0, transform_color: 0, whole: false, level: 0 };
+        Blocks {
+            h,
+            segments,
+            odds,
+            refs,
+            scales,
+            picture,
+            scans,
+            old_map,
+            old,
+            counts: Counts::new(),
+            map: vec![0; count],
+            moves: vec![Old { refs: [0, -1], moves: [STILL; 2] }; count],
+            cells: vec![cell; count],
+            edges: vec![Edges::new(); across * ((h.rows + 7) / 8)],
+            blocks: Vec::new(),
+            places: vec![0; count],
+            above_used: [vec![0; 16 * across + 16], vec![0; 16 * across + 16], vec![0; 16 * across + 16]],
+            left_used: [[0; 16]; 3],
+            above_split: vec![0; 8 * across],
+            left_split: [0; 8],
+            coefficients: vec![0; 1024],
+            seen: vec![0; 1024],
+            room: Room::new(),
+            from: 0,
+            to: 0,
+        }
+    }
+
+    /// Decodes all tiles, of which there are powers of two across and down.
+    pub fn decode(&mut self, b: &[u8], columns: u32, rows: u32) -> Result<()> {
+        let mut at = 0;
+        let place = |i: usize, count: usize, shift: u32| ((i * ((count + 7) / 8)) >> shift << 3).min(count);
+        for i in 0..1 << rows {
+            for j in 0..1 << columns {
+                let last = i + 1 == 1 << rows && j + 1 == 1 << columns;
+                let mut n = b.len() - at;
+                if !last {
+                    if n < 4 {
+                        return err("a VP9 frame is cut short");
+                    }
+                    let size = u32::from_be_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]) as usize;
+                    at += 4;
+                    if size > n - 4 {
+                        return err("a VP9 tile is larger than what is left");
+                    }
+                    n = size;
+                }
+                let mut r = BoolReader::new(&b[at..at + n]);
+                at += n;
+                if r.flag() {
+                    return err("a VP9 frame has damaged tiles");
+                }
+                self.from = place(j, self.h.columns, columns);
+                self.to = place(j + 1, self.h.columns, columns);
+                for y in (place(i, self.h.rows, rows)..place(i + 1, self.h.rows, rows)).step_by(8) {
+                    self.left_used = [[0; 16]; 3];
+                    self.left_split = [0; 8];
+                    for x in (self.from..self.to).step_by(8) {
+                        self.split(&mut r, y, x, 3)?;
+                        if r.is_past_end() {
+                            return err("a VP9 tile is cut short");
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Decodes `1 << level` by `1 << level` blocks of 8 by 8, which can be one block or several.
+    fn split(&mut self, r: &mut BoolReader, row: usize, column: usize, level: usize) -> Result<()> {
+        let (rows, columns) = (self.h.rows, self.h.columns);
+        if row >= rows || column >= columns {
+            return Ok(());
+        }
+        let half = (1 << level) >> 1;
+        let has_rows = row + half < rows;
+        let has_columns = column + half < columns;
+        let above = self.above_split[column] >> level & 1;
+        let left = self.left_split[row & 7] >> level & 1;
+        let near = (2 * left + above) as usize + 4 * level;
+        let odds = if self.h.still { &KEY_SPLITS[near] } else { &self.odds.splits[near] };
+        let way = match (has_rows, has_columns) {
+            (true, true) => r.tree(&SPLIT_TREE, odds),
+            (false, true) => 1 + 2 * r.read(odds[1]) as usize,
+            (true, false) => 2 + r.read(odds[2]) as usize,
+            (false, false) => 3,
+        };
+        self.counts.splits[near][way] += 1;
+        let size = 3 * level + 3 - way;
+        if level == 0 {
+            self.block(r, row, column, size)?;
+        } else {
+            match way {
+                0 => self.block(r, row, column, size)?,
+                1 => {
+                    self.block(r, row, column, size)?;
+                    if has_rows {
+                        self.block(r, row + half, column, size)?;
+                    }
+                }
+                2 => {
+                    self.block(r, row, column, size)?;
+                    if has_columns {
+                        self.block(r, row, column + half, size)?;
+                    }
+                }
+                _ => {
+                    self.split(r, row, column, level - 1)?;
+                    self.split(r, row, column + half, level - 1)?;
+                    self.split(r, row + half, column, level - 1)?;
+                    return self.split(r, row + half, column + half, level - 1);
+                }
+            }
+        }
+        self.above_split[column..column + (1 << level)].fill(SPLIT_ABOVE[size]);
+        self.left_split[row & 7..(row & 7) + (1 << level)].fill(SPLIT_LEFT[size]);
+        Ok(())
+    }
+
+    fn block(&mut self, r: &mut BoolReader, row: usize, column: usize, size: usize) -> Result<()> {
+        let (rows, columns) = (self.h.rows, self.h.columns);
+        let (w, h) = (WIDE[size].min(columns - column), HIGH[size].min(rows - row));
+        let mut b = self.read_block(r, row, column, size, w, h)?;
+        let place = row * columns + column;
+        if !self.h.still {
+            let old = Old { refs: b.refs, moves: b.moves[3] };
+            for i in 0..h {
+                self.moves[place + i * columns..place + i * columns + w].fill(old);
+            }
+        }
+
+        let (sx, sy) = (self.h.sx, self.h.sy);
+        let small = (8 * WIDE[size] >> sx).min(8 * HIGH[size] >> sy);
+        let transform_color = b.transform.min(small.trailing_zeros() as u8 - 2);
+        if b.is_inter() {
+            self.predict(&b, row, column);
+        }
+        let mut any = false;
+        for p in 0..3 {
+            let (sx, sy) = if p > 0 { (sx, sy) } else { (0, 0) };
+            let t = if p > 0 { transform_color } else { b.transform } as usize;
+            // The block, and the part of it in the picture, in 4 by 4 pixels.
+            let (wide, high) = (2 * WIDE[size] >> sx, 2 * HIGH[size] >> sy);
+            let (seen_wide, seen_high) =
+                (wide.min(2 * (columns - column) >> sx), high.min(2 * (rows - row) >> sy));
+            let (x0, y0) = (2 * column >> sx, 2 * row >> sy);
+            let left = 2 * (row & 7) >> sy;
+            if b.skip {
+                self.above_used[p][x0..x0 + wide].fill(0);
+                self.left_used[p][left..left + high].fill(0);
+                if b.is_inter() {
+                    continue;
+                }
+            }
+            for y in (0..seen_high).step_by(1 << t) {
+                for x in (0..seen_wide).step_by(1 << t) {
+                    let mut kind = 0;
+                    let (px, py) = (4 * (x0 + x), 4 * (y0 + y));
+                    if !b.is_inter() {
+                        let mode = if p > 0 {
+                            b.color_mode
+                        } else if size < 3 {
+                            b.modes[2 * y + x]
+                        } else {
+                            b.mode
+                        };
+                        let around = Around {
+                            above: row > 0 || y > 0,
+                            left: column > self.from || x > 0,
+                            right: x + (1 << t) < wide,
+                            width: 8 * columns >> sx,
+                            height: 8 * rows >> sy,
+                        };
+                        intra(&mut self.picture.planes[p], px, py, t, mode, &around);
+                        if b.skip {
+                            continue;
+                        }
+                        if p == 0 && t < 3 && !self.h.lossless {
+                            kind = KINDS[mode as usize];
+                        }
+                    }
+                    let n = 1 << t;
+                    let above = self.above_used[p][x0 + x..x0 + x + n].iter().any(|&v| v != 0);
+                    let beside = self.left_used[p][left + y..(left + y + n).min(16)].iter().any(|&v| v != 0);
+                    let count = self.read_coefficients(r, p, t, kind, above as usize + beside as usize, &b);
+                    for i in 0..n {
+                        self.above_used[p][x0 + x + i] = (count > 0 && x + i < seen_wide) as u8;
+                        if left + y + i < 16 {
+                            self.left_used[p][left + y + i] = (count > 0 && y + i < seen_high) as u8;
+                        }
+                    }
+                    if count > 0 {
+                        any = true;
+                        let plane = &mut self.picture.planes[p];
+                        if self.h.lossless {
+                            add_lossless(&mut self.coefficients, plane, px, py);
+                        } else {
+                            add(&mut self.coefficients, t, kind, count, plane, px, py);
+                        }
+                    }
+                }
+            }
+        }
+        if b.is_inter() && size >= 3 && !any {
+            b.skip = true;
+        }
+
+        self.places[place..place + w].fill(self.blocks.len() as u32);
+        for i in 1..h {
+            self.places[place + i * columns..place + i * columns + w].fill(self.blocks.len() as u32);
+        }
+        self.blocks.push(b);
+        if self.h.level > 0 {
+            let moving = b.is_inter() && b.mode != ZERO;
+            let cell = Cell {
+                size: size as u8,
+                transform: b.transform,
+                transform_color,
+                whole: b.skip && b.is_inter(),
+                level: self.h.levels[b.segment as usize][b.refs[0] as usize][moving as usize],
+            };
+            for i in 0..h {
+                self.cells[place + i * columns..place + i * columns + w].fill(cell);
+            }
+            self.edges[(row >> 3) * ((columns + 7) / 8) + (column >> 3)].add(&cell, row & 7, column & 7, w, h);
+        }
+        Ok(())
+    }
+
+    fn feature(&self, segment: u8, k: usize) -> Option<i32> {
+        if self.segments.on {
+            self.segments.features[segment as usize][k]
+        } else {
+            None
+        }
+    }
+
+    /// Reads which segment a block is in, and whether that is the same as before.
+    fn read_segment(&mut self, r: &mut BoolReader, place: usize, w: usize, h: usize, near: usize) -> (u8, bool) {
+        let s = self.segments;
+        if !s.on {
+            return (0, false);
+        }
+        let columns = self.h.columns;
+        let mut before = 7;
+        for i in 0..h {
+            for &v in &self.old_map[place + i * columns..place + i * columns + w] {
+                before = v.min(before);
+            }
+        }
+        if !s.mapped {
+            for i in 0..h {
+                let at = place + i * columns;
+                self.map[at..at + w].copy_from_slice(&self.old_map[at..at + w]);
+            }
+            return (if self.h.still { 0 } else { before }, false);
+        }
+        let same = !self.h.still && s.kept && r.read(s.same[near]);
+        let segment = if same { before } else { r.tree(&SEGMENT_TREE, &s.tree) as u8 };
+        for i in 0..h {
+            self.map[place + i * columns..place + i * columns + w].fill(segment);
+        }
+        (segment, same)
+    }
+
+    fn read_block(
+        &mut self,
+        r: &mut BoolReader,
+        row: usize,
+        column: usize,
+        size: usize,
+        w: usize,
+        h: usize,
+    ) -> Result<Block> {
+        let columns = self.h.columns;
+        let place = row * columns + column;
+        let above = if row > 0 { Some(self.blocks[self.places[place - columns] as usize]) } else { None };
+        let left = if column > self.from { Some(self.blocks[self.places[place - 1] as usize]) } else { None };
+        let odds = self.odds;
+        let count = |f: &dyn Fn(&Block) -> bool| above.as_ref().is_some_and(f) as usize + left.as_ref().is_some_and(f) as usize;
+
+        let (segment, same) = self.read_segment(r, place, w, h, count(&|b| b.same));
+        let skip = if self.feature(segment, 3).is_some() {
+            true
+        } else {
+            let near = count(&|b| b.skip);
+            let skip = r.read(odds.skip[near]);
+            self.counts.skip[near][skip as usize] += 1;
+            skip
+        };
+        let mut is_inter = false;
+        if !self.h.still {
+            is_inter = match self.feature(segment, 2) {
+                Some(k) => k != 0,
+                None => {
+                    let stills = count(&|b| !b.is_inter());
+                    let near = match (above.is_some(), left.is_some()) {
+                        (true, true) => [0, 1, 3][stills],
+                        _ => 2 * stills,
+                    };
+                    let v = r.read(odds.inter[near]);
+                    self.counts.inter[near][v as usize] += 1;
+                    v
+                }
+            };
+        }
+
+        let largest = LARGEST[size];
+        let mut transform = largest.min(self.h.transform as u8);
+        if self.h.choose_transform && size >= 3 && (!skip || !is_inter) {
+            let of = |b: &Option<Block>| match b {
+                Some(b) if !b.skip => b.transform,
+                _ => largest,
+            };
+            let (mut a, mut l) = (of(&above), of(&left));
+            if left.is_none() {
+                l = a;
+            }
+            if above.is_none() {
+                a = l;
+            }
+            let near = (a + l > largest) as usize;
+            let k = largest as usize - 1;
+            transform = 0;
+            while transform < largest && r.read(odds.transforms[k][near][transform as usize]) {
+                transform += 1;
+            }
+            self.counts.transforms[k][near][transform as usize] += 1;
+        }
+
+        let mut b = Block {
+            size: size as u8,
+            skip,
+            transform,
+            segment,
+            same,
+            refs: [0, -1],
+            mode: 0,
+            color_mode: 0,
+            filter: 3,
+            modes: [0; 4],
+            moves: [[STILL; 2]; 4],
+        };
+        if is_inter {
+            self.read_inter(r, row, column, &mut b, &above, &left)?;
+            return Ok(b);
+        }
+
+        // Quarters that a block of 4 by 8 or 8 by 4 doesn't have are the same as those beside or above them.
+        for k in 0..4 {
+            let copied = match size {
+                0 => None,
+                1 if k >= 2 => Some(k - 2),
+                2 if k & 1 == 1 => Some(k - 1),
+                1 | 2 => None,
+                _ if k > 0 => Some(0),
+                _ => None,
+            };
+            if let Some(from) = copied {
+                b.modes[k] = b.modes[from];
+                continue;
+            }
+            b.modes[k] = if self.h.still {
+                let up = if k >= 2 { b.modes[k - 2] } else { above.map_or(0, |a| a.modes[k + 2]) };
+                let beside = if k & 1 == 1 { b.modes[k - 1] } else { left.map_or(0, |l| l.modes[k + 1]) };
+                r.tree(&MODE_TREE, &KEY_MODES[up as usize][beside as usize]) as u8
+            } else {
+                let group = if size < 3 { 0 } else { size / 3 - (size == 12) as usize };
+                let mode = r.tree(&MODE_TREE, &odds.modes[group]);
+                self.counts.modes[group][mode] += 1;
+                mode as u8
+            };
+        }
+        b.mode = b.modes[3];
+        let mode = b.mode as usize;
+        b.color_mode = if self.h.still {
+            r.tree(&MODE_TREE, &KEY_COLOR_MODES[mode]) as u8
+        } else {
+            let v = r.tree(&MODE_TREE, &odds.color_modes[mode]);
+            self.counts.color_modes[mode][v] += 1;
+            v as u8
+        };
+        Ok(b)
+    }
+
+    /// Reads which pictures a block is taken from.
+    fn read_refs(&mut self, r: &mut BoolReader, segment: u8, a: &Option<Block>, l: &Option<Block>) -> [i8; 2] {
+        if let Some(k) = self.feature(segment, 2) {
+            return [k as i8, -1];
+        }
+        let odds = self.odds;
+        let mut pair = self.h.pairs == 1;
+        if self.h.pairs == 2 {
+            let near = near_pair(a, l, self.h.fixed);
+            pair = r.read(odds.compound[near]);
+            self.counts.compound[near][pair as usize] += 1;
+        }
+        if pair {
+            let second = self.h.turned[self.h.fixed as usize] as usize;
+            let near = near_other(a, l, self.h.fixed, self.h.others, 1 - second);
+            let v = r.read(odds.pair[near]) as usize;
+            self.counts.pair[near][v] += 1;
+            let mut refs = [self.h.others[v]; 2];
+            refs[second] = self.h.fixed;
+            return refs;
+        }
+        let near = near_first(a, l);
+        let v = r.read(odds.single[near][0]);
+        self.counts.single[near][0][v as usize] += 1;
+        if !v {
+            return [1, -1];
+        }
+        let near = near_second(a, l);
+        let v = r.read(odds.single[near][1]);
+        self.counts.single[near][1][v as usize] += 1;
+        [2 + v as i8, -1]
+    }
+
+    fn read_inter(
+        &mut self,
+        r: &mut BoolReader,
+        row: usize,
+        column: usize,
+        b: &mut Block,
+        above: &Option<Block>,
+        left: &Option<Block>,
+    ) -> Result<()> {
+        let odds = self.odds;
+        let size = b.size as usize;
+        b.refs = self.read_refs(r, b.segment, above, left);
+        for &k in b.refs.iter() {
+            if k > 0 && self.refs[k as usize - 1].is_none() {
+                return err("a VP9 block is taken from a picture of another size");
+            }
+        }
+        let refs = if b.is_pair() { 2 } else { 1 };
+
+        let mut around = 0;
+        for p in AROUND[size].iter().take(2) {
+            if let Some(c) = self.near(row, column, p) {
+                around += AROUND_COUNTS[c.mode as usize];
+            }
+        }
+        let around = AROUND_SAYS[around];
+        b.mode = ZERO;
+        if self.feature(b.segment, 3).is_some() {
+            if size < 3 {
+                return err("a VP9 block is too small for its segment");
+            }
+        } else if size >= 3 {
+            b.mode = self.read_way(r, around);
+        }
+
+        b.filter = self.h.filter;
+        if b.filter == 4 {
+            let of = |b: &Option<Block>| b.as_ref().map_or(3, |b| b.filter as usize);
+            let (a, l) = (of(above), of(left));
+            let near = if a == l || a == 3 {
+                l
+            } else if l == 3 {
+                a
+            } else {
+                3
+            };
+            let v = r.tree(&FILTER_TREE, &odds.filters[near]);
+            self.counts.filters[near][v] += 1;
+            b.filter = v as u8;
+        }
+
+        if size >= 3 {
+            let mut moves = [STILL; 2];
+            if b.mode != ZERO {
+                for i in 0..refs {
+                    let found = self.find_moves(row, column, size, b.refs[i], None);
+                    moves[i] = found[(b.mode == NEAR) as usize].coarse(self.h.fine);
+                }
+            }
+            if b.mode == NEW {
+                for i in 0..refs {
+                    moves[i] = self.read_move(r, moves[i])?;
+                }
+            }
+            b.moves = [moves; 4];
+            b.modes = [b.mode; 4];
+            return Ok(());
+        }
+
+        // Quarters, or halves, that each have movements of their own.
+        let mut nearest = None;
+        for k in 0..4 {
+            if size == 1 && k >= 2 || size == 2 && k & 1 == 1 {
+                b.moves[k] = b.moves[if size == 1 { k - 2 } else { k - 1 }];
+                continue;
+            }
+            b.mode = self.read_way(r, around);
+            let mut moves = [STILL; 2];
+            for i in 0..refs {
+                moves[i] = match b.mode {
+                    NEAREST | NEAR => self.find_quarter(row, column, b, k, i),
+                    _ => STILL,
+                };
+            }
+            if b.mode == NEW {
+                let from = match nearest {
+                    Some(m) => m,
+                    None => {
+                        let mut m = [STILL; 2];
+                        for i in 0..refs {
+                            m[i] = self.find_moves(row, column, size, b.refs[i], None)[0].coarse(self.h.fine);
+                        }
+                        nearest = Some(m);
+                        m
+                    }
+                };
+                for i in 0..refs {
+                    moves[i] = self.read_move(r, from[i])?;
+                }
+            }
+            b.moves[k] = moves;
+        }
+        Ok(())
+    }
+
+    fn read_way(&mut self, r: &mut BoolReader, around: usize) -> u8 {
+        let v = r.tree(&INTER_TREE, &self.odds.inter_modes[around]);
+        self.counts.inter_modes[around][v] += 1;
+        NEAREST + v as u8
+    }
+
+    /// Reads how a movement differs from the one that was guessed.
+    fn read_move(&mut self, r: &mut BoolReader, from: Move) -> Result<Move> {
+        let odds = self.odds;
+        let joint = r.tree(&JOINT_TREE, &odds.joints);
+        self.counts.joints[joint] += 1;
+        let fine = self.h.fine && from.is_short();
+        let mut to = from;
+        for k in 0..2 {
+            // The vertical part comes first.
+            if joint & (2 >> k) == 0 {
+                continue;
+            }
+            let v = read_part(r, &odds.moves[k], fine);
+            self.counts.count_move(k, v);
+            if k == 0 {
+                to.y += v;
+            } else {
+                to.x += v;
+            }
+        }
+        if to.x.abs() >= 1 << 14 || to.y.abs() >= 1 << 14 {
+            return err("a VP9 block moves too far");
+        }
+        Ok(to)
+    }
+
+    /// The block at a distance from another one, if it's in the same tile.
+    fn near(&self, row: usize, column: usize, p: &[i32; 2]) -> Option<&Block> {
+        let y = row as i32 + p[0];
+        let x = column as i32 + p[1];
+        if y < 0 || y >= self.h.rows as i32 || x < self.from as i32 || x >= self.to as i32 {
+            return None;
+        }
+        Some(&self.blocks[self.places[y as usize * self.h.columns + x as usize] as usize])
+    }
+
+    /// Guesses movements into a picture from the blocks around and from the picture before. `part` is a quarter.
+    fn find_moves(&self, row: usize, column: usize, size: usize, to: i8, part: Option<usize>) -> [Move; 2] {
+        let mut f = Found { moves: [STILL; 2], count: 0 };
+        self.fill_moves(row, column, size, to, part, &mut f);
+        // They may only reach a little out of the picture.
+        let edge = |at: usize, wide: usize, all: usize| {
+            let start = -(64 * at as i32);
+            (start - 128, start + 64 * (all as i32 - wide as i32) + 128)
+        };
+        let (left, right) = edge(column, WIDE[size], self.h.columns);
+        let (top, bottom) = edge(row, HIGH[size], self.h.rows);
+        f.moves.map(|m| Move { x: m.x.max(left).min(right), y: m.y.max(top).min(bottom) })
+    }
+
+    fn fill_moves(&self, row: usize, column: usize, size: usize, to: i8, part: Option<usize>, f: &mut Found) {
+        let mut any = false;
+        for (i, p) in AROUND[size].iter().enumerate() {
+            let c = match self.near(row, column, p) {
+                Some(c) => c,
+                None => continue,
+            };
+            any = true;
+            let from = match part {
+                Some(k) if i < 2 => [[1, 2], [1, 3], [3, 2], [3, 3]][k][(p[1] == 0) as usize],
+                _ => 3,
+            };
+            for j in 0..2 {
+                if c.refs[j] == to {
+                    if f.add(c.moves[from][j]) {
+                        return;
+                    }
+                    break;
+                }
+            }
+        }
+        let old = if self.h.remembers { Some(&self.old[row * self.h.columns + column]) } else { None };
+        if let Some(o) = old {
+            for j in 0..2 {
+                if o.refs[j] == to {
+                    if f.add(o.moves[j]) {
+                        return;
+                    }
+                    break;
+                }
+            }
+        }
+        // Then those into other pictures.
+        if any {
+            for p in AROUND[size].iter() {
+                if let Some(c) = self.near(row, column, p) {
+                    if self.add_others(f, &c.refs, &c.moves[3], to) {
+                        return;
+                    }
+                }
+            }
+        }
+        if let Some(o) = old {
+            self.add_others(f, &o.refs, &o.moves, to);
+        }
+    }
+
+    /// Adds movements into other pictures, the other way around if those are on the other side.
+    fn add_others(&self, f: &mut Found, refs: &[i8; 2], moves: &[Move; 2], to: i8) -> bool {
+        for j in 0..2 {
+            let k = refs[j];
+            if k <= 0 || k == to || j == 1 && moves[1] == moves[0] {
+                continue;
+            }
+            let turned = self.h.turned[k as usize] != self.h.turned[to as usize];
+            if f.add(if turned { moves[j].turned() } else { moves[j] }) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Guesses the movement of a quarter of a block, for which those before it count too.
+    fn find_quarter(&self, row: usize, column: usize, b: &Block, k: usize, i: usize) -> Move {
+        let size = b.size as usize;
+        let near = b.mode == NEAR;
+        if k == 0 {
+            return self.find_moves(row, column, size, b.refs[i], Some(0))[near as usize];
+        }
+        let own = |k: usize| b.moves[k][i];
+        let last = own(if k == 3 { 2 } else { 0 });
+        if !near {
+            return last;
+        }
+        if k == 3 {
+            for m in [own(1), own(0)] {
+                if m != last {
+                    return m;
+                }
+            }
+        }
+        for m in self.find_moves(row, column, size, b.refs[i], Some(k)) {
+            if m != last {
+                return m;
+            }
+        }
+        STILL
+    }
+
+    /// Fills a block with pixels of other pictures.
+    fn predict(&mut self, b: &Block, row: usize, column: usize) {
+        let size = b.size as usize;
+        for i in 0..if b.is_pair() { 2 } else { 1 } {
+            let k = b.refs[i] as usize - 1;
+            let from = match self.refs[k] {
+                Some(p) => p,
+                None => return,
+            };
+            for p in 0..3 {
+                let (sx, sy) = if p > 0 { (self.h.sx, self.h.sy) } else { (0, 0) };
+                let (wide, high) = (8 * WIDE[size] >> sx, 8 * HIGH[size] >> sy);
+                if size >= 3 {
+                    let place = [column, row, 0, 0, wide, high];
+                    self.predict_part(from, p, k, b, i, b.moves[3][i], &place, wide, high);
+                    continue;
+                }
+                let mut n = 0;
+                for y in (0..high).step_by(4) {
+                    for x in (0..wide).step_by(4) {
+                        // With color of half the width only, the second one takes the wrong quarters, as in libvpx.
+                        let m = |k: usize| b.moves[k][i];
+                        let sum = |all: &[Move]| {
+                            let n = all.len() as i32;
+                            let mean = |v: i32| (v + v.signum() * (n / 2)) / n;
+                            Move { x: mean(all.iter().map(|m| m.x).sum()), y: mean(all.iter().map(|m| m.y).sum()) }
+                        };
+                        let v = match (sx, sy) {
+                            (0, 0) => m(n),
+                            (0, _) => sum(&[m(n), m(n + 2)]),
+                            (_, 0) => sum(&[m(n), m(n + 1)]),
+                            _ => sum(&[m(0), m(1), m(2), m(3)]),
+                        };
+                        n += 1;
+                        self.predict_part(from, p, k, b, i, v, &[column, row, x, y, 4, 4], wide, high);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Fills a part of a block, whose place is a column, a row, pixels from there and a size.
+    fn predict_part(
+        &mut self,
+        from: &Picture,
+        p: usize,
+        k: usize,
+        b: &Block,
+        i: usize,
+        m: Move,
+        place: &[usize; 6],
+        wide: usize,
+        high: usize,
+    ) {
+        let [column, row, x, y, w, h] = *place;
+        let (sx, sy) = if p > 0 { (self.h.sx, self.h.sy) } else { (0, 0) };
+        let px = (8 * column >> sx) + x;
+        let py = (8 * row >> sy) + y;
+        // In 16ths of pixels.
+        let mut mx = m.x << (1 - sx);
+        let mut my = m.y << (1 - sy);
+        let s = &self.scales[k];
+        let (mut fx, mut fy) = (px as i32, py as i32);
+        if !s.same {
+            let edge = |v: i32, at: usize, size: usize, all: usize, shift: usize, wide: usize| {
+                let start = -(64 * at as i32) << (1 - shift);
+                let end = (64 * (all as i32 - size as i32 - at as i32)) << (1 - shift);
+                let reach = (4 + wide as i32) << 4;
+                v.max(start - reach).min(end + reach - 16)
+            };
+            let size = b.size as usize;
+            mx = edge(mx, column, WIDE[size], self.h.columns, sx, wide);
+            my = edge(my, row, HIGH[size], self.h.rows, sy, high);
+            mx = scaled(mx, s.x) + (scaled((8 * column + x) as i32 * 16, s.x) & 15);
+            my = scaled(my, s.y) + (scaled((8 * row + y) as i32 * 16, s.y) & 15);
+            fx = scaled(fx, s.x);
+            fy = scaled(fy, s.y);
+        }
+        let source = Source {
+            x: fx + (mx >> 4),
+            y: fy + (my >> 4),
+            part_x: (mx & 15) as usize,
+            part_y: (my & 15) as usize,
+            step_x: s.step_x,
+            step_y: s.step_y,
+            filter: b.filter as usize,
+            mean: i == 1,
+        };
+        let w = w.min((8 * self.h.columns >> sx) - px);
+        let h = h.min((8 * self.h.rows >> sy) - py);
+        inter(&from.planes[p], &mut self.picture.planes[p], px, py, w, h, &source, &mut self.room);
+    }
+
+    /// Reads the coefficients of a transform, times their steps, and gives how many there are up to the last one.
+    fn read_coefficients(&mut self, r: &mut BoolReader, p: usize, t: usize, kind: usize, near: usize, b: &Block) -> usize {
+        let color = (p > 0) as usize;
+        let from = b.is_inter() as usize;
+        let odds = &self.odds.coefficients[t][color][from];
+        let counts = &mut self.counts.coefficients[t][color][from];
+        // Sines along the rows go with an order by columns, and the other way around.
+        let scan = &self.scans[3 * t + if kind == 3 { 0 } else { kind }];
+        let steps = self.h.steps[b.segment as usize][color];
+        let most = 16usize << (2 * t);
+        let mut near = near;
+        let mut i = 0;
+        let mut ends = true;
+        while i < most {
+            let band = if t == 0 {
+                BANDS_4[i]
+            } else if i < BANDS.len() {
+                BANDS[i]
+            } else {
+                5
+            } as usize;
+            let own = &odds[band][near];
+            let c = &mut counts[band][near];
+            if ends {
+                c[4] += 1;
+                if !r.read(own[0]) {
+                    c[3] += 1;
+                    break;
+                }
+            }
+            let at = scan.order[i] as usize;
+            let mut size = 0;
+            if !r.read(own[1]) {
+                c[0] += 1;
+                // There is always another one after a zero, unless it's the last place.
+                ends = false;
+            } else {
+                let mut v = 1;
+                size = 1;
+                if !r.read(own[2]) {
+                    c[1] += 1;
+                } else {
+                    c[2] += 1;
+                    let rest = &REST[own[2] as usize - 1];
+                    (v, size) = if !r.read(rest[0]) {
+                        if !r.read(rest[1]) {
+                            (2, 2)
+                        } else {
+                            (3 + r.read(rest[2]) as i32, 3)
+                        }
+                    } else {
+                        let kind = if !r.read(rest[3]) {
+                            r.read(rest[4]) as usize
+                        } else if !r.read(rest[5]) {
+                            2 + r.read(rest[6]) as usize
+                        } else {
+                            4 + r.read(rest[7]) as usize
+                        };
+                        let (least, bits) = LARGE[kind];
+                        let mut v = 0;
+                        for &p in bits.iter() {
+                            v = v << 1 | r.read(p) as i32;
+                        }
+                        (least + v, if kind < 2 { 4 } else { 5 })
+                    };
+                }
+                let v = (v * steps[(i > 0) as usize]) >> (t == 3) as u32;
+                self.coefficients[at] = if r.flag() { -v } else { v } as i16 as i32;
+                ends = true;
+            }
+            self.seen[at] = size;
+            i += 1;
+            let n = scan.near[i];
+            near = (1 + self.seen[n[0] as usize] as usize + self.seen[n[1] as usize] as usize) >> 1;
+        }
+        i
+    }
+}
+
+fn read_part(r: &mut BoolReader, o: &MoveOdds, fine: bool) -> i32 {
+    let turned = r.read(o.sign);
+    let class = r.tree(&CLASS_TREE, &o.classes);
+    let mut v = 0;
+    let part;
+    let last;
+    if class == 0 {
+        v = r.read(o.small) as i32;
+        part = r.tree(&PART_TREE, &o.small_parts[v as usize]) as i32;
+        last = o.small_fine;
+    } else {
+        for i in 0..class {
+            v |= (r.read(o.bits[i]) as i32) << i;
+        }
+        part = r.tree(&PART_TREE, &o.parts) as i32;
+        last = o.fine;
+    }
+    let least = if class == 0 { 0 } else { 2 << (class + 2) };
+    let fine = if fine { r.read(last) as i32 } else { 1 };
+    let v = least + (v << 3 | part << 1 | fine) + 1;
+    if turned { -v } else { v }
+}
+
+/// What the blocks above and to the left say of whether this one is the mean of two.
+fn near_pair(above: &Option<Block>, left: &Option<Block>, fixed: i8) -> usize {
+    match (above, left) {
+        (Some(a), Some(l)) => match (a.is_pair(), l.is_pair()) {
+            (false, false) => (a.refs[0] == fixed) as usize ^ (l.refs[0] == fixed) as usize,
+            (false, true) => 2 + (a.refs[0] == fixed || !a.is_inter()) as usize,
+            (true, false) => 2 + (l.refs[0] == fixed || !l.is_inter()) as usize,
+            (true, true) => 4,
+        },
+        (Some(b), None) | (None, Some(b)) => {
+            if b.is_pair() {
+                3
+            } else {
+                (b.refs[0] == fixed) as usize
+            }
+        }
+        (None, None) => 1,
+    }
+}
+
+/// The same for which picture is the other one of two. `at` is where blocks have it.
+fn near_other(above: &Option<Block>, left: &Option<Block>, fixed: i8, others: [i8; 2], at: usize) -> usize {
+    let of = |b: &Block| if b.is_pair() { b.refs[at] } else { b.refs[0] };
+    let last = others[1];
+    match (above, left) {
+        (Some(a), Some(l)) => match (a.is_inter(), l.is_inter()) {
+            (false, false) => 2,
+            (true, false) => 1 + 2 * (of(a) != last) as usize,
+            (false, true) => 1 + 2 * (of(l) != last) as usize,
+            (true, true) => {
+                let (va, vl) = (of(a), of(l));
+                if va == vl && va == last {
+                    return 0;
+                }
+                match (a.is_pair(), l.is_pair()) {
+                    (false, false) => {
+                        if va == fixed && vl == others[0] || vl == fixed && va == others[0] {
+                            4
+                        } else if va == vl {
+                            3
+                        } else {
+                            1
+                        }
+                    }
+                    (true, true) => {
+                        if va == vl {
+                            4
+                        } else {
+                            2
+                        }
+                    }
+                    (pair, _) => {
+                        let (two, one) = if pair { (va, vl) } else { (vl, va) };
+                        if two == last && one != last {
+                            1
+                        } else if one == last && two != last {
+                            2
+                        } else {
+                            4
+                        }
+                    }
+                }
+            }
+        },
+        (Some(b), None) | (None, Some(b)) => {
+            if !b.is_inter() {
+                2
+            } else {
+                (of(b) != last) as usize * if b.is_pair() { 4 } else { 3 }
+            }
+        }
+        (None, None) => 2,
+    }
+}
+
+/// The same for whether a block is taken from the first of the pictures.
+fn near_first(above: &Option<Block>, left: &Option<Block>) -> usize {
+    let one = |b: &Block| {
+        if b.is_pair() {
+            1 + b.uses(1) as usize
+        } else {
+            4 * (b.refs[0] == 1) as usize
+        }
+    };
+    match (above, left) {
+        (Some(a), Some(l)) => match (a.is_inter(), l.is_inter()) {
+            (false, false) => 2,
+            (true, false) => one(a),
+            (false, true) => one(l),
+            (true, true) => match (a.is_pair(), l.is_pair()) {
+                (true, true) => 1 + (a.uses(1) || l.uses(1)) as usize,
+                (false, false) => 2 * (a.refs[0] == 1) as usize + 2 * (l.refs[0] == 1) as usize,
+                (pair, _) => {
+                    let (two, one) = if pair { (a, l) } else { (l, a) };
+                    3 * (one.refs[0] == 1) as usize + two.uses(1) as usize
+                }
+            },
+        },
+        (Some(b), None) | (None, Some(b)) => {
+            if b.is_inter() {
+                one(b)
+            } else {
+                2
+            }
+        }
+        (None, None) => 2,
+    }
+}
+
+/// The same for which of the other two it is.
+fn near_second(above: &Option<Block>, left: &Option<Block>) -> usize {
+    match (above, left) {
+        (Some(a), Some(l)) => match (a.is_inter(), l.is_inter()) {
+            (false, false) => 2,
+            (true, true) => match (a.is_pair(), l.is_pair()) {
+                (true, true) => {
+                    if a.refs == l.refs {
+                        3 * a.uses(2) as usize
+                    } else {
+                        2
+                    }
+                }
+                (false, false) => match (a.refs[0], l.refs[0]) {
+                    (1, 1) => 3,
+                    (1, k) | (k, 1) => 4 * (k == 2) as usize,
+                    (j, k) => 2 * (j == 2) as usize + 2 * (k == 2) as usize,
+                },
+                (pair, _) => {
+                    let (two, one) = if pair { (a, l) } else { (l, a) };
+                    let used = two.uses(2) as usize;
+                    match one.refs[0] {
+                        2 => 3 + used,
+                        3 => used,
+                        _ => 1 + 2 * used,
+                    }
+                }
+            },
+            (first, _) => {
+                let b = if first { a } else { l };
+                if b.is_pair() {
+                    1 + 2 * b.uses(2) as usize
+                } else if b.refs[0] == 1 {
+                    3
+                } else {
+                    4 * (b.refs[0] == 2) as usize
+                }
+            }
+        },
+        (Some(b), None) | (None, Some(b)) => {
+            if !b.is_inter() || b.refs[0] == 1 && !b.is_pair() {
+                2
+            } else if b.is_pair() {
+                3 * b.uses(2) as usize
+            } else {
+                4 * (b.refs[0] == 2) as usize
+            }
+        }
+        (None, None) => 2,
+    }
+}

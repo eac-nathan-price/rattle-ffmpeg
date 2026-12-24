@@ -181,11 +181,8 @@ impl MkvMuxer {
                 put_number(&mut v, 0x54ba, s.height as u64);
             }
             let mut c = Vec::new();
-            match s.color.matrix {
-                Matrix::Bt709 => put_number(&mut c, 0x55b1, 1),
-                Matrix::Bt601 => put_number(&mut c, 0x55b1, 6),
-                Matrix::Bt2020 => put_number(&mut c, 0x55b1, 9),
-                Matrix::Unknown => {}
+            if s.color.matrix != Matrix::Unknown {
+                put_number(&mut c, 0x55b1, s.color.matrix.number() as u64);
             }
             match s.color.range {
                 Range::Limited => put_number(&mut c, 0x55b9, 1),

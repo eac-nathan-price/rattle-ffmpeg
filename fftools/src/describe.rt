@@ -31,7 +31,9 @@ pub fn display_aspect(w: usize, h: usize, sar: Rational) -> Rational {
 
 pub fn matrix_name(m: Matrix) -> &'static str {
     match m {
+        Matrix::Rgb => "gbr",
         Matrix::Bt709 => "bt709",
+        Matrix::Bt470bg => "bt470bg",
         Matrix::Bt601 => "smpte170m",
         Matrix::Bt2020 => "bt2020nc",
         _ => "unknown",
@@ -60,7 +62,10 @@ pub fn range_of(s: &StreamInfo) -> &'static str {
 }
 
 pub fn is_progressive(s: &StreamInfo) -> bool {
-    matches!(s.codec, CodecId::H264 | CodecId::Vp8 | CodecId::Vp9) || s.codec == CodecId::RawVideo && s.tag == "I420"
+    // VP9 doesn't say so itself, but Matroska does. IVF gives streams a tag.
+    matches!(s.codec, CodecId::H264 | CodecId::Vp8)
+        || s.codec == CodecId::Vp9 && s.tag.is_empty()
+        || s.codec == CodecId::RawVideo && s.tag == "I420"
 }
 
 /// The name of the samples that the decoder gives. A `p` at the end says that each channel is apart.

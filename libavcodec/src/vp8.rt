@@ -3,10 +3,23 @@
 use crate::codec::Decoder;
 use crate::vp8tab::*;
 use avutil::bits::BitReader;
+use avutil::color::{ColorInfo, Matrix, Range};
 use avutil::error::{err, Result};
 use avutil::frame::{Frame, Packet, PictureType, Plane, VideoFrame};
 use avutil::pixfmt::PixFmt;
 use avutil::stream::{CodecId, StreamInfo};
+
+/// The matrices that VP9 has numbers for.
+pub const VP9_MATRICES: [Matrix; 8] = [
+    Matrix::Unknown,
+    Matrix::Bt470bg,
+    Matrix::Bt709,
+    Matrix::Bt601,
+    Matrix::Unknown,
+    Matrix::Bt2020,
+    Matrix::Unknown,
+    Matrix::Rgb,
+];
 
 /// Finds the profile and the pixel format of VP8 or VP9 in the first packet, as few containers say them.
 pub fn describe(b: &[u8], info: &mut StreamInfo) {
@@ -32,23 +45,45 @@ pub fn describe(b: &[u8], info: &mut StreamInfo) {
     if r.get(24) != 0x49_8342 || profile > 1 {
         return;
     }
-    let rgb = r.get(3) == 7;
+    let matrix = VP9_MATRICES[r.get(3) as usize];
+    let rgb = matrix == Matrix::Rgb;
+    info.color.matrix = matrix;
+    info.color.range = Range::Full;
     let (sx, sy) = if rgb {
         (0, 0)
     } else {
-        r.skip(1);
+        if !r.flag() {
+            info.color.range = Range::Limited;
+        }
         if profile == 1 { (r.get(1), r.get(1)) } else { (1, 1) }
     };
     info.pix_fmt = match (rgb, sx, sy) {
         (true, _, _) => PixFmt::Gbrp,
         (_, 1, 1) => PixFmt::Yuv420p,
-        (_, 1, 0) => PixFmt::Yuv422p,
+        (_, 1, _) => PixFmt::Yuv422p,
+        (_, _, 1) => PixFmt::Yuv440p,
         _ => PixFmt::Yuv444p,
     };
 }
 
-/// Reads bits that were packed by how likely they were.
-struct BoolReader<'a> {
+/// Whether a packet of VP8 or VP9 starts with a picture that needs no other one.
+pub fn is_key(codec: CodecId, b: &[u8]) -> bool {
+    if b.is_empty() {
+        return false;
+    }
+    if codec == CodecId::Vp8 {
+        return b[0] & 1 == 0;
+    }
+    if codec != CodecId::Vp9 {
+        return true;
+    }
+    // The marker, the profile, whether an earlier picture is shown again, and the kind.
+    let past = if b[0] >> 4 & 3 == 3 { 1 } else { 0 };
+    b[0] >> (2 - past) & 3 == 0
+}
+
+/// Reads bits that were packed by how likely they were, in VP8 and in VP9.
+pub struct BoolReader<'a> {
     bytes: &'a [u8],
     pos: usize,
     value: u64,
@@ -58,7 +93,7 @@ struct BoolReader<'a> {
 }
 
 impl<'a> BoolReader<'a> {
-    fn new(bytes: &'a [u8]) -> BoolReader<'a> {
+    pub fn new(bytes: &'a [u8]) -> BoolReader<'a> {
         BoolReader { bytes, pos: 0, value: 0, range: 255, count: -8 }
     }
 
@@ -77,7 +112,7 @@ impl<'a> BoolReader<'a> {
 
     /// A bit that is 0 with odds of `p` in 256.
     #[inline]
-    fn read(&mut self, p: u8) -> bool {
+    pub fn read(&mut self, p: u8) -> bool {
         if self.count < 0 {
             self.fill();
         }
@@ -97,16 +132,21 @@ impl<'a> BoolReader<'a> {
         bit
     }
 
-    fn flag(&mut self) -> bool {
+    pub fn flag(&mut self) -> bool {
         self.read(128)
     }
 
-    fn number(&mut self, n: u32) -> u32 {
+    pub fn number(&mut self, n: u32) -> u32 {
         let mut v = 0;
         for _ in 0..n {
             v = v << 1 | self.flag() as u32;
         }
         v
+    }
+
+    /// Whether more was read than there is. The last 8 bits have to stay, as in libvpx.
+    pub fn is_past_end(&self) -> bool {
+        self.pos >= self.bytes.len() && 8 * (self.pos - self.bytes.len()) as i32 > self.count
     }
 
     /// A number that has its sign after it, if there is one at all.
@@ -119,7 +159,7 @@ impl<'a> BoolReader<'a> {
     }
 
     /// Walks a tree, whose leaves are the numbers up to 0, negated.
-    fn tree(&mut self, tree: &[i8], odds: &[u8]) -> usize {
+    pub fn tree(&mut self, tree: &[i8], odds: &[u8]) -> usize {
         let mut i = 0;
         loop {
             let next = tree[i + self.read(odds[i >> 1]) as usize];
@@ -1511,6 +1551,7 @@ impl Decoder for Vp8Decoder {
             f.pts = packet.pts;
             f.duration = packet.duration;
             f.key = key;
+            f.color = ColorInfo { matrix: Matrix::Bt470bg, range: Range::Limited };
             f.kind = if key { PictureType::I } else { PictureType::P };
             out.push(Frame::Video(f));
         }

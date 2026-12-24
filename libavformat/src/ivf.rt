@@ -1,0 +1,184 @@
+//! IVF: VP8, VP9 or AV1 with a length and a time before each picture.
+
+use crate::format::{Container, Demuxer, Muxer};
+use avcodec::vp8;
+use avutil::dict::Dict;
+use avutil::error::{err, Result};
+use avutil::frame::Packet;
+use avutil::io::{Sink, Source};
+use avutil::rational::{rescale, Rational};
+use avutil::stream::{CodecId, StreamInfo};
+
+const TAGS: [(&[u8; 4], CodecId); 3] = [(b"VP80", CodecId::Vp8), (b"VP90", CodecId::Vp9), (b"AV01", CodecId::Av1)];
+
+const MICROSECONDS: Rational = Rational { num: 1, den: 1_000_000 };
+
+struct Entry {
+    pos: u64,
+    size: usize,
+    time: i64,
+}
+
+pub struct IvfDemuxer {
+    source: Source,
+    container: Container,
+    entries: Vec<Entry>,
+    next: usize,
+}
+
+impl IvfDemuxer {
+    pub fn new(mut source: Source) -> Result<IvfDemuxer> {
+        let head = source.read(32)?;
+        let mut codec = CodecId::None;
+        for (tag, id) in TAGS.iter() {
+            if &head[8..12] == &tag[..] {
+                codec = *id;
+            }
+        }
+        if !head.starts_with(b"DKIF") || codec == CodecId::None {
+            return err("not an IVF file that holds VP8, VP9 or AV1");
+        }
+        let word = |at: usize| u32::from_le_bytes([head[at], head[at + 1], head[at + 2], head[at + 3]]);
+        let (den, num) = (word(16), word(20));
+        if num == 0 || den == 0 || num > i32::MAX as u32 || den > i32::MAX as u32 {
+            return err("ivf: bad time base");
+        }
+        let mut entries = Vec::new();
+        source.seek(u16::from_le_bytes([head[6], head[7]]) as u64);
+        while source.left() >= 12 {
+            let pos = source.pos();
+            let size = source.le32()? as usize;
+            let time = source.le32()? as i64 | (source.le32()? as i64) << 32;
+            // A time that's far out comes from damage, and could overflow later.
+            if size as u64 > source.left() || time.unsigned_abs() > 1 << 48 {
+                break;
+            }
+            source.skip(size as u64);
+            entries.push(Entry { pos, size, time });
+        }
+
+        let size = |at: usize| u16::from_le_bytes([head[at], head[at + 1]]) as usize;
+        let mut s = StreamInfo::video(codec, size(12), size(14), Rational::new(25, 1));
+        s.time_base = Rational::new(num as i64, den as i64);
+        s.tag = String::from_utf8_lossy(&head[8..12]).to_string();
+        s.start_time = entries.first().map_or(0, |e| e.time);
+        s.frames = word(24) as i64;
+        s.duration = s.frames;
+        // The time base is the rate, unless it's too fine for that.
+        s.frame_rate = s.time_base.inverse();
+        if num as u64 * 1000 <= den as u64 {
+            if let (Some(a), Some(b)) = (entries.first(), entries.last()) {
+                if b.time > a.time {
+                    let n = (entries.len() - 1) as f64;
+                    s.frame_rate = Rational::usual_rate(n * den as f64 / ((b.time - a.time) as f64 * num as f64));
+                }
+            }
+        }
+        if let Some(e) = entries.first() {
+            source.seek(e.pos + 12);
+            let b = source.peek(32)?;
+            vp8::describe(&b, &mut s);
+        }
+        let mut c = Container::new("ivf");
+        c.start_time = rescale(s.start_time, s.time_base, MICROSECONDS);
+        c.duration = rescale(s.duration, s.time_base, MICROSECONDS);
+        c.streams.push(s);
+        Ok(IvfDemuxer { source, container: c, entries, next: 0 })
+    }
+}
+
+impl Demuxer for IvfDemuxer {
+    fn container(&self) -> &Container {
+        &self.container
+    }
+
+    fn next_packet(&mut self) -> Result<Option<Packet>> {
+        let e = match self.entries.get(self.next) {
+            Some(e) => e,
+            None => return Ok(None),
+        };
+        self.next += 1;
+        self.source.seek(e.pos + 12);
+        let s = &self.container.streams[0];
+        let mut p = Packet::new(self.source.read(e.size)?);
+        p.key = vp8::is_key(s.codec, &p.bytes);
+        p.pts = e.time;
+        p.dts = e.time;
+        p.duration = (s.time_base.num as i64 * 1000 > s.time_base.den as i64) as i64;
+        p.pos = e.pos as i64;
+        Ok(Some(p))
+    }
+
+    fn seek_to(&mut self, us: i64) -> Result<bool> {
+        let s = &self.container.streams[0];
+        let at = rescale(us, MICROSECONDS, s.time_base);
+        let mut to = 0;
+        for i in 0..self.entries.len() {
+            let e = &self.entries[i];
+            if e.time > at {
+                break;
+            }
+            self.source.seek(e.pos + 12);
+            if vp8::is_key(s.codec, &self.source.peek(16)?) {
+                to = i;
+            }
+        }
+        self.next = to;
+        Ok(true)
+    }
+}
+
+pub struct IvfMuxer {
+    sink: Sink,
+    count: u32,
+}
+
+impl IvfMuxer {
+    pub fn new(sink: Sink) -> IvfMuxer {
+        IvfMuxer { sink, count: 0 }
+    }
+}
+
+impl Muxer for IvfMuxer {
+    fn start(&mut self, streams: &mut Vec<StreamInfo>, _metadata: &Dict) -> Result<()> {
+        if streams.len() != 1 {
+            return err("ivf holds exactly one stream");
+        }
+        let s = &streams[0];
+        let mut head = Vec::new();
+        for (tag, id) in TAGS.iter() {
+            if *id == s.codec {
+                head.extend_from_slice(b"DKIF\0\0\x20\0");
+                head.extend_from_slice(&tag[..]);
+            }
+        }
+        if head.is_empty() {
+            return err("ivf holds only VP8, VP9 and AV1");
+        }
+        head.extend_from_slice(&(s.width as u16).to_le_bytes());
+        head.extend_from_slice(&(s.height as u16).to_le_bytes());
+        head.extend_from_slice(&(s.time_base.den as u32).to_le_bytes());
+        head.extend_from_slice(&(s.time_base.num as u32).to_le_bytes());
+        head.extend_from_slice(&u32::MAX.to_le_bytes());
+        head.extend_from_slice(&0u32.to_le_bytes());
+        self.sink.write(&head)
+    }
+
+    fn put(&mut self, p: &Packet) -> Result<()> {
+        self.count += 1;
+        self.sink.write(&(p.bytes.len() as u32).to_le_bytes())?;
+        self.sink.write(&p.pts.to_le_bytes())?;
+        self.sink.write(&p.bytes)
+    }
+
+    fn end(&mut self, _streams: &[StreamInfo]) -> Result<()> {
+        if self.sink.can_seek() {
+            self.sink.patch(24, &self.count.to_le_bytes())?;
+        }
+        self.sink.finish()
+    }
+
+    fn size(&self) -> u64 {
+        self.sink.pos()
+    }
+}

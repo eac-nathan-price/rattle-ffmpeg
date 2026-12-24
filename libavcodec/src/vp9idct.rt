@@ -1,0 +1,338 @@
+//! VP9's transforms, from coefficients back to differences between pixels.
+
+use avutil::frame::Plane;
+
+/// The cosines of n / 64 of a half turn, times 16384.
+const COS: [i32; 32] = [
+    16384, 16364, 16305, 16207, 16069, 15893, 15679, 15426, 15137, 14811, 14449, 14053, 13623, 13160, 12665, 12140,
+    11585, 11003, 10394, 9760, 9102, 8423, 7723, 7005, 6270, 5520, 4756, 3981, 3196, 2404, 1606, 804,
+];
+
+/// Sines of n / 9 of a half turn, times 16384 * 2 / 3 * the square root of 2.
+const SIN: [i32; 5] = [0, 5283, 9929, 13377, 15212];
+
+/// Takes off the scale of the cosines. All steps are kept in 16 bits, so that no sum can overflow.
+#[inline]
+fn down(v: i32) -> i32 {
+    ((v + 8192) >> 14) as i16 as i32
+}
+
+#[inline]
+fn short(v: i32) -> i32 {
+    v as i16 as i32
+}
+
+/// Turns a pair by an angle: `a * cos(n) - b * sin(n)` and `a * sin(n) + b * cos(n)`.
+#[inline]
+fn turn(a: i32, b: i32, n: usize) -> (i32, i32) {
+    let c = COS[n];
+    let s = COS[32 - n];
+    (down(a * c - b * s), down(a * s + b * c))
+}
+
+/// The difference and the sum, times the square root of a half.
+#[inline]
+fn halve(a: i32, b: i32) -> (i32, i32) {
+    (down((b - a) * COS[16]), down((a + b) * COS[16]))
+}
+
+#[inline]
+fn dct4(a: i32, b: i32, c: i32, d: i32) -> [i32; 4] {
+    let s0 = down((a + c) * COS[16]);
+    let s1 = down((a - c) * COS[16]);
+    let (s2, s3) = turn(b, d, 24);
+    [short(s0 + s3), short(s1 + s2), short(s1 - s2), short(s0 - s3)]
+}
+
+fn dct8(x: &[i32; 8]) -> [i32; 8] {
+    let e = dct4(x[0], x[2], x[4], x[6]);
+    let (a4, a7) = turn(x[1], x[7], 28);
+    let (a5, a6) = turn(x[5], x[3], 12);
+    let b4 = short(a4 + a5);
+    let b7 = short(a6 + a7);
+    let (b5, b6) = halve(short(a4 - a5), short(a7 - a6));
+    [
+        short(e[0] + b7),
+        short(e[1] + b6),
+        short(e[2] + b5),
+        short(e[3] + b4),
+        short(e[3] - b4),
+        short(e[2] - b5),
+        short(e[1] - b6),
+        short(e[0] - b7),
+    ]
+}
+
+fn dct16(x: &[i32; 16]) -> [i32; 16] {
+    let e = dct8(&[x[0], x[2], x[4], x[6], x[8], x[10], x[12], x[14]]);
+    let (a0, a7) = turn(x[1], x[15], 30);
+    let (a1, a6) = turn(x[9], x[7], 14);
+    let (a2, a5) = turn(x[5], x[11], 22);
+    let (a3, a4) = turn(x[13], x[3], 6);
+
+    let b0 = short(a0 + a1);
+    let b3 = short(a2 + a3);
+    let b4 = short(a4 + a5);
+    let b7 = short(a6 + a7);
+    let (b1, b6) = turn(short(a7 - a6), short(a0 - a1), 24);
+    let (b2, b5) = turn(-short(a3 - a2), short(a4 - a5), 24);
+
+    let (c2, c5) = halve(short(b1 - b2), short(b6 - b5));
+    let (c3, c4) = halve(short(b0 - b3), short(b7 - b4));
+    let o = [short(b4 + b7), short(b5 + b6), c5, c4, c3, c2, short(b1 + b2), short(b0 + b3)];
+    let mut r = [0; 16];
+    for i in 0..8 {
+        r[i] = short(e[i] + o[i]);
+        r[15 - i] = short(e[i] - o[i]);
+    }
+    r
+}
+
+fn dct32(x: &[i32; 32]) -> [i32; 32] {
+    let mut even = [0; 16];
+    for i in 0..16 {
+        even[i] = x[2 * i];
+    }
+    let e = dct16(&even);
+
+    // Pairs from the outside to the inside: 0 with 15, 1 with 14 and so on.
+    let mut a = [0; 16];
+    const PAIRS: [(usize, usize, usize); 8] =
+        [(1, 31, 31), (17, 15, 15), (9, 23, 23), (25, 7, 7), (5, 27, 27), (21, 11, 11), (13, 19, 19), (29, 3, 3)];
+    for i in 0..8 {
+        let (p, q, n) = PAIRS[i];
+        let (u, v) = turn(x[p], x[q], n);
+        a[i] = u;
+        a[15 - i] = v;
+    }
+
+    let mut b = [0; 16];
+    for i in 0..4 {
+        let k = 4 * i;
+        b[k] = short(a[k] + a[k + 1]);
+        b[k + 1] = short(a[k] - a[k + 1]);
+        b[k + 2] = short(a[k + 3] - a[k + 2]);
+        b[k + 3] = short(a[k + 2] + a[k + 3]);
+    }
+    (b[1], b[14]) = turn(b[14], b[1], 28);
+    (b[2], b[13]) = turn(-b[2], b[13], 28);
+    (b[5], b[10]) = turn(b[10], b[5], 12);
+    (b[6], b[9]) = turn(-b[6], b[9], 12);
+
+    let mut c = [0; 16];
+    for i in 0..2 {
+        let k = 8 * i;
+        c[k] = short(b[k] + b[k + 3]);
+        c[k + 1] = short(b[k + 1] + b[k + 2]);
+        c[k + 2] = short(b[k + 1] - b[k + 2]);
+        c[k + 3] = short(b[k] - b[k + 3]);
+        c[k + 4] = short(b[k + 7] - b[k + 4]);
+        c[k + 5] = short(b[k + 6] - b[k + 5]);
+        c[k + 6] = short(b[k + 5] + b[k + 6]);
+        c[k + 7] = short(b[k + 4] + b[k + 7]);
+    }
+    (c[2], c[13]) = turn(c[13], c[2], 24);
+    (c[3], c[12]) = turn(c[12], c[3], 24);
+    (c[4], c[11]) = turn(-c[4], c[11], 24);
+    (c[5], c[10]) = turn(-c[5], c[10], 24);
+
+    let mut o = [0; 16];
+    for i in 0..4 {
+        o[i] = short(c[i] + c[7 - i]);
+        o[15 - i] = short(c[8 + i] + c[15 - i]);
+        let (u, v) = halve(short(c[i] - c[7 - i]), short(c[15 - i] - c[8 + i]));
+        o[7 - i] = u;
+        o[8 + i] = v;
+    }
+    let mut r = [0; 32];
+    for i in 0..16 {
+        r[i] = short(e[i] + o[15 - i]);
+        r[31 - i] = short(e[i] - o[15 - i]);
+    }
+    r
+}
+
+fn sine4(x: &[i32]) -> [i32; 4] {
+    let s0 = SIN[1] * x[0] + SIN[4] * x[2] + SIN[2] * x[3];
+    let s1 = SIN[2] * x[0] - SIN[1] * x[2] - SIN[4] * x[3];
+    let s2 = SIN[3] * short(x[0] - x[2] + x[3]);
+    let s3 = SIN[3] * x[1];
+    [down(s0 + s3), down(s1 + s3), down(s2), down(s0 + s1 - s3)]
+}
+
+/// Two pairs turned by angles, and their sums and differences.
+#[inline]
+fn cross(a: i32, b: i32, n: usize, c: i32, d: i32, m: usize) -> [i32; 4] {
+    let s0 = COS[n] * a + COS[32 - n] * b;
+    let s1 = COS[32 - n] * a - COS[n] * b;
+    let s2 = COS[m] * c + COS[32 - m] * d;
+    let s3 = COS[32 - m] * c - COS[m] * d;
+    [down(s0 + s2), down(s1 + s3), down(s0 - s2), down(s1 - s3)]
+}
+
+/// The same for pairs that turn in opposite ways.
+#[inline]
+fn opposed(a: i32, b: i32, c: i32, d: i32, n: usize) -> [i32; 4] {
+    let s0 = COS[n] * a + COS[32 - n] * b;
+    let s1 = COS[32 - n] * a - COS[n] * b;
+    let s2 = COS[n] * d - COS[32 - n] * c;
+    let s3 = COS[n] * c + COS[32 - n] * d;
+    [down(s0 + s2), down(s1 + s3), down(s0 - s2), down(s1 - s3)]
+}
+
+fn sine8(x: &[i32; 8]) -> [i32; 8] {
+    let [a0, a1, a4, a5] = cross(x[7], x[0], 2, x[3], x[4], 18);
+    let [a2, a3, a6, a7] = cross(x[5], x[2], 10, x[1], x[6], 26);
+    let [b4, b5, b6, b7] = opposed(a4, a5, a6, a7, 8);
+    let b2 = short(a0 - a2);
+    let b3 = short(a1 - a3);
+    let h = COS[16];
+    [
+        short(a0 + a2),
+        short(-b4),
+        down(h * (b6 + b7)),
+        short(-down(h * (b2 + b3))),
+        down(h * (b2 - b3)),
+        short(-down(h * (b6 - b7))),
+        b5,
+        short(-short(a1 + a3)),
+    ]
+}
+
+fn sine16(x: &[i32; 16]) -> [i32; 16] {
+    let [a0, a1, a8, a9] = cross(x[15], x[0], 1, x[7], x[8], 17);
+    let [a2, a3, a10, a11] = cross(x[13], x[2], 5, x[5], x[10], 21);
+    let [a4, a5, a12, a13] = cross(x[11], x[4], 9, x[3], x[12], 25);
+    let [a6, a7, a14, a15] = cross(x[9], x[6], 13, x[1], x[14], 29);
+
+    let b0 = short(a0 + a4);
+    let b1 = short(a1 + a5);
+    let b2 = short(a2 + a6);
+    let b3 = short(a3 + a7);
+    let b4 = short(a0 - a4);
+    let b5 = short(a1 - a5);
+    let b6 = short(a2 - a6);
+    let b7 = short(a3 - a7);
+    let [b8, b9, b12, b13] = opposed(a8, a9, a12, a13, 4);
+    let [b10, b11, b14, b15] = opposed(a10, a11, a14, a15, 20);
+
+    let c2 = short(b0 - b2);
+    let c3 = short(b1 - b3);
+    let [c4, c5, c6, c7] = opposed(b4, b5, b6, b7, 8);
+    let c10 = short(b8 - b10);
+    let c11 = short(b9 - b11);
+    let [c12, c13, c14, c15] = opposed(b12, b13, b14, b15, 8);
+
+    let h = COS[16];
+    [
+        short(b0 + b2),
+        short(-short(b8 + b10)),
+        c12,
+        short(-c4),
+        down(h * (c6 + c7)),
+        down(-h * (c14 + c15)),
+        down(h * (c10 + c11)),
+        down(-h * (c2 + c3)),
+        down(h * (c2 - c3)),
+        down(h * (c11 - c10)),
+        down(h * (c14 - c15)),
+        down(h * (c7 - c6)),
+        c5,
+        short(-c13),
+        short(b9 + b11),
+        short(-short(b1 + b3)),
+    ]
+}
+
+/// Turns one row or column, `x[..4 << size]`, into another.
+fn line(x: &[i32; 32], size: usize, sine: bool, to: &mut [i32]) {
+    match size {
+        0 => to[..4].copy_from_slice(&if sine { sine4(&x[..4]) } else { dct4(x[0], x[1], x[2], x[3]) }),
+        1 => {
+            let mut v = [0; 8];
+            v.copy_from_slice(&x[..8]);
+            to[..8].copy_from_slice(&if sine { sine8(&v) } else { dct8(&v) });
+        }
+        2 => {
+            let mut v = [0; 16];
+            v.copy_from_slice(&x[..16]);
+            to[..16].copy_from_slice(&if sine { sine16(&v) } else { dct16(&v) });
+        }
+        _ => to[..32].copy_from_slice(&dct32(x)),
+    }
+}
+
+#[inline]
+fn add_to(p: &mut u8, v: i32) {
+    *p = (*p as i32 + v).clamp(0, 255) as u8;
+}
+
+/// Turns coefficients into differences, adds them to a block of `4 << size` pixels, and clears them.
+/// `kind` has 1 for sines down the columns and 2 for sines along the rows, `count` how many coefficients were read.
+pub fn add(c: &mut [i32], size: usize, kind: usize, count: usize, plane: &mut Plane, x: usize, y: usize) {
+    let n = 4usize << size;
+    let shift = [4, 5, 6, 6][size];
+    let round = 1 << (shift - 1);
+    let stride = plane.stride;
+    if count == 1 && kind == 0 {
+        let v = down(down(c[0] * COS[16]) * COS[16]);
+        let v = (v + round) >> shift;
+        c[0] = 0;
+        for i in 0..n {
+            let at = (y + i) * stride + x;
+            for p in &mut plane.bytes[at..at + n] {
+                add_to(p, v);
+            }
+        }
+        return;
+    }
+    let mut rows = [0; 1024];
+    let mut v = [0; 32];
+    for i in 0..n {
+        let row = &mut c[i * n..(i + 1) * n];
+        if row.iter().all(|&v| v == 0) {
+            continue;
+        }
+        v[..n].copy_from_slice(row);
+        line(&v, size, kind & 2 != 0, &mut rows[i * n..(i + 1) * n]);
+        row.fill(0);
+    }
+    let mut column = [0; 32];
+    for j in 0..n {
+        for i in 0..n {
+            v[i] = rows[i * n + j];
+        }
+        line(&v, size, kind & 1 != 0, &mut column);
+        let mut at = y * stride + x + j;
+        for i in 0..n {
+            add_to(&mut plane.bytes[at], (column[i] + round) >> shift);
+            at += stride;
+        }
+    }
+}
+
+#[inline]
+fn lossless4(a: i32, c: i32, d: i32, b: i32) -> [i32; 4] {
+    let a = a + c;
+    let d = d - b;
+    let e = (a - d) >> 1;
+    let b = e - b;
+    let c = e - c;
+    [short(a - b), short(b), short(c), short(d + c)]
+}
+
+/// The same for a block of 4 by 4 pixels that is coded with no loss.
+pub fn add_lossless(c: &mut [i32], plane: &mut Plane, x: usize, y: usize) {
+    let mut rows = [[0; 4]; 4];
+    for i in 0..4 {
+        let r = &c[4 * i..4 * i + 4];
+        rows[i] = lossless4(r[0] >> 2, r[1] >> 2, r[2] >> 2, r[3] >> 2);
+    }
+    c[..16].fill(0);
+    for j in 0..4 {
+        let v = lossless4(rows[0][j], rows[1][j], rows[2][j], rows[3][j]);
+        for i in 0..4 {
+            add_to(&mut plane.bytes[(y + i) * plane.stride + x + j], v[i]);
+        }
+    }
+}

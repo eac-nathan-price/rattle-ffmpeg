@@ -98,6 +98,8 @@ pub struct OutStream {
     pub fit: Fit,
     pub max_frames: u64,
     pub trim: Chain,
+    /// Whether all pictures get the size of the first one.
+    pub scaled: bool,
     encoder: Option<Box<dyn Encoder>>,
     /// For subtitles that change their kind.
     pub converter: Option<TextConverter>,
@@ -139,6 +141,7 @@ impl OutStream {
             fit: Fit::Variable,
             max_frames: u64::MAX,
             trim: Chain::new(),
+            scaled: true,
             encoder: None,
             converter: None,
             info: None,

@@ -1,0 +1,444 @@
+//! VP9's loop filter, which smooths the edges between blocks.
+
+use crate::vp9tab::*;
+use avutil::frame::Plane;
+
+/// How much a filter smooths and what it leaves alone.
+#[derive(Clone, Copy)]
+pub struct Limits {
+    inside: i32,
+    edge: i32,
+    sharp: i32,
+}
+
+/// The limits for each level.
+pub fn limits(sharpness: i32) -> Vec<Limits> {
+    let mut all = Vec::with_capacity(64);
+    for level in 0..64i32 {
+        let mut inside = level >> ((sharpness > 0) as i32 + (sharpness > 4) as i32);
+        if sharpness > 0 {
+            inside = inside.min(9 - sharpness);
+        }
+        inside = inside.max(1);
+        all.push(Limits { inside, edge: 2 * (level + 2) + inside, sharp: level >> 4 });
+    }
+    all
+}
+
+/// The edges to smooth in 64 by 64 pixels, a bit for each 8 by 8.
+#[derive(Clone)]
+pub struct Edges {
+    /// Edges on the left and above, by the size of the transform. Those of 32 by 32 end up with those of 16 by 16.
+    left: [u64; 4],
+    above: [u64; 4],
+    /// Edges between blocks of 4 by 4.
+    inside: u64,
+    /// The same for color that has half the width and height.
+    left_color: [u16; 4],
+    above_color: [u16; 4],
+    inside_color: u16,
+    levels: [u8; 64],
+}
+
+const LEFT_OF: [u64; 4] = [u64::MAX, u64::MAX, 0x5555_5555_5555_5555, 0x1111_1111_1111_1111];
+const TOP_OF: [u64; 4] = [u64::MAX, u64::MAX, 0x00ff_00ff_00ff_00ff, 0x0000_00ff_0000_00ff];
+const LEFT_OF_COLOR: [u16; 4] = [0xffff, 0xffff, 0x5555, 0x1111];
+const TOP_OF_COLOR: [u16; 4] = [0xffff, 0xffff, 0x0f0f, 0x000f];
+
+/// What the filter needs to know of a block.
+#[derive(Clone, Copy)]
+pub struct Cell {
+    /// A place in the tables by size.
+    pub size: u8,
+    pub transform: u8,
+    /// The size of color's transforms.
+    pub transform_color: u8,
+    /// Whether there is nothing in it but a prediction from another picture.
+    pub whole: bool,
+    pub level: u8,
+}
+
+impl Edges {
+    pub fn new() -> Edges {
+        Edges {
+            left: [0; 4],
+            above: [0; 4],
+            inside: 0,
+            left_color: [0; 4],
+            above_color: [0; 4],
+            inside_color: 0,
+            levels: [0; 64],
+        }
+    }
+
+    /// Adds a block at a row and a column of 8 pixels, of which `w` by `h` are in the picture.
+    pub fn add(&mut self, c: &Cell, row: usize, column: usize, w: usize, h: usize) {
+        if c.level == 0 {
+            return;
+        }
+        let shift = column + 8 * row;
+        for i in 0..h.min(8 - row) {
+            self.levels[shift + 8 * i..shift + 8 * i + w.min(8 - column)].fill(c.level);
+        }
+        let size = c.size as usize;
+        let t = c.transform as usize;
+        self.above[t] |= TOP_EDGES[size] << shift;
+        self.left[t] |= LEFT_EDGES[size] << shift;
+        if !c.whole {
+            self.above[t] |= (INSIDE[size] & TOP_OF[t]) << shift;
+            self.left[t] |= (INSIDE[size] & LEFT_OF[t]) << shift;
+            if t == 0 {
+                self.inside |= INSIDE[size] << shift;
+            }
+        }
+        if row & 1 == 1 || column & 1 == 1 {
+            return;
+        }
+        let shift = (column >> 1) + 4 * (row >> 1);
+        let t = c.transform_color as usize;
+        self.above_color[t] |= TOP_EDGES_COLOR[size] << shift;
+        self.left_color[t] |= LEFT_EDGES_COLOR[size] << shift;
+        if !c.whole {
+            self.above_color[t] |= (INSIDE_COLOR[size] & TOP_OF_COLOR[t]) << shift;
+            self.left_color[t] |= (INSIDE_COLOR[size] & LEFT_OF_COLOR[t]) << shift;
+            if t == 0 {
+                self.inside_color |= INSIDE_COLOR[size] << shift;
+            }
+        }
+    }
+
+    /// Leaves out what is outside of the picture, of which `rows` and `columns` are left here.
+    fn trim(&mut self, rows: usize, columns: usize, first: bool) {
+        self.left[2] |= self.left[3];
+        self.above[2] |= self.above[3];
+        self.left_color[2] |= self.left_color[3];
+        self.above_color[2] |= self.above_color[3];
+
+        // Blocks of 4 by 4 have the wider filter at each 32 pixels.
+        let edge = LEFT_OF[3];
+        self.left[1] |= self.left[0] & edge;
+        self.left[0] &= !edge;
+        let edge = TOP_OF[3];
+        self.above[1] |= self.above[0] & edge;
+        self.above[0] &= !edge;
+        let edge = LEFT_OF_COLOR[3];
+        self.left_color[1] |= self.left_color[0] & edge;
+        self.left_color[0] &= !edge;
+        let edge = TOP_OF_COLOR[3];
+        self.above_color[1] |= self.above_color[0] & edge;
+        self.above_color[0] &= !edge;
+
+        if rows < 8 {
+            self.keep((1u64 << (8 * rows)) - 1, ((1u32 << (4 * ((rows + 1) / 2))) - 1) as u16);
+            self.inside_color &= ((1u32 << (4 * ((rows + 1) / 2))) - 1) as u16;
+            // Color has too few rows there for the widest filter.
+            let last = if rows == 1 { 0xffff } else if rows == 5 { 0xff00 } else { 0 };
+            self.above_color[1] |= self.above_color[2] & last;
+            self.above_color[2] &= !last;
+        }
+        if columns < 8 {
+            let all = ((1u32 << ((columns + 1) / 2)) - 1) as u16 * 0x1111;
+            self.keep(((1u64 << columns) - 1) * 0x0101_0101_0101_0101, all);
+            self.inside_color &= ((1u32 << (columns / 2)) - 1) as u16 * 0x1111;
+            let last = if columns == 1 { 0xffff } else if columns == 5 { 0xcccc } else { 0 };
+            self.left_color[1] |= self.left_color[2] & last;
+            self.left_color[2] &= !last;
+        }
+        if first {
+            for v in self.left.iter_mut() {
+                *v &= 0xfefe_fefe_fefe_fefe;
+            }
+            for v in self.left_color.iter_mut() {
+                *v &= 0xeeee;
+            }
+        }
+    }
+
+    fn keep(&mut self, all: u64, color: u16) {
+        for i in 0..4 {
+            self.left[i] &= all;
+            self.above[i] &= all;
+            self.left_color[i] &= color;
+            self.above_color[i] &= color;
+        }
+        self.inside &= all;
+    }
+}
+
+#[inline]
+fn apart(a: i32, b: i32) -> i32 {
+    (a - b).abs()
+}
+
+#[inline]
+fn signed(v: i32) -> i32 {
+    v.clamp(-128, 127)
+}
+
+/// Smooths 8 pixels of an edge that is before `at`. It's `step` from pixel to pixel across the edge
+/// and `along` to the next one along it. `size` says how many pixels are looked at on each side.
+fn smooth(b: &mut [u8], at: usize, step: usize, along: usize, size: usize, l: &Limits) {
+    for i in 0..8 {
+        let at = at + i * along;
+        let p3 = b[at - 4 * step] as i32;
+        let p2 = b[at - 3 * step] as i32;
+        let p1 = b[at - 2 * step] as i32;
+        let p0 = b[at - step] as i32;
+        let q0 = b[at] as i32;
+        let q1 = b[at + step] as i32;
+        let q2 = b[at + 2 * step] as i32;
+        let q3 = b[at + 3 * step] as i32;
+        let most = apart(p3, p2)
+            .max(apart(p2, p1))
+            .max(apart(p1, p0))
+            .max(apart(q1, q0))
+            .max(apart(q2, q1))
+            .max(apart(q3, q2));
+        if most > l.inside || apart(p0, q0) * 2 + apart(p1, q1) / 2 > l.edge {
+            continue;
+        }
+        let near = apart(p1, p0).max(apart(q1, q0));
+        let flat = size > 4 && near.max(apart(p2, p0)).max(apart(q2, q0)).max(apart(p3, p0)).max(apart(q3, q0)) <= 1;
+        if flat && size == 16 {
+            let mut v = [0; 16];
+            for k in 0..16 {
+                v[k] = b[at + k * step - 8 * step] as i32;
+            }
+            let mut far = 0;
+            for k in 0..4 {
+                far = far.max(apart(v[k], p0)).max(apart(v[15 - k], q0));
+            }
+            if far <= 1 {
+                // The mean of 15 pixels around each one, which counts twice. At the ends the last ones go on.
+                let mut sum = v[0] * 7 + v[1] * 2 + v[2] + v[3] + v[4] + v[5] + v[6] + v[7] + v[8];
+                for k in 1..15 {
+                    b[at + k * step - 8 * step] = ((sum + 8) >> 4) as u8;
+                    let next = v[(k + 8).min(15)];
+                    let gone = v[if k > 7 { k - 7 } else { 0 }];
+                    if k < 14 {
+                        sum += next - gone + v[k + 1] - v[k];
+                    }
+                }
+                continue;
+            }
+        }
+        if flat {
+            let r = |v: i32| ((v + 4) >> 3) as u8;
+            b[at - 3 * step] = r(3 * p3 + 2 * p2 + p1 + p0 + q0);
+            b[at - 2 * step] = r(2 * p3 + p2 + 2 * p1 + p0 + q0 + q1);
+            b[at - step] = r(p3 + p2 + p1 + 2 * p0 + q0 + q1 + q2);
+            b[at] = r(p2 + p1 + p0 + 2 * q0 + q1 + q2 + q3);
+            b[at + step] = r(p1 + p0 + q0 + 2 * q1 + q2 + 2 * q3);
+            b[at + 2 * step] = r(p0 + q0 + q1 + 2 * q2 + 3 * q3);
+            continue;
+        }
+        let sharp = near > l.sharp;
+        let start = if sharp { signed(p1 - q1) } else { 0 };
+        let v = signed(start + 3 * (q0 - p0));
+        let right = signed(v + 4) >> 3;
+        let left = signed(v + 3) >> 3;
+        b[at] = (q0 - right).clamp(0, 255) as u8;
+        b[at - step] = (p0 + left).clamp(0, 255) as u8;
+        if !sharp {
+            let v = (right + 1) >> 1;
+            b[at + step] = (q1 - v).clamp(0, 255) as u8;
+            b[at - 2 * step] = (p1 + v).clamp(0, 255) as u8;
+        }
+    }
+}
+
+/// The edges in one row of 8 pixels: for each filter, and between blocks of 4 by 4.
+#[derive(Clone, Copy)]
+struct Row {
+    wide: u32,
+    middle: u32,
+    narrow: u32,
+    inside: u32,
+}
+
+/// Smooths the edges of one row, at `at`: those on the left of blocks, or those above them.
+fn smooth_row(p: &mut Plane, at: usize, r: &Row, above: bool, levels: &[u8], l: &[Limits]) {
+    let (step, along) = if above { (p.stride, 1) } else { (1, p.stride) };
+    let mut all = r.wide | r.middle | r.narrow | r.inside;
+    let mut i = 0;
+    while all != 0 {
+        if all & 1 == 1 {
+            let l = &l[levels[i] as usize];
+            let at = at + 8 * i;
+            let size = if r.wide >> i & 1 == 1 {
+                16
+            } else if r.middle >> i & 1 == 1 {
+                8
+            } else if r.narrow >> i & 1 == 1 {
+                4
+            } else {
+                0
+            };
+            if size > 0 {
+                smooth(&mut p.bytes, at, step, along, size, l);
+            }
+            if r.inside >> i & 1 == 1 {
+                smooth(&mut p.bytes, at + 4 * step, step, along, 4, l);
+            }
+        }
+        all >>= 1;
+        i += 1;
+    }
+}
+
+/// A picture's blocks, for the filter.
+pub struct Map<'a> {
+    pub rows: usize,
+    pub columns: usize,
+    /// How much smaller color is.
+    pub half_x: bool,
+    pub half_y: bool,
+    pub cells: &'a [Cell],
+    pub limits: &'a [Limits],
+}
+
+/// Smooths the edges in all of a picture.
+pub fn smooth_all(planes: &mut [Plane; 3], m: &Map, edges: &mut [Edges]) {
+    let across = (m.columns + 7) / 8;
+    for y in 0..(m.rows + 7) / 8 {
+        for x in 0..across {
+            let e = &mut edges[y * across + x];
+            let rows = (m.rows - 8 * y).min(8);
+            let columns = (m.columns - 8 * x).min(8);
+            e.trim(rows, columns, x == 0);
+            for k in 0..3 {
+                let p = &mut planes[k];
+                if k == 0 || !m.half_x && !m.half_y {
+                    smooth_full(p, x, y, rows, e, m.limits);
+                } else if m.half_x && m.half_y {
+                    smooth_half(p, x, y, rows, e, m.limits);
+                } else {
+                    smooth_other(p, x, y, rows, columns, m);
+                }
+            }
+        }
+    }
+}
+
+fn smooth_full(p: &mut Plane, x: usize, y: usize, rows: usize, e: &Edges, l: &[Limits]) {
+    let at = 64 * (y * p.stride + x);
+    for above in [false, true] {
+        let from = if above { &e.above } else { &e.left };
+        for i in 0..rows {
+            let part = |v: u64| (v >> (8 * i)) as u32 & 0xff;
+            let mut r = Row { wide: part(from[2]), middle: part(from[1]), narrow: part(from[0]), inside: part(e.inside) };
+            if above && y == 0 && i == 0 {
+                r = Row { wide: 0, middle: 0, narrow: 0, inside: r.inside };
+            }
+            smooth_row(p, at + 8 * i * p.stride, &r, above, &e.levels[8 * i..8 * i + 8], l);
+        }
+    }
+}
+
+fn smooth_half(p: &mut Plane, x: usize, y: usize, rows: usize, e: &Edges, l: &[Limits]) {
+    let at = 32 * (y * p.stride + x);
+    for above in [false, true] {
+        let from = if above { &e.above_color } else { &e.left_color };
+        for i in 0..(rows + 1) / 2 {
+            let part = |v: u16| (v >> (4 * i)) as u32 & 0xf;
+            let mut r =
+                Row { wide: part(from[2]), middle: part(from[1]), narrow: part(from[0]), inside: part(e.inside_color) };
+            if above && y == 0 && i == 0 {
+                r = Row { wide: 0, middle: 0, narrow: 0, inside: r.inside };
+            }
+            if above && 2 * i + 1 == rows {
+                r.inside = 0;
+            }
+            let mut levels = [0; 4];
+            for j in 0..4 {
+                levels[j] = e.levels[16 * i + 2 * j];
+            }
+            smooth_row(p, at + 8 * i * p.stride, &r, above, &levels, l);
+        }
+    }
+}
+
+/// Color that is half as wide or half as high, but not both.
+fn smooth_other(p: &mut Plane, x: usize, y: usize, rows: usize, columns: usize, m: &Map) {
+    let (sx, sy) = (m.half_x as usize, m.half_y as usize);
+    let at = (64 >> sy) * y * p.stride + (64 >> sx) * x;
+    let none = Row { wide: 0, middle: 0, narrow: 0, inside: 0 };
+    let mut across = [none; 8];
+    let mut levels = [[0u8; 8]; 8];
+    for r in (0..rows).step_by(1 << sy) {
+        let k = r >> sy;
+        let mut left = none;
+        let last_row = sy == 1 && 8 * y + r == m.rows - 1;
+        for c in (0..columns).step_by(1 << sx) {
+            let b = &m.cells[(8 * y + r) * m.columns + 8 * x + c];
+            let j = c >> sx;
+            let bit = 1u32 << j;
+            levels[k][j] = b.level;
+            if b.level == 0 {
+                continue;
+            }
+            let (w, h) = (WIDE[b.size as usize], HIGH[b.size as usize]);
+            let at_left = !b.whole || c & (w - 1) == 0;
+            let at_top = !b.whole || r & (h - 1) == 0;
+            let last_column = sx == 1 && 8 * x + c == m.columns - 1;
+            let t = b.transform_color as usize;
+            if t >= 2 {
+                let all = if t == 3 { 3 } else { 1 };
+                if at_left && j & all == 0 {
+                    if last_column {
+                        left.middle |= bit;
+                    } else {
+                        left.wide |= bit;
+                    }
+                }
+                if at_top && k & all == 0 {
+                    if last_row {
+                        across[k].middle |= bit;
+                    } else {
+                        across[k].wide |= bit;
+                    }
+                }
+                continue;
+            }
+            if at_left {
+                if t == 1 || j & 3 == 0 {
+                    left.middle |= bit;
+                } else {
+                    left.narrow |= bit;
+                }
+            }
+            if at_top {
+                if t == 1 || k & 3 == 0 {
+                    across[k].middle |= bit;
+                } else {
+                    across[k].narrow |= bit;
+                }
+            }
+            if !b.whole && t == 0 && !last_column {
+                left.inside |= bit;
+            }
+        }
+        across[k].inside = left.inside;
+        if x == 0 {
+            left.wide &= !1;
+            left.middle &= !1;
+            left.narrow &= !1;
+        }
+        smooth_row(p, at + 8 * k * p.stride, &left, false, &levels[k], m.limits);
+    }
+    for r in (0..rows).step_by(1 << sy) {
+        let k = r >> sy;
+        let mut row = across[k];
+        if y == 0 && r == 0 {
+            row = Row { wide: 0, middle: 0, narrow: 0, inside: row.inside };
+        }
+        if sy == 1 && 8 * y + r == m.rows - 1 {
+            row.inside = 0;
+        }
+        smooth_row(p, at + 8 * k * p.stride, &row, true, &levels[k], m.limits);
+    }
+}
+
+/// The width and the height of blocks in 8 pixels, by size.
+pub const WIDE: [usize; 13] = [1, 1, 1, 1, 1, 2, 2, 2, 4, 4, 4, 8, 8];
+pub const HIGH: [usize; 13] = [1, 1, 1, 1, 2, 1, 2, 4, 2, 4, 8, 4, 8];

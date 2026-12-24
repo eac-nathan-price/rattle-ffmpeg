@@ -1,0 +1,687 @@
+//! Decodes VP9 with 8 bits for each color, which is profiles 0 and 1.
+
+use crate::codec::Decoder;
+use crate::vp8::{BoolReader, VP9_MATRICES};
+use crate::vp9block::{Blocks, Old, Scan};
+use crate::vp9loop::{limits, smooth_all, Map};
+use crate::vp9odds::{change_all, Counts, Odds};
+use crate::vp9tab::*;
+use avutil::bits::BitReader;
+use avutil::color::{ColorInfo, Matrix, Range};
+use avutil::error::{err, Result};
+use avutil::frame::{Frame, Packet, PictureType, Plane, VideoFrame};
+use avutil::pixfmt::PixFmt;
+
+/// A decoded picture. Its planes are of whole blocks of 64 by 64, of which `width` and `height` say what is used.
+pub struct Picture {
+    pub planes: [Plane; 3],
+    pub width: usize,
+    pub height: usize,
+    pub look: Look,
+    still: bool,
+    key: bool,
+}
+
+/// How the colors of a picture are kept.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Look {
+    /// How much smaller color is: 1 for half the size.
+    pub sx: usize,
+    pub sy: usize,
+    rgb: bool,
+    color: ColorInfo,
+}
+
+impl Look {
+    fn fmt(&self) -> PixFmt {
+        match (self.rgb, self.sx, self.sy) {
+            (true, _, _) => PixFmt::Gbrp,
+            (_, 1, 1) => PixFmt::Yuv420p,
+            (_, 1, _) => PixFmt::Yuv422p,
+            (_, _, 1) => PixFmt::Yuv440p,
+            _ => PixFmt::Yuv444p,
+        }
+    }
+}
+
+impl Picture {
+    fn new(width: usize, height: usize, look: Look) -> Picture {
+        let plane = |w: usize, h: usize, sx: usize, sy: usize| {
+            let (wide, high) = ((w + 63) / 64 * 64 >> sx, (h + 63) / 64 * 64 >> sy);
+            Plane { bytes: vec![0; wide * high], stride: wide, width: (w + sx) >> sx, height: (h + sy) >> sy }
+        };
+        let planes = [
+            plane(width, height, 0, 0),
+            plane(width, height, look.sx, look.sy),
+            plane(width, height, look.sx, look.sy),
+        ];
+        Picture { planes, width, height, look, still: false, key: false }
+    }
+
+    fn show(&self, packet: &Packet) -> VideoFrame {
+        let mut f = VideoFrame::new(self.width, self.height, self.look.fmt());
+        for (to, from) in f.planes.iter_mut().zip(self.planes.iter()) {
+            for y in 0..to.height {
+                to.row_mut(y).copy_from_slice(from.row(y));
+            }
+        }
+        f.pts = packet.pts;
+        f.duration = packet.duration;
+        f.key = self.key;
+        f.kind = if self.still { PictureType::I } else { PictureType::P };
+        f.color = self.look.color;
+        f
+    }
+}
+
+/// Parts of a picture that have levels, or other things, of their own.
+#[derive(Clone, Copy)]
+pub struct Segments {
+    pub on: bool,
+    /// Whether blocks say which segment they are in, and whether that can be the same as before.
+    pub mapped: bool,
+    pub kept: bool,
+    absolute: bool,
+    pub tree: [u8; 7],
+    pub same: [u8; 3],
+    /// A step, a level of the loop filter, a picture to take from, and whether there are no coefficients.
+    pub features: [[Option<i32>; 4]; 8],
+}
+
+/// What a picture says of itself before its blocks.
+pub struct Header {
+    pub width: usize,
+    pub height: usize,
+    /// The size in blocks of 8 by 8.
+    pub columns: usize,
+    pub rows: usize,
+    pub sx: usize,
+    pub sy: usize,
+    /// Whether it takes nothing from other pictures.
+    pub still: bool,
+    pub lossless: bool,
+    /// The largest transform, and whether blocks choose theirs.
+    pub transform: usize,
+    pub choose_transform: bool,
+    /// The filter between pixels, or 4 if blocks choose theirs.
+    pub filter: u8,
+    /// Whether movements are in eighths of pixels.
+    pub fine: bool,
+    /// Whether movements into each picture are the other way around.
+    pub turned: [bool; 4],
+    /// Whether blocks are the mean of two others: 0 for none, 1 for all and 2 if they choose.
+    pub pairs: u8,
+    /// With two, the picture that's always one of them, and those that the other can be.
+    pub fixed: i8,
+    pub others: [i8; 2],
+    pub level: i32,
+    /// The steps of each segment, for brightness and color, for the first coefficient and the others.
+    pub steps: [[[i32; 2]; 2]; 8],
+    /// The levels of the loop filter by segment, picture and whether something moves.
+    pub levels: [[[u8; 2]; 4]; 8],
+    /// Whether movements are guessed from those of the picture before.
+    pub remembers: bool,
+}
+
+pub struct Vp9Decoder {
+    pictures: Vec<Option<Picture>>,
+    /// Which picture is in each of the 8 places.
+    kept: [Option<usize>; 8],
+    contexts: Vec<Odds>,
+    segments: Segments,
+    /// The segment of each block of 8 by 8 before.
+    map: Vec<u8>,
+    adjusted: bool,
+    from_levels: [i32; 4],
+    mode_levels: [i32; 2],
+    /// The movements of the picture before.
+    old: Vec<Old>,
+    /// The size of the picture before, and what kind it was.
+    width: usize,
+    height: usize,
+    shown: bool,
+    still: bool,
+    key: bool,
+    look: Look,
+    scans: Vec<Scan>,
+}
+
+const SYNC: u32 = 0x49_8342;
+/// More pixels than this are taken for an error.
+const MOST_PIXELS: usize = 1 << 27;
+
+impl Vp9Decoder {
+    pub fn new() -> Vp9Decoder {
+        Vp9Decoder {
+            pictures: Vec::new(),
+            kept: [None; 8],
+            contexts: vec![Odds::new(); 4],
+            segments: Segments {
+                on: false,
+                mapped: false,
+                kept: false,
+                absolute: false,
+                tree: [255; 7],
+                same: [255; 3],
+                features: [[None; 4]; 8],
+            },
+            map: Vec::new(),
+            adjusted: true,
+            from_levels: [1, 0, -1, -1],
+            mode_levels: [0; 2],
+            old: Vec::new(),
+            width: 0,
+            height: 0,
+            shown: false,
+            still: false,
+            key: false,
+            look: Look { sx: 1, sy: 1, rgb: false, color: ColorInfo::unknown() },
+            scans: Scan::all(),
+        }
+    }
+
+    /// Decodes one picture, which can be only for others to take from.
+    fn picture(&mut self, b: &[u8], packet: &Packet, out: &mut Vec<Frame>) -> Result<()> {
+        let mut r = BitReader::new(b);
+        if r.get(2) != 2 {
+            return err("a VP9 frame doesn't start as it should");
+        }
+        let mut profile = r.get(1) | r.get(1) << 1;
+        if profile == 3 {
+            profile += r.get(1);
+        }
+        if profile > 1 {
+            return err("only VP9 with 8 bits for each color can be decoded");
+        }
+        if r.flag() {
+            let k = r.get(3) as usize;
+            return match self.kept[k].and_then(|i| self.pictures[i].as_ref()) {
+                Some(p) => {
+                    out.push(Frame::Video(p.show(packet)));
+                    Ok(())
+                }
+                None => err("a VP9 frame shows a picture that isn't there"),
+            };
+        }
+        let key = !r.flag();
+        let shown = r.flag();
+        let sturdy = r.flag();
+        let mut only = false;
+        let mut reset = 0;
+        let refresh;
+        let mut turned = [false; 4];
+        let mut from = [0usize; 3];
+        let mut filter = 0;
+        let mut fine = false;
+        let (width, height);
+        if key {
+            self.read_sync(&mut r)?;
+            self.look = read_look(&mut r, profile)?;
+            refresh = 0xff;
+            (width, height) = read_size(&mut r);
+            skip_shown_size(&mut r);
+        } else {
+            only = !shown && r.flag();
+            if !sturdy {
+                reset = r.get(2);
+            }
+            if only {
+                self.read_sync(&mut r)?;
+                self.look = if profile > 0 {
+                    read_look(&mut r, profile)?
+                } else {
+                    Look { sx: 1, sy: 1, rgb: false, color: ColorInfo { matrix: Matrix::Bt470bg, range: Range::Limited } }
+                };
+                refresh = r.get(8);
+                (width, height) = read_size(&mut r);
+                skip_shown_size(&mut r);
+            } else {
+                refresh = r.get(8);
+                for i in 0..3 {
+                    match self.kept[r.get(3) as usize] {
+                        Some(k) => from[i] = k,
+                        None => return err("a VP9 frame needs a picture that isn't there"),
+                    }
+                    turned[i + 1] = r.flag();
+                }
+                let mut size = None;
+                for &k in from.iter() {
+                    if size.is_none() && r.flag() {
+                        size = self.pictures[k].as_ref().map(|p| (p.width, p.height));
+                    }
+                }
+                (width, height) = match size {
+                    Some(s) => s,
+                    None => read_size(&mut r),
+                };
+                skip_shown_size(&mut r);
+                fine = r.flag();
+                filter = if r.flag() { 4 } else { [1, 0, 2, 3][r.get(2) as usize] };
+            }
+        }
+        if width * height > MOST_PIXELS {
+            return err("a VP9 frame is too large");
+        }
+        let still = key || only;
+        let (mut keeps_odds, mut learns) = (false, false);
+        if !sturdy {
+            keeps_odds = r.flag();
+            learns = !r.flag();
+        }
+        let mut context = r.get(2) as usize;
+
+        let columns = (width + 7) / 8;
+        let rows = (height + 7) / 8;
+        if self.map.len() != columns * rows || self.width != width || self.height != height {
+            self.map = vec![0; columns * rows];
+        }
+        if still || sturdy {
+            // Nothing is taken from pictures before.
+            self.segments.features = [[None; 4]; 8];
+            self.segments.absolute = false;
+            self.map.fill(0);
+            self.adjusted = true;
+            self.from_levels = [1, 0, -1, -1];
+            self.mode_levels = [0; 2];
+            if key || sturdy || reset == 3 {
+                self.contexts = vec![Odds::new(); 4];
+            } else if reset == 2 {
+                self.contexts[context] = Odds::new();
+            }
+            turned = [false; 4];
+            context = 0;
+        }
+
+        let level = r.get(6) as i32;
+        let sharpness = r.get(3) as i32;
+        self.adjusted = r.flag();
+        if self.adjusted && r.flag() {
+            for v in self.from_levels.iter_mut() {
+                *v = read_optional(&mut r, 6).unwrap_or(*v);
+            }
+            for v in self.mode_levels.iter_mut() {
+                *v = read_optional(&mut r, 6).unwrap_or(*v);
+            }
+        }
+        let base = r.get(8) as i32;
+        let mut add = [0; 3];
+        for v in add.iter_mut() {
+            *v = read_optional(&mut r, 4).unwrap_or(0);
+        }
+        self.read_segments(&mut r);
+
+        let across = (columns + 7) / 8;
+        let mut tile_columns = 0;
+        while 64 << tile_columns < across {
+            tile_columns += 1;
+        }
+        let mut most = 1;
+        while across >> most >= 4 {
+            most += 1;
+        }
+        while tile_columns < most - 1 && r.flag() {
+            tile_columns += 1;
+        }
+        let tile_rows = if r.flag() { 1 + r.get(1) } else { 0 };
+        let first = r.get(16) as usize;
+        let at = (r.pos + 7) / 8;
+        if first == 0 || at + first > b.len() {
+            return err("a VP9 frame is cut short");
+        }
+
+        let mut h = Header {
+            width,
+            height,
+            columns,
+            rows,
+            sx: self.look.sx,
+            sy: self.look.sy,
+            still,
+            lossless: base == 0 && add == [0; 3],
+            transform: 0,
+            choose_transform: false,
+            filter,
+            fine,
+            turned,
+            pairs: 0,
+            fixed: 0,
+            others: [0; 2],
+            level,
+            steps: [[[0; 2]; 2]; 8],
+            levels: [[[0; 2]; 4]; 8],
+            remembers: !sturdy
+                && width == self.width
+                && height == self.height
+                && !self.still
+                && self.shown
+                && !self.key
+                && self.old.len() == columns * rows,
+        };
+        for i in 0..8 {
+            let s = &self.segments;
+            let own = |k: usize, base: i32, most: i32| match s.features[i][k] {
+                Some(v) if s.on => (if s.absolute { v } else { base + v }).clamp(0, most),
+                _ => base,
+            };
+            let step = own(0, base, 255);
+            let at = |add: i32| (step + add).clamp(0, 255) as usize;
+            h.steps[i] = [[DC_STEPS[at(add[0])], AC_STEPS[at(0)]], [DC_STEPS[at(add[1])], AC_STEPS[at(add[2])]]];
+            let own = own(1, level, 63);
+            for k in 0..4 {
+                for moving in 0..2 {
+                    let mut v = own;
+                    if self.adjusted {
+                        let scale = 1 << (level >> 5);
+                        v += self.from_levels[k] * scale;
+                        if k > 0 {
+                            v += self.mode_levels[moving] * scale;
+                        }
+                    }
+                    h.levels[i][k][moving] = v.clamp(0, 63) as u8;
+                }
+            }
+        }
+
+        let mut odds = self.contexts[context].clone();
+        let mut bits = BoolReader::new(&b[at..at + first]);
+        if bits.flag() {
+            return err("a VP9 frame has damaged odds");
+        }
+        read_odds(&mut bits, &mut h, &mut odds);
+
+        // The picture is decoded into one of its own.
+        let mut refs = [None; 3];
+        if !still {
+            let mut any = false;
+            for i in 0..3 {
+                let p = match &self.pictures[from[i]] {
+                    Some(p) => p,
+                    None => return err("a VP9 frame needs a picture that isn't there"),
+                };
+                if p.look.sx != h.sx || p.look.sy != h.sy {
+                    return err("a VP9 frame needs a picture with other colors");
+                }
+                if 2 * width >= p.width && 2 * height >= p.height && width <= 16 * p.width && height <= 16 * p.height {
+                    any = true;
+                    refs[i] = Some(p);
+                }
+            }
+            if !any {
+                return err("a VP9 frame needs pictures of another size");
+            }
+        }
+        let mut new = Picture::new(width, height, self.look);
+        new.still = still;
+        new.key = key;
+        let counts = {
+            let mut t = Blocks::new(&h, &self.segments, &odds, refs, &mut new, &self.scans, &self.map, &self.old);
+            t.decode(&b[at + first..], tile_columns, tile_rows)?;
+            if level > 0 {
+                let map = Map {
+                    rows,
+                    columns,
+                    half_x: h.sx == 1,
+                    half_y: h.sy == 1,
+                    cells: &t.cells,
+                    limits: &limits(sharpness),
+                };
+                smooth_all(&mut t.picture.planes, &map, &mut t.edges);
+            }
+            let map = std::mem::take(&mut t.map);
+            let old = std::mem::take(&mut t.moves);
+            let counts = std::mem::replace(&mut t.counts, Counts::new());
+            (map, old, counts)
+        };
+        let (map, old, counts) = counts;
+        if self.segments.on {
+            self.map = map;
+        }
+        self.old = old;
+
+        if learns {
+            let before = &self.contexts[context];
+            odds.learn_coefficients(before, &counts, if !still && self.key { 128 } else { 112 });
+            if !still {
+                odds.learn_modes(before, &counts, h.filter == 4, h.choose_transform, h.fine);
+            }
+        }
+        if keeps_odds {
+            self.contexts[context] = odds;
+        }
+        self.width = width;
+        self.height = height;
+        self.shown = shown;
+        // What was between key frames still counts after one, as in other decoders.
+        if !key {
+            self.still = only;
+        }
+        self.key = key;
+
+        if shown {
+            out.push(Frame::Video(new.show(packet)));
+        }
+        self.keep(new, refresh);
+        Ok(())
+    }
+
+    /// Puts a picture into its places, and forgets those that are in none.
+    fn keep(&mut self, new: Picture, places: u32) {
+        if places == 0 {
+            return;
+        }
+        for i in 0..8 {
+            if places >> i & 1 == 1 {
+                self.kept[i] = None;
+            }
+        }
+        for k in 0..self.pictures.len() {
+            if !self.kept.contains(&Some(k)) {
+                self.pictures[k] = None;
+            }
+        }
+        let free = match self.pictures.iter().position(|p| p.is_none()) {
+            Some(k) => k,
+            None => {
+                self.pictures.push(None);
+                self.pictures.len() - 1
+            }
+        };
+        self.pictures[free] = Some(new);
+        for i in 0..8 {
+            if places >> i & 1 == 1 {
+                self.kept[i] = Some(free);
+            }
+        }
+    }
+
+    fn read_sync(&mut self, r: &mut BitReader) -> Result<()> {
+        if r.get(24) != SYNC {
+            return err("a VP9 key frame doesn't start as it should");
+        }
+        Ok(())
+    }
+
+    fn read_segments(&mut self, r: &mut BitReader) {
+        let s = &mut self.segments;
+        s.mapped = false;
+        s.on = r.flag();
+        if !s.on {
+            return;
+        }
+        s.mapped = r.flag();
+        if s.mapped {
+            for p in s.tree.iter_mut() {
+                *p = if r.flag() { r.get(8) as u8 } else { 255 };
+            }
+            s.kept = r.flag();
+            for p in s.same.iter_mut() {
+                *p = if s.kept && r.flag() { r.get(8) as u8 } else { 255 };
+            }
+        }
+        if r.flag() {
+            s.absolute = r.flag();
+            for own in s.features.iter_mut() {
+                for (k, (bits, most)) in [(8, 255), (6, 63), (2, 3), (0, 0)].into_iter().enumerate() {
+                    own[k] = None;
+                    if r.flag() {
+                        let v = (r.get(bits) as i32).min(most);
+                        own[k] = Some(if k < 2 && r.flag() { -v } else { v });
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A number that has its sign after it, if there is one at all.
+fn read_optional(r: &mut BitReader, n: u32) -> Option<i32> {
+    if !r.flag() {
+        return None;
+    }
+    let v = r.get(n) as i32;
+    Some(if r.flag() { -v } else { v })
+}
+
+fn read_size(r: &mut BitReader) -> (usize, usize) {
+    let width = r.get(16) as usize + 1;
+    (width, r.get(16) as usize + 1)
+}
+
+/// The size at which to show the picture, which other decoders leave to the player.
+fn skip_shown_size(r: &mut BitReader) {
+    if r.flag() {
+        r.skip(32);
+    }
+}
+
+fn read_look(r: &mut BitReader, profile: u32) -> Result<Look> {
+    let space = r.get(3);
+    if space == 7 {
+        if profile == 0 || r.flag() {
+            return err("a VP9 frame has colors that its profile doesn't");
+        }
+        return Ok(Look { sx: 0, sy: 0, rgb: true, color: ColorInfo { matrix: Matrix::Rgb, range: Range::Full } });
+    }
+    let matrix = VP9_MATRICES[space as usize];
+    let range = if r.flag() { Range::Full } else { Range::Limited };
+    let (mut sx, mut sy) = (1, 1);
+    if profile == 1 {
+        sx = r.get(1) as usize;
+        sy = r.get(1) as usize;
+        if sx == 1 && sy == 1 || r.flag() {
+            return err("a VP9 frame has colors that its profile doesn't");
+        }
+    }
+    Ok(Look { sx, sy, rgb: false, color: ColorInfo { matrix, range } })
+}
+
+/// Reads what changes in the odds, and the choices that come with them.
+fn read_odds(r: &mut BoolReader, h: &mut Header, o: &mut Odds) {
+    if !h.lossless {
+        let mut v = r.number(2) as usize;
+        if v == 3 {
+            v += r.number(1) as usize;
+        }
+        h.transform = v.min(3);
+        h.choose_transform = v == 4;
+        if h.choose_transform {
+            for k in 0..3 {
+                for i in 0..2 {
+                    change_all(r, &mut o.transforms[k][i][..k + 1]);
+                }
+            }
+        }
+    }
+    o.read_coefficients(r, h.transform);
+    change_all(r, &mut o.skip);
+    if h.still {
+        return;
+    }
+    for p in o.inter_modes.iter_mut() {
+        change_all(r, p);
+    }
+    if h.filter == 4 {
+        for p in o.filters.iter_mut() {
+            change_all(r, p);
+        }
+    }
+    change_all(r, &mut o.inter);
+
+    let t = &h.turned;
+    if t[2] != t[1] || t[3] != t[1] {
+        if r.flag() {
+            h.pairs = 1 + r.flag() as u8;
+        }
+        (h.fixed, h.others) = if t[1] == t[2] {
+            (3, [1, 2])
+        } else if t[1] == t[3] {
+            (2, [1, 3])
+        } else {
+            (1, [2, 3])
+        };
+    }
+    if h.pairs == 2 {
+        change_all(r, &mut o.compound);
+    }
+    if h.pairs != 1 {
+        for p in o.single.iter_mut() {
+            change_all(r, p);
+        }
+    }
+    if h.pairs != 0 {
+        change_all(r, &mut o.pair);
+    }
+    for p in o.modes.iter_mut() {
+        change_all(r, p);
+    }
+    for p in o.splits.iter_mut() {
+        change_all(r, p);
+    }
+    o.read_moves(r, h.fine);
+}
+
+/// The parts of a packet that has more than one picture, or all of it.
+fn parts(b: &[u8]) -> Vec<&[u8]> {
+    let last = b[b.len() - 1];
+    if last & 0xe0 == 0xc0 {
+        let count = (last & 7) as usize + 1;
+        let size = (last >> 3 & 3) as usize + 1;
+        let index = 2 + size * count;
+        if b.len() >= index && b[b.len() - index] == last {
+            let mut all = Vec::new();
+            let mut at = 0;
+            let end = b.len() - index;
+            for i in 0..count {
+                let mut n = 0;
+                for k in 0..size {
+                    n |= (b[end + 1 + i * size + k] as usize) << (8 * k);
+                }
+                if n > end - at {
+                    break;
+                }
+                if n > 0 {
+                    all.push(&b[at..at + n]);
+                }
+                at += n;
+            }
+            return all;
+        }
+    }
+    vec![b]
+}
+
+impl Decoder for Vp9Decoder {
+    fn decode(&mut self, packet: &Packet, out: &mut Vec<Frame>) -> Result<()> {
+        if packet.bytes.is_empty() {
+            return err("a VP9 packet is empty");
+        }
+        for part in parts(&packet.bytes) {
+            self.picture(part, packet, out)?;
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self, _out: &mut Vec<Frame>) -> Result<()> {
+        Ok(())
+    }
+}

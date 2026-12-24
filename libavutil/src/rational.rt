@@ -104,6 +104,32 @@ impl Rational {
         Rational::new(if negative { -p1 } else { p1 }, q1)
     }
 
+    /// The usual frame rate that is closest to one that was measured, if one is within 1%.
+    pub fn usual_rate(rate: f64) -> Rational {
+        let mut best = 0.01;
+        let mut found = Rational::from_f64(rate, 60_000);
+        let mut near = |num: i64, den: i64| {
+            let error = (rate * den as f64 / num as f64 - 1.0).abs();
+            if error < best {
+                best = error;
+                found = Rational::new(num, den).reduced();
+            }
+        };
+        for i in 1..361 {
+            near(i, 12);
+        }
+        for i in 31..61 {
+            near(i, 1);
+        }
+        for i in [80, 120, 240] {
+            near(i, 1);
+        }
+        for i in [24, 30, 60, 12, 15, 48] {
+            near(i * 1000, 1001);
+        }
+        found
+    }
+
     /// Reads `30`, `29.97`, `30000/1001`, `16:9` or a name such as `ntsc`.
     pub fn parse(text: &str) -> Option<Rational> {
         match text {

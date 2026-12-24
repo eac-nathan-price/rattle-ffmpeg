@@ -609,12 +609,10 @@ pub fn apply(s: &Sps, info: &mut avutil::stream::StreamInfo) {
         info.sar = s.sar;
     }
     info.color.range = if s.full_range { Range::Full } else { info.color.range };
-    info.color.matrix = match s.matrix {
-        1 => Matrix::Bt709,
-        5 | 6 => Matrix::Bt601,
-        9 | 10 => Matrix::Bt2020,
-        _ => info.color.matrix,
-    };
+    let matrix = Matrix::from_number(s.matrix as u32);
+    if matrix != Matrix::Unknown {
+        info.color.matrix = matrix;
+    }
     info.profile = profile_name(s.profile, s.constraints).to_string();
     info.level = s.level as i32;
     if s.reorder >= 0 {

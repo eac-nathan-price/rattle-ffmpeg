@@ -11,7 +11,7 @@ use avutil::dict::Dict;
 use avutil::error::{err, fail, Result};
 use avutil::frame::Packet;
 use avutil::io::Source;
-use avutil::rational::{rescale, Rational, NOPTS};
+use avutil::rational::{rescale, rescale_with, Rational, Rounding, NOPTS};
 use avutil::stream::{CodecId, MediaType, StreamInfo};
 
 const NANOS: Rational = Rational::new(1, 1_000_000_000);
@@ -386,9 +386,7 @@ fn read_track(b: &[u8], from: usize, to: usize) -> Option<Track> {
                             for e in elements(b, e.from, e.to) {
                                 let v = number(&b[e.from..e.to]);
                                 match (e.id, v) {
-                                    (0x55b1, 1) => t.info.color.matrix = Matrix::Bt709,
-                                    (0x55b1, 5) | (0x55b1, 6) => t.info.color.matrix = Matrix::Bt601,
-                                    (0x55b1, 9) | (0x55b1, 10) => t.info.color.matrix = Matrix::Bt2020,
+                                    (0x55b1, n) => t.info.color.matrix = Matrix::from_number(n as u32),
                                     (0x55b9, 1) => t.info.color.range = Range::Limited,
                                     (0x55b9, 2) => t.info.color.range = Range::Full,
                                     _ => {}
@@ -644,10 +642,10 @@ impl Track {
             if !self.info.frame_rate.is_valid() && n > 1 && times[n - 1] > times[0] {
                 let span = Rational::new((n - 1) as i64, times[n - 1] - times[0]);
                 let rate = span.times(tb.inverse()).to_f64();
-                self.info.frame_rate = Rational::from_f64(if (rate - rate.round()).abs() < 0.02 { rate.round() } else { rate }, 1001);
+                self.info.frame_rate = Rational::usual_rate(rate);
             }
             let each = if self.each > 0 {
-                rescale(self.each as i64, NANOS, tb)
+                rescale_with(self.each as i64, NANOS, tb, Rounding::Down)
             } else if self.info.frame_rate.is_valid() {
                 rescale(1, self.info.frame_rate.inverse(), tb)
             } else {

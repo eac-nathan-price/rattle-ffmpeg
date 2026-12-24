@@ -1,0 +1,335 @@
+//! Predicts VP9's blocks, from the pixels around them or from other pictures.
+
+use crate::vp9tab::FILTERS;
+use avutil::frame::Plane;
+
+// The ways to predict a block from the pixels above it and to its left.
+pub const DC: u8 = 0;
+pub const VERTICAL: u8 = 1;
+pub const HORIZONTAL: u8 = 2;
+/// 45 degrees, from above on the right, and so on.
+pub const D45: u8 = 3;
+pub const D135: u8 = 4;
+pub const D117: u8 = 5;
+pub const D153: u8 = 6;
+pub const D207: u8 = 7;
+pub const D63: u8 = 8;
+/// Goes on as the edges do.
+pub const SLOPE: u8 = 9;
+
+/// Which pixels around a block there are.
+#[derive(Clone, Copy)]
+pub struct Around {
+    pub above: bool,
+    pub left: bool,
+    /// Those above on the right, which only blocks of 4 by 4 use.
+    pub right: bool,
+    /// The size of the picture in whole blocks of 8 by 8.
+    pub width: usize,
+    pub height: usize,
+}
+
+#[inline]
+fn mean2(a: u8, b: u8) -> u8 {
+    ((a as u32 + b as u32 + 1) >> 1) as u8
+}
+
+#[inline]
+fn mean3(a: u8, b: u8, c: u8) -> u8 {
+    ((a as u32 + 2 * b as u32 + c as u32 + 2) >> 2) as u8
+}
+
+/// Predicts the block of `4 << size` pixels at `x` and `y`.
+pub fn intra(plane: &mut Plane, x: usize, y: usize, size: usize, mode: u8, e: &Around) {
+    let n = 4usize << size;
+    let stride = plane.stride;
+    let at = y * stride + x;
+
+    // The corner is at 0, and the pixels above start at 1.
+    let mut top = [127u8; 66];
+    let mut left = [129u8; 32];
+    if e.left && mode != VERTICAL && mode != D45 && mode != D63 {
+        let have = n.min(e.height - y);
+        for i in 0..have {
+            left[i] = plane.bytes[at + i * stride - 1];
+        }
+        for i in have..n {
+            left[i] = left[have - 1];
+        }
+    }
+    if e.above && mode != HORIZONTAL && mode != D207 {
+        let row = at - stride;
+        top[0] = if e.left { plane.bytes[row - 1] } else { 129 };
+        let more = if e.right && n == 4 { 2 * n } else { n };
+        let have = more.min(e.width - x);
+        top[1..=have].copy_from_slice(&plane.bytes[row..row + have]);
+        let last = top[have];
+        top[have + 1..=2 * n].fill(last);
+    }
+
+    match mode {
+        DC => {
+            let above: u32 = top[1..=n].iter().map(|&v| v as u32).sum();
+            let beside: u32 = left[..n].iter().map(|&v| v as u32).sum();
+            let half = n as u32 / 2;
+            let v = match (e.above, e.left) {
+                (true, true) => (above + beside + n as u32) / (2 * n as u32),
+                (true, false) => (above + half) / n as u32,
+                (false, true) => (beside + half) / n as u32,
+                (false, false) => 128,
+            };
+            for i in 0..n {
+                plane.bytes[at + i * stride..at + i * stride + n].fill(v as u8);
+            }
+        }
+        VERTICAL => {
+            for i in 0..n {
+                plane.bytes[at + i * stride..at + i * stride + n].copy_from_slice(&top[1..=n]);
+            }
+        }
+        HORIZONTAL => {
+            for i in 0..n {
+                plane.bytes[at + i * stride..at + i * stride + n].fill(left[i]);
+            }
+        }
+        SLOPE => {
+            let corner = top[0] as i32;
+            for i in 0..n {
+                let base = left[i] as i32 - corner;
+                let row = &mut plane.bytes[at + i * stride..at + i * stride + n];
+                for j in 0..n {
+                    row[j] = (base + top[1 + j] as i32).clamp(0, 255) as u8;
+                }
+            }
+        }
+        D45 => {
+            // One line of pixels, which moves to the left with each row.
+            let mut line = [0u8; 64];
+            let last = 2 * n - 2;
+            for i in 0..last {
+                line[i] = mean3(top[1 + i], top[2 + i], top[3 + i]);
+            }
+            line[last] = top[2 * n];
+            for i in 0..n {
+                plane.bytes[at + i * stride..at + i * stride + n].copy_from_slice(&line[i..i + n]);
+            }
+        }
+        D63 => {
+            let mut even = [0u8; 48];
+            let mut odd = [0u8; 48];
+            for i in 0..n + n / 2 - 1 {
+                even[i] = mean2(top[1 + i], top[2 + i]);
+                odd[i] = mean3(top[1 + i], top[2 + i], top[3 + i]);
+            }
+            for i in 0..n {
+                let from = i / 2;
+                let line = if i & 1 == 0 { &even } else { &odd };
+                plane.bytes[at + i * stride..at + i * stride + n].copy_from_slice(&line[from..from + n]);
+            }
+        }
+        D207 => {
+            // Goes along the left edge downwards, two pixels for each.
+            let mut line = [left[n - 1]; 96];
+            for i in 0..n - 1 {
+                line[2 * i] = mean2(left[i], left[i + 1]);
+                line[2 * i + 1] = mean3(left[i], left[i + 1], left[(i + 2).min(n - 1)]);
+            }
+            for i in 0..n {
+                plane.bytes[at + i * stride..at + i * stride + n].copy_from_slice(&line[2 * i..2 * i + n]);
+            }
+        }
+        _ => {
+            // Along the left edge upwards, around the corner and along the top.
+            let mut edge = [0u8; 65];
+            for i in 0..n {
+                edge[n - 1 - i] = left[i];
+            }
+            edge[n..=2 * n].copy_from_slice(&top[..=n]);
+            let soft = |i: usize| mean3(edge[i - 1], edge[i], edge[i + 1]);
+            if mode == D135 {
+                let mut line = [0u8; 64];
+                for i in 1..2 * n {
+                    line[i] = soft(i);
+                }
+                for i in 0..n {
+                    let from = n - i;
+                    plane.bytes[at + i * stride..at + i * stride + n].copy_from_slice(&line[from..from + n]);
+                }
+            } else if mode == D117 {
+                for i in 0..n {
+                    for j in 0..n {
+                        // Every other row starts between two pixels.
+                        let v = if i / 2 <= j {
+                            let k = n + j - i / 2;
+                            if i & 1 == 0 { mean2(edge[k], edge[k + 1]) } else { soft(k) }
+                        } else {
+                            soft(n + 2 * j + 1 - i)
+                        };
+                        plane.bytes[at + i * stride + j] = v;
+                    }
+                }
+            } else {
+                for i in 0..n {
+                    for j in 0..n {
+                        let v = if j / 2 <= i {
+                            let k = n + j / 2 - i;
+                            if j & 1 == 0 { mean2(edge[k - 1], edge[k]) } else { soft(k) }
+                        } else {
+                            soft(n + j - 1 - 2 * i)
+                        };
+                        plane.bytes[at + i * stride + j] = v;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Where a block of another picture is taken from.
+#[derive(Clone, Copy)]
+pub struct Source {
+    /// The first pixel, which can be outside of the picture, and how far past it the block starts, in 16ths.
+    pub x: i32,
+    pub y: i32,
+    pub part_x: usize,
+    pub part_y: usize,
+    /// How far it is from pixel to pixel, in 16ths. It's 16 if the pictures have the same size.
+    pub step_x: usize,
+    pub step_y: usize,
+    /// The filter, a place in `FILTERS`.
+    pub filter: usize,
+    /// Whether to take the mean with what is there.
+    pub mean: bool,
+}
+
+/// The most rows that a block of 64 takes, at two for each one.
+const ROWS: usize = 64 * 2 + 8;
+
+/// Room for the pixels of a block that reaches out of a picture, and for those between two filters.
+pub struct Room {
+    patch: Vec<u8>,
+    middle: Vec<u8>,
+}
+
+impl Room {
+    pub fn new() -> Room {
+        Room { patch: vec![0; ROWS * ROWS], middle: vec![0; 64 * ROWS] }
+    }
+}
+
+#[inline]
+fn filtered(v: i32) -> u8 {
+    ((v + 64) >> 7).clamp(0, 255) as u8
+}
+
+#[inline]
+fn put(to: &mut u8, v: u8, mean: bool) {
+    *to = if mean { mean2(*to, v) } else { v };
+}
+
+/// Copies a block of `w` by `h` pixels from another picture to `x` and `y`, with filters between its pixels.
+pub fn inter(from: &Plane, to: &mut Plane, x: usize, y: usize, w: usize, h: usize, s: &Source, room: &mut Room) {
+    let across = s.part_x != 0 || s.step_x != 16;
+    let down = s.part_y != 0 || s.step_y != 16;
+    // The pixels that the filters need, from this place on.
+    let (before_x, before_y) = (if across { 3 } else { 0 }, if down { 3 } else { 0 });
+    let wide = if across { ((s.part_x + (w - 1) * s.step_x) >> 4) + 8 } else { w };
+    let high = if down { ((s.part_y + (h - 1) * s.step_y) >> 4) + 8 } else { h };
+    let left = s.x - before_x;
+    let above = s.y - before_y;
+
+    let inside = left >= 0
+        && above >= 0
+        && left as usize + wide <= from.width
+        && above as usize + high <= from.height;
+    let (bytes, stride, start) = if inside {
+        (&from.bytes[..], from.stride, above as usize * from.stride + left as usize)
+    } else {
+        // Outside of the picture its edges go on.
+        let (last_x, last_y) = (from.width as i32 - 1, from.height as i32 - 1);
+        for i in 0..high {
+            let row = from.row((above + i as i32).clamp(0, last_y) as usize);
+            let line = &mut room.patch[i * ROWS..i * ROWS + wide];
+            for j in 0..wide {
+                line[j] = row[(left + j as i32).clamp(0, last_x) as usize];
+            }
+        }
+        (&room.patch[..], ROWS, 0)
+    };
+
+    let stride_to = to.stride;
+    let at = y * stride_to + x;
+    if !across && !down {
+        for i in 0..h {
+            let line = &bytes[start + i * stride..start + i * stride + w];
+            let own = &mut to.bytes[at + i * stride_to..at + i * stride_to + w];
+            if s.mean {
+                for j in 0..w {
+                    own[j] = mean2(own[j], line[j]);
+                }
+            } else {
+                own.copy_from_slice(line);
+            }
+        }
+        return;
+    }
+    let filters = &FILTERS[s.filter];
+    if across {
+        for i in 0..high {
+            let line = &bytes[start + i * stride..start + i * stride + wide];
+            let own = if down {
+                &mut room.middle[i * 64..i * 64 + w]
+            } else {
+                &mut to.bytes[at + i * stride_to..at + i * stride_to + w]
+            };
+            let mean = s.mean && !down;
+            let mut part = s.part_x;
+            for j in 0..w {
+                let f = &filters[part & 15];
+                let p = &line[part >> 4..(part >> 4) + 8];
+                let v = p[0] as i32 * f[0]
+                    + p[1] as i32 * f[1]
+                    + p[2] as i32 * f[2]
+                    + p[3] as i32 * f[3]
+                    + p[4] as i32 * f[4]
+                    + p[5] as i32 * f[5]
+                    + p[6] as i32 * f[6]
+                    + p[7] as i32 * f[7];
+                put(&mut own[j], filtered(v), mean);
+                part += s.step_x;
+            }
+        }
+        if !down {
+            return;
+        }
+    }
+    let (bytes, stride, start) = if across { (&room.middle[..], 64, 0) } else { (bytes, stride, start) };
+    let mut part = s.part_y;
+    for i in 0..h {
+        let f = &filters[part & 15];
+        let first = start + (part >> 4) * stride;
+        let own = &mut to.bytes[at + i * stride_to..at + i * stride_to + w];
+        let rows = [
+            &bytes[first..first + w],
+            &bytes[first + stride..first + stride + w],
+            &bytes[first + 2 * stride..first + 2 * stride + w],
+            &bytes[first + 3 * stride..first + 3 * stride + w],
+            &bytes[first + 4 * stride..first + 4 * stride + w],
+            &bytes[first + 5 * stride..first + 5 * stride + w],
+            &bytes[first + 6 * stride..first + 6 * stride + w],
+            &bytes[first + 7 * stride..first + 7 * stride + w],
+        ];
+        for j in 0..w {
+            let v = rows[0][j] as i32 * f[0]
+                + rows[1][j] as i32 * f[1]
+                + rows[2][j] as i32 * f[2]
+                + rows[3][j] as i32 * f[3]
+                + rows[4][j] as i32 * f[4]
+                + rows[5][j] as i32 * f[5]
+                + rows[6][j] as i32 * f[6]
+                + rows[7][j] as i32 * f[7];
+            put(&mut own[j], filtered(v), s.mean);
+        }
+        part += s.step_y;
+    }
+}

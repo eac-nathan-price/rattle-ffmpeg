@@ -903,12 +903,7 @@ fn extensions(e: &[u8], at: usize, s: &mut StreamInfo) {
                 }
             }
             b"colr" if b.len() >= 10 && (&b[..4] == b"nclx" || &b[..4] == b"nclc") => {
-                s.color.matrix = match be16(b, 8) {
-                    1 => Matrix::Bt709,
-                    5 | 6 => Matrix::Bt601,
-                    9 | 10 => Matrix::Bt2020,
-                    _ => Matrix::Unknown,
-                };
+                s.color.matrix = Matrix::from_number(be16(b, 8) as u32);
                 if &b[..4] == b"nclx" && b.len() >= 11 {
                     s.color.range = if b[10] & 0x80 != 0 { Range::Full } else { Range::Limited };
                 }

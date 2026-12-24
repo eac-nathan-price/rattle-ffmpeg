@@ -32,6 +32,8 @@ struct InStream {
     feeds: Vec<(usize, usize)>,
     copies: Vec<(usize, usize)>,
     format: Option<StreamInfo>,
+    /// The size and the format of the pictures that the decoder gives.
+    shape: Option<(usize, usize, PixFmt)>,
     /// The time base of the decoded frames.
     tb: Rational,
     next: i64,
@@ -356,7 +358,7 @@ impl Job {
             let mut chain = Chain::new();
             let from = if start.is_some() && accurate { Some(if self.line.has("copyts") { start.unwrap_or(0) } else { 0 }) } else { None };
             chain.window(from, length)?;
-            if s.kind == MediaType::Video && !g.has("noautorotate") {
+            if s.kind == MediaType::Video && !is_off(&g, "autorotate") {
                 match info.rotation.rem_euclid(360) {
                     90 => chain.filters.push(Box::new(Transpose::turn(1))),
                     270 => chain.filters.push(Box::new(Transpose::turn(2))),
@@ -375,6 +377,7 @@ impl Job {
                 feeds: Vec::new(),
                 copies: Vec::new(),
                 format: None,
+                shape: None,
                 tb: s.time_base,
                 next: NOPTS,
                 next_dts: NOPTS,
@@ -936,6 +939,7 @@ impl Job {
             return Ok(o);
         }
         o.trim.window(out.start, out.length)?;
+        o.scaled = !is_off(g, "autoscale");
         let way = g.stream("fps_mode", info, nth, of_kind).or(self.line.get("vsync"));
         o.fit = match way {
             Some("passthrough") | Some("0") | Some("drop") => Fit::Passthrough,
@@ -1352,6 +1356,7 @@ impl Job {
         if st.chain.ended {
             return Ok(());
         }
+        let mut changed = false;
         match &mut frame {
             Frame::Video(v) => {
                 let mut tb = st.info.time_base;
@@ -1374,7 +1379,10 @@ impl Job {
                 }
                 st.count += 1;
                 st.tb = tb;
-                if !st.chain.ready {
+                let shape = Some((v.width, v.height, v.fmt));
+                if st.shape != shape {
+                    changed = st.shape.is_some();
+                    st.shape = shape;
                     let mut i = picture_info(&st.info, v);
                     i.time_base = tb;
                     i.rotation = 0;
@@ -1430,6 +1438,11 @@ impl Job {
                         }
                     }
                 }
+                if changed && self.graphs[g].graph.ready {
+                    if let Some(f) = &format {
+                        self.restart(g, i, f.clone())?;
+                    }
+                }
                 if n + 1 == feeds.len() {
                     self.graphs[g].graph.push(i, x)?;
                     self.drain(g)?;
@@ -1443,6 +1456,17 @@ impl Job {
             self.end_feeds(f, s)?;
         }
         Ok(())
+    }
+
+    /// Begins a graph again for pictures of another size. What comes out keeps its own, unless that isn't wanted.
+    fn restart(&mut self, g: usize, i: usize, format: StreamInfo) -> Result<()> {
+        let mut fixed = true;
+        for (o, k) in self.graphs[g].routes.iter().flatten() {
+            fixed &= self.outputs[*o].streams[*k].scaled;
+        }
+        let run = &mut self.graphs[g];
+        let text = run.text.clone();
+        run.graph.restart(&text, i, format, fixed)
     }
 
     /// Tells the graphs that a stream gives no more frames.
@@ -1616,6 +1640,11 @@ fn kind_index(k: MediaType) -> usize {
         MediaType::Subtitle => 2,
         MediaType::Other => 3,
     }
+}
+
+/// Whether an option was turned off, with `no` before its name or 0 after it.
+fn is_off(g: &Group, name: &str) -> bool {
+    g.has(&format!("no{}", name)) || g.get(name) == Some("0")
 }
 
 /// Whether `-vn`, `-an`, `-sn` or `-dn` leaves out a kind of stream.

@@ -3,9 +3,38 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Matrix {
     Unknown,
-    Bt601,
+    /// Not a matrix, as the colors are red, green and blue.
+    Rgb,
     Bt709,
+    /// That of BT.601 with the name of 625 lines.
+    Bt470bg,
+    Bt601,
     Bt2020,
+}
+
+impl Matrix {
+    /// The one that has a number in H.264, MP4 and Matroska.
+    pub fn from_number(n: u32) -> Matrix {
+        match n {
+            0 => Matrix::Rgb,
+            1 => Matrix::Bt709,
+            5 => Matrix::Bt470bg,
+            6 => Matrix::Bt601,
+            9 | 10 => Matrix::Bt2020,
+            _ => Matrix::Unknown,
+        }
+    }
+
+    pub fn number(self) -> u32 {
+        match self {
+            Matrix::Rgb => 0,
+            Matrix::Bt709 => 1,
+            Matrix::Unknown => 2,
+            Matrix::Bt470bg => 5,
+            Matrix::Bt601 => 6,
+            Matrix::Bt2020 => 9,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -434,7 +434,7 @@ impl JpegDecoder {
         f.key = true;
         f.kind = PictureType::I;
         f.color = ColorInfo {
-            matrix: Matrix::Bt601,
+            matrix: Matrix::Bt470bg,
             range: if self.limited { Range::Limited } else { Range::Full },
         };
         f.planes.clear();

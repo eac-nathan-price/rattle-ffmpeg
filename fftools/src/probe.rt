@@ -675,8 +675,8 @@ fn run(r: &Request) -> Result<()> {
         let mut v = Vec::new();
         for (i, s) in c.streams.iter().enumerate() {
             if selected[i] {
-                let np = if r.count_packets { Some(read_packets[i]) } else { None };
-                let nf = if r.count_frames { Some(read_frames[i]) } else { None };
+                let np = if r.count_packets || r.packets { Some(read_packets[i]) } else { None };
+                let nf = if r.count_frames || r.frames { Some(read_frames[i]) } else { None };
                 v.push(stream_section(i, s, d.as_ref(), np, nf));
             }
         }

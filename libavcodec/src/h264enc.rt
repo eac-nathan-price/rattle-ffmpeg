@@ -10,7 +10,7 @@ use crate::motion::SearchPlanes;
 use crate::nal::{self, FLAT4, FLAT8};
 use crate::rate::RateControl;
 use avutil::bits::BitWriter;
-use avutil::color::{Matrix, Range};
+use avutil::color::Range;
 use avutil::error::{err, fail, Result};
 use avutil::frame::{Frame, Packet, VideoFrame};
 use avutil::stream::{CodecId, StreamInfo};
@@ -307,12 +307,7 @@ fn write_sets(i: &StreamInfo, shape: Shape, profile: (u32, u32), level: u32, cab
     }
     w.bit(false);
     let full = i.pix_fmt.is_full_range() || i.color.range == Range::Full;
-    let matrix = match i.color.matrix {
-        Matrix::Bt709 => 1,
-        Matrix::Bt601 => 6,
-        Matrix::Bt2020 => 9,
-        _ => 2,
-    };
+    let matrix = i.color.matrix.number();
     w.bit(full || matrix != 2);
     if full || matrix != 2 {
         w.put(3, 5);

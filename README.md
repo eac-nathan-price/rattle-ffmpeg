@@ -13,15 +13,15 @@ build/ffprobe -show_streams -of json talk.mp4
 
 | | Reads | Writes |
 |---|---|---|
-| Video | H.264 (Baseline, Main and High, with 8 bits), VP8, MJPEG, GIF, PNG, QOI, BMP, PNM, raw | H.264, VP8, MJPEG, GIF, PNG, QOI, BMP, PNM, raw |
+| Video | H.264 (Baseline, Main and High, with 8 bits), VP8, VP9 (with 8 bits), MJPEG, GIF, PNG, QOI, BMP, PNM, raw | H.264, VP8, MJPEG, GIF, PNG, QOI, BMP, PNM, raw |
 | Sound | AAC-LC, MP3, MP2, MP1, Vorbis, Opus, FLAC, ADPCM, PCM, A-law, µ-law | AAC-LC, MP3, MP2, Opus, FLAC, ADPCM, PCM, A-law, µ-law |
 | Subtitles | SubRip, WebVTT, ASS, MP4 text | The same |
 | Chapters | Matroska, MP4, MOV, FFmpeg's metadata files | The same |
-| Containers | MP4, MOV, Matroska, WebM, MPEG-TS, AVI, Ogg, FLAC, MP3, ADTS, WAV, AIFF, AU, GIF, Y4M, SRT, VTT, ASS, image files, `concat` lists | The same, but for `concat` |
+| Containers | MP4, MOV, Matroska, WebM, MPEG-TS, AVI, Ogg, FLAC, MP3, ADTS, WAV, AIFF, AU, GIF, IVF, Y4M, SRT, VTT, ASS, image files, `concat` lists | The same, but for `concat` |
 
-Streams that it can't decode, such as VP9, can still be copied between containers. `build/ffmpeg -codecs`, `-formats` and `-filters` list everything.
+Streams that it can't decode, such as AV1, can still be copied between containers. `build/ffmpeg -codecs`, `-formats` and `-filters` list everything.
 
-It lacks 10-bit and interlaced H.264, HEVC, VP9 and AV1, HE-AAC, a Vorbis encoder, subtitles that are pictures, devices, the network and hardware. It uses one thread.
+It lacks 10-bit video, interlaced H.264, HEVC, AV1, a VP9 encoder, HE-AAC, a Vorbis encoder, subtitles that are pictures, devices, the network and hardware. It uses one thread.
 
 ## Folders
 
@@ -53,7 +53,7 @@ From the root of this repository, `pnpm nx run rattle-ffmpeg:rattle-build` does 
 
 ## Status
 
-All crates compile with Rattle, at commit `3237c1496`, and all 485 tests pass on what it builds. That was the compiler from the first stage of Rattle's bootstrap, which has no optimizer and no prover. So the proofs in `libavproved` haven't been checked yet, and neither has a build with Bazel.
+All crates compile with Rattle, at commit `3237c1496`, and all 512 tests pass on what it builds. That was the compiler from the first stage of Rattle's bootstrap, which has no optimizer and no prover. So the proofs in `libavproved` haven't been checked yet, and neither has a build with Bazel.
 
 ## Testing
 
@@ -66,10 +66,11 @@ scripts/rattle.sh test 'h264*' 'srt*'
 Known differences from FFmpeg:
 
 - `testsrc2`, `mandelbrot`, `gradients` and `life` draw their own pictures.
+- Scaled pictures differ a little, as they do between FFmpeg's own versions for different processors.
 - Errors exit with 1, not with FFmpeg's several codes.
 - `-ss` before a TS file can start at another packet.
 - Opus voices are brought up to 48 kHz as in libopus, whose decoder the tests ask for. FFmpeg's own decoder does it in another way. Lost packets are silent.
 
 ## Credits
 
-The tables that the standards define were checked against openh264 and libvpx (BSD), oxideav-aac, chelys-mp3 and oxideav-mp3 (MIT), filmcraft-aac and filmcraft-mpa (MIT or Apache 2.0), and puremp3 (MIT or CC0). The VP8 encoder's transform rounds as libvpx does. Opus was written by reading libopus, and has its tables. `libavcodec/COPYING.opus` is its license (BSD). None of them is needed to build or run this.
+The tables that the standards define were checked against openh264 and libvpx (BSD), oxideav-aac, chelys-mp3 and oxideav-mp3 (MIT), filmcraft-aac and filmcraft-mpa (MIT or Apache 2.0), and puremp3 (MIT or CC0). The VP8 encoder's transform rounds as libvpx does. Opus was written by reading libopus, and VP9 by reading libvpx, and both have their tables. Their licenses (BSD) are `libavcodec/COPYING.opus` and `libavcodec/COPYING.vpx`. None of them is needed to build or run this.

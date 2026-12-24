@@ -181,12 +181,8 @@ impl Track {
             put_be16(&mut o, 0xffff);
             o.extend_from_slice(&extra);
             if s.color.matrix != Matrix::Unknown || s.color.range == Range::Full {
-                let (p, m) = match s.color.matrix {
-                    Matrix::Bt709 => (1, 1),
-                    Matrix::Bt601 => (6, 6),
-                    Matrix::Bt2020 => (9, 9),
-                    Matrix::Unknown => (2, 2),
-                };
+                let m = s.color.matrix.number();
+                let p = if m == 0 || m == 5 { 2 } else { m };
                 let mut c = if quicktime { b"nclc".to_vec() } else { b"nclx".to_vec() };
                 for v in [p, if m == 9 { 14 } else { p }, m] {
                     put_be16(&mut c, v);
