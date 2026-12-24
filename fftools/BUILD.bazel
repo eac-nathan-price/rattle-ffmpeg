@@ -1,0 +1,12 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "fftools",
+    deps = [
+        "//libavcodec:avcodec",
+        "//libavfilter:avfilter",
+        "//libavformat:avformat",
+        "//libavutil:avutil",
+        "@rattle//library/std",
+    ],
+)

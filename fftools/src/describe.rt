@@ -60,7 +60,7 @@ pub fn range_of(s: &StreamInfo) -> &'static str {
 }
 
 pub fn is_progressive(s: &StreamInfo) -> bool {
-    s.codec == CodecId::H264 || s.codec == CodecId::RawVideo && s.tag == "I420"
+    matches!(s.codec, CodecId::H264 | CodecId::Vp8 | CodecId::Vp9) || s.codec == CodecId::RawVideo && s.tag == "I420"
 }
 
 /// The name of the samples that the decoder gives. A `p` at the end says that each channel is apart.

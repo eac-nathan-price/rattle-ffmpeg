@@ -1,0 +1,12 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "avfilter",
+    deps = [
+        "//libavcodec:avcodec",
+        "//libavutil:avutil",
+        "//libswresample:swresample",
+        "//libswscale:swscale",
+        "@rattle//library/std",
+    ],
+)

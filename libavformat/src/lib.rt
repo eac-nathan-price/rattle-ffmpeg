@@ -16,6 +16,7 @@ pub mod mkvenc;
 pub mod mov;
 pub mod movenc;
 pub mod mpafile;
+pub mod ogg;
 pub mod pcmfile;
 pub mod rawfile;
 pub mod registry;

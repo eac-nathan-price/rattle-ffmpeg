@@ -16,6 +16,8 @@ use crate::mpadec::MpaDecoder;
 use crate::pcm::{self, PcmDecoder, PcmEncoder};
 use crate::png::{PngDecoder, PngEncoder};
 use crate::raw::{RawDecoder, RawEncoder};
+use crate::vorbis::VorbisDecoder;
+use crate::vp8::Vp8Decoder;
 use avutil::error::{fail, Result};
 use avutil::pixfmt::{self, PixFmt};
 use avutil::samplefmt::SampleFmt;
@@ -39,13 +41,15 @@ pub fn has_decoder(id: CodecId) -> bool {
         | CodecId::Mp1
         | CodecId::Mp2
         | CodecId::Mp3
+        | CodecId::Vorbis
+        | CodecId::Vp8
         | CodecId::H264 => true,
         other => other.is_pcm(),
     }
 }
 
 pub fn has_encoder(id: CodecId) -> bool {
-    has_decoder(id) && id != CodecId::Mp1
+    has_decoder(id) && id != CodecId::Mp1 && id != CodecId::Vorbis && id != CodecId::Vp8
 }
 
 pub fn open_decoder(info: &StreamInfo) -> Result<Box<dyn Decoder>> {
@@ -60,6 +64,8 @@ pub fn open_decoder(info: &StreamInfo) -> Result<Box<dyn Decoder>> {
         CodecId::AdpcmImaWav | CodecId::AdpcmMs => Box::new(AdpcmDecoder::new(info)?),
         CodecId::Aac => Box::new(AacDecoder::new(info)?),
         CodecId::Mp1 | CodecId::Mp2 | CodecId::Mp3 => Box::new(MpaDecoder::new(info)?),
+        CodecId::Vorbis => Box::new(VorbisDecoder::new(info)?),
+        CodecId::Vp8 => Box::new(Vp8Decoder::new()),
         CodecId::H264 => Box::new(H264Decoder::new(info)?),
         CodecId::Flac => Box::new(FlacDecoder::new(info)?),
         id if id.is_pcm() => Box::new(PcmDecoder::new(info)?),

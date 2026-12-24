@@ -288,7 +288,7 @@ fn stream_section(i: usize, s: &StreamInfo, c: &dyn Demuxer, packets: Option<u64
             codec => codec.pcm_bits(),
         };
         o.number("bits_per_sample", bits as i64);
-        o.number("initial_padding", if c.container().format == "matroska" { s.priming as i64 } else { 0 });
+        o.number("initial_padding", if c.container().format == "matroska" || c.container().format == "ogg" { s.priming as i64 } else { 0 });
     }
     if c.container().format == "mpegts" {
         o.text("ts_packetsize", "188");

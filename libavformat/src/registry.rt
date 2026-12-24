@@ -13,6 +13,7 @@ use crate::mov::MovDemuxer;
 use crate::movenc::MovMuxer;
 use avcodec::mpaudio;
 use crate::mpafile::{AdtsMuxer, FrameDemuxer, Mp3Muxer};
+use crate::ogg::{OggDemuxer, OggMuxer};
 use crate::pcmfile::{PcmDemuxer, PcmMuxer};
 use crate::rawfile::{ListDemuxer, RawMuxer, RawVideoDemuxer};
 use crate::ts::TsDemuxer;
@@ -51,7 +52,7 @@ const fn entry(
 
 const NONE: CodecId = CodecId::None;
 
-pub static FORMATS: [FormatEntry; 38] = [
+pub static FORMATS: [FormatEntry; 39] = [
     entry("aiff", "Audio IFF", "aif,aiff,afc,aifc", 3, NONE, CodecId::PcmS16be),
     entry("au", "Sun AU", "au", 3, NONE, CodecId::PcmS16be),
     entry("avi", "AVI (Audio Video Interleaved)", "avi", 3, CodecId::H264, CodecId::Mp3),
@@ -67,6 +68,7 @@ pub static FORMATS: [FormatEntry; 38] = [
     entry("md5", "MD5 testing", "", 2, CodecId::RawVideo, CodecId::PcmS16le),
     entry("mjpeg", "raw MJPEG video", "mjpg,mjpeg", 3, CodecId::Mjpeg, NONE),
     entry("null", "raw null video", "", 2, CodecId::RawVideo, CodecId::PcmS16le),
+    entry("ogg", "Ogg", "ogg,oga,ogv,opus,spx", 3, NONE, CodecId::Flac),
     entry("rawvideo", "raw video", "yuv,rgb", 3, CodecId::RawVideo, NONE),
     entry("wav", "WAV / WAVE (Waveform Audio)", "wav", 3, NONE, CodecId::PcmS16le),
     entry("yuv4mpegpipe", "YUV4MPEG pipe", "y4m", 3, CodecId::RawVideo, NONE),
@@ -155,6 +157,9 @@ fn probe(b: &[u8], url: &str) -> Option<&'static str> {
     }
     if b.starts_with(b".snd") {
         return Some("au");
+    }
+    if b.starts_with(b"OggS") {
+        return Some("ogg");
     }
     if b.starts_with(b"fLaC") {
         return Some("flac");
@@ -277,6 +282,7 @@ fn open_named(mut source: Source, name: &'static str, options: &Dict) -> Result<
         "mp3" => Box::new(FrameDemuxer::mp3(source)?),
         "mpegts" => Box::new(TsDemuxer::new(source)?),
         "flac" => Box::new(FlacDemuxer::new(source)?),
+        "ogg" => Box::new(OggDemuxer::new(source)?),
         "gif" => Box::new(GifDemuxer::new(source)?),
         "yuv4mpegpipe" => Box::new(Y4mDemuxer::new(source)?),
         "h264" => Box::new(ListDemuxer::h264(source, rate_option(options)?)?),
@@ -347,6 +353,7 @@ pub fn open_output(url: &str, name: &str, options: &Dict) -> Result<Box<dyn Muxe
         "mp3" => Box::new(Mp3Muxer::new(sink)),
         "mpegts" => Box::new(TsMuxer::new(sink)),
         "flac" => Box::new(FlacMuxer::new(sink)),
+        "ogg" => Box::new(OggMuxer::new(sink)),
         "gif" => Box::new(GifMuxer::new(sink, options)?),
         "yuv4mpegpipe" => Box::new(Y4mMuxer::new(sink)),
         "mp2" | "h264" | "mjpeg" | "rawvideo" | "image2pipe" => Box::new(RawMuxer::new(sink)),
@@ -357,7 +364,7 @@ pub fn open_output(url: &str, name: &str, options: &Dict) -> Result<Box<dyn Muxe
 /// Whether a format keeps codec headers apart from the packets.
 pub fn wants_global_header(name: &str) -> bool {
     match find_format(name) {
-        Some(f) => f.name == "mp4" || f.name == "matroska",
+        Some(f) => f.name == "mp4" || f.name == "matroska" || f.name == "ogg",
         None => false,
     }
 }

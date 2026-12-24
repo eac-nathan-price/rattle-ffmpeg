@@ -1,0 +1,967 @@
+//! Decodes Vorbis.
+
+use crate::codec::Decoder;
+use crate::mdct::Mdct;
+use avutil::bits::LsbReader;
+use avutil::bytes::{be16, le32};
+use avutil::error::{err, fail, Result};
+use avutil::frame::{AudioFrame, Frame, Packet};
+use avutil::samplefmt::Samples;
+use avutil::stream::StreamInfo;
+use std::f64::consts::PI;
+
+/// Bits that one look at a codebook's table settles.
+const FAST: u32 = 10;
+
+/// The coded channel for each place in WAVE's order.
+const ORDER: [[usize; 8]; 8] = [
+    [0, 0, 0, 0, 0, 0, 0, 0],
+    [0, 1, 0, 0, 0, 0, 0, 0],
+    [0, 2, 1, 0, 0, 0, 0, 0],
+    [0, 1, 2, 3, 0, 0, 0, 0],
+    [0, 2, 1, 3, 4, 0, 0, 0],
+    [0, 2, 1, 5, 3, 4, 0, 0],
+    [0, 2, 1, 6, 5, 3, 4, 0],
+    [0, 2, 1, 7, 5, 6, 3, 4],
+];
+
+/// The three headers, which containers keep as one block in one of two ways.
+pub fn split_headers(b: &[u8]) -> Result<Vec<Vec<u8>>> {
+    let mut o: Vec<Vec<u8>> = Vec::new();
+    if b.len() >= 6 && be16(b, 0) == 30 {
+        // Each has its length before it.
+        let mut at = 0;
+        for _ in 0..3 {
+            if at + 2 > b.len() {
+                return err("the Vorbis headers are cut short");
+            }
+            let n = be16(b, at) as usize;
+            at += 2;
+            if n > b.len() - at {
+                return err("the Vorbis headers are cut short");
+            }
+            o.push(b[at..at + n].to_vec());
+            at += n;
+        }
+        return Ok(o);
+    }
+    if b.len() < 3 || b[0] != 2 {
+        return err("the Vorbis headers are missing");
+    }
+    // Xiph's lacing: the first two lengths, and the third header takes the rest.
+    let mut at = 1;
+    let mut sizes = Vec::new();
+    for _ in 0..2 {
+        let mut n = 0;
+        loop {
+            if at >= b.len() {
+                return err("the Vorbis headers are cut short");
+            }
+            n += b[at] as usize;
+            at += 1;
+            if b[at - 1] != 255 {
+                break;
+            }
+        }
+        sizes.push(n);
+    }
+    for n in sizes {
+        if n > b.len() - at {
+            return err("the Vorbis headers are cut short");
+        }
+        o.push(b[at..at + n].to_vec());
+        at += n;
+    }
+    o.push(b[at..].to_vec());
+    Ok(o)
+}
+
+/// Puts headers together with Xiph's lacing.
+pub fn join_headers(headers: &[Vec<u8>]) -> Vec<u8> {
+    let mut o = vec![headers.len() as u8 - 1];
+    for h in &headers[..headers.len() - 1] {
+        let mut n = h.len();
+        while n >= 255 {
+            o.push(255);
+            n -= 255;
+        }
+        o.push(n as u8);
+    }
+    for h in headers {
+        o.extend_from_slice(h);
+    }
+    o
+}
+
+fn ilog(v: usize) -> u32 {
+    usize::BITS - v.leading_zeros()
+}
+
+fn float32(v: u32) -> f64 {
+    let m = (v & 0x1f_ffff) as f64;
+    let m = if v >> 31 != 0 { -m } else { m };
+    let e = ((v >> 21) & 0x3ff) as i32 - 788;
+    m * 2f64.powi(e)
+}
+
+struct Codebook {
+    dims: usize,
+    /// For each `FAST` bits: the length and the symbol. A length of 0 means that `long` has it.
+    fast: Vec<(u8, u32)>,
+    /// The longer codes, as length, bits in reading order, and symbol.
+    long: Vec<(u8, u32, u32)>,
+    /// The vectors of all entries, one after the other.
+    vectors: Vec<f32>,
+}
+
+/// The largest number whose `dims`th power is no more than `entries`.
+fn lookup1_values(entries: usize, dims: usize) -> usize {
+    let fits = |r: usize| {
+        let mut p = 1u64;
+        for _ in 0..dims {
+            p = p.saturating_mul(r as u64);
+        }
+        p <= entries as u64
+    };
+    let mut r = (entries as f64).powf(1.0 / dims as f64) as usize;
+    while fits(r + 1) {
+        r += 1;
+    }
+    while r > 0 && !fits(r) {
+        r -= 1;
+    }
+    r
+}
+
+/// Gives each entry the lowest code that's free, in reading order.
+fn assign(lengths: &[u8]) -> Result<Vec<u32>> {
+    let mut o = vec![0u32; lengths.len()];
+    let used = lengths.iter().filter(|&&n| n > 0).count();
+    if used == 1 {
+        return Ok(o);
+    }
+    let mut next = [0u64; 34];
+    for (i, &n) in lengths.iter().enumerate() {
+        let n = n as usize;
+        if n == 0 {
+            continue;
+        }
+        let mut code = next[n];
+        if code >> n != 0 {
+            return err("a Vorbis codebook has too many codes");
+        }
+        o[i] = (code as u32).reverse_bits() >> (32 - n as u32);
+        let mut j = n;
+        while j > 0 {
+            if next[j] & 1 == 1 {
+                if j == 1 {
+                    next[1] += 1;
+                } else {
+                    next[j] = next[j - 1] << 1;
+                }
+                break;
+            }
+            next[j] += 1;
+            j -= 1;
+        }
+        for j in n + 1..33 {
+            if next[j] >> 1 != code {
+                break;
+            }
+            code = next[j];
+            next[j] = next[j - 1] << 1;
+        }
+    }
+    Ok(o)
+}
+
+impl Codebook {
+    fn read(r: &mut LsbReader) -> Result<Codebook> {
+        if r.get(24) != 0x564342 {
+            return err("a Vorbis codebook doesn't start as it should");
+        }
+        let dims = r.get(16) as usize;
+        let entries = r.get(24) as usize;
+        if entries > r.bytes.len() * 8 && entries > 1 << 16 {
+            return err("a Vorbis codebook is too large");
+        }
+        let mut lengths = vec![0u8; entries];
+        if r.get(1) == 0 {
+            let sparse = r.get(1) == 1;
+            for n in lengths.iter_mut() {
+                if !sparse || r.get(1) == 1 {
+                    *n = r.get(5) as u8 + 1;
+                }
+            }
+        } else {
+            let mut at = 0;
+            let mut n = r.get(5) + 1;
+            while at < entries {
+                let count = r.get(ilog(entries - at)) as usize;
+                if count > entries - at || n > 32 || r.overread() {
+                    return err("a Vorbis codebook has bad lengths");
+                }
+                for l in &mut lengths[at..at + count] {
+                    *l = n as u8;
+                }
+                at += count;
+                n += 1;
+            }
+        }
+
+        let kind = r.get(4);
+        let mut vectors = Vec::new();
+        if kind == 1 || kind == 2 {
+            let least = float32(r.get(32));
+            let step = float32(r.get(32));
+            let bits = r.get(4) + 1;
+            let sums = r.get(1) == 1;
+            if dims == 0 || entries * dims > 1 << 22 {
+                return err("a Vorbis codebook has bad dimensions");
+            }
+            let count = if kind == 1 { lookup1_values(entries, dims) } else { entries * dims };
+            let mut values = Vec::with_capacity(count);
+            for _ in 0..count {
+                values.push(r.get(bits));
+            }
+            vectors.reserve(entries * dims);
+            for i in 0..entries {
+                let mut last = 0.0;
+                let mut divisor = 1;
+                for j in 0..dims {
+                    let at = if kind == 1 { (i / divisor) % count.max(1) } else { i * dims + j };
+                    let v = values.get(at).copied().unwrap_or(0) as f64 * step + least + last;
+                    if sums {
+                        last = v;
+                    }
+                    vectors.push(v as f32);
+                    if kind == 1 {
+                        divisor = divisor.saturating_mul(count.max(1));
+                    }
+                }
+            }
+        } else if kind != 0 {
+            return err("a Vorbis codebook has an unknown kind of vectors");
+        }
+        if r.overread() {
+            return err("the Vorbis headers are cut short");
+        }
+
+        let codes = assign(&lengths)?;
+        let mut fast = vec![(0u8, 0u32); 1 << FAST];
+        let mut long = Vec::new();
+        let used = lengths.iter().filter(|&&n| n > 0).count();
+        for (i, &n) in lengths.iter().enumerate() {
+            if n == 0 {
+                continue;
+            }
+            if used == 1 {
+                // Its one bit may have any value.
+                for f in fast.iter_mut() {
+                    *f = (n, i as u32);
+                }
+            } else if n as u32 <= FAST {
+                let mut at = codes[i] as usize;
+                while at < 1 << FAST {
+                    fast[at] = (n, i as u32);
+                    at += 1 << n;
+                }
+            } else {
+                long.push((n, codes[i], i as u32));
+            }
+        }
+        long.sort_by_key(|c| (c.1 & ((1 << FAST) - 1), c.0));
+        // Where the longer codes that begin with these bits are.
+        for (i, c) in long.iter().enumerate().rev() {
+            fast[(c.1 & ((1 << FAST) - 1)) as usize] = (0, i as u32 + 1);
+        }
+        Ok(Codebook { dims, fast, long, vectors })
+    }
+
+    #[inline]
+    fn symbol(&self, r: &mut LsbReader) -> Option<usize> {
+        let v = r.peek(32);
+        let head = v & ((1 << FAST) - 1);
+        let (n, s) = self.fast[head as usize];
+        if n > 0 {
+            r.pos += n as usize;
+            return if r.overread() { None } else { Some(s as usize) };
+        }
+        if s == 0 {
+            return None;
+        }
+        for &(n, code, s) in &self.long[s as usize - 1..] {
+            if code & ((1 << FAST) - 1) != head {
+                return None;
+            }
+            if (v ^ code) << (32 - n as u32) == 0 {
+                r.pos += n as usize;
+                return if r.overread() { None } else { Some(s as usize) };
+            }
+        }
+        None
+    }
+}
+
+struct FloorClass {
+    dims: usize,
+    bits: u32,
+    master: usize,
+    /// One book for each subclass, or none.
+    books: Vec<Option<usize>>,
+}
+
+/// A curve made of straight lines on a logarithmic scale.
+struct Floor {
+    parts: Vec<usize>,
+    classes: Vec<FloorClass>,
+    multiplier: i32,
+    x: Vec<i32>,
+    /// The places of `x` from left to right.
+    sorted: Vec<usize>,
+    /// The nearest earlier points to the left and to the right of each.
+    near: Vec<(usize, usize)>,
+}
+
+struct Residue {
+    kind: u32,
+    begin: usize,
+    end: usize,
+    size: usize,
+    classbook: usize,
+    /// The book of each class in each of the eight passes.
+    books: Vec<[Option<usize>; 8]>,
+}
+
+struct Mapping {
+    /// Pairs of channels, as magnitude and angle.
+    pairs: Vec<(usize, usize)>,
+    /// The part of the channels that each is in.
+    part: Vec<usize>,
+    /// The floor and the residue of each part.
+    parts: Vec<(usize, usize)>,
+}
+
+fn book_number(r: &mut LsbReader, books: &[Codebook]) -> Result<usize> {
+    let n = r.get(8) as usize;
+    if n >= books.len() {
+        return err("the Vorbis headers name a codebook that isn't there");
+    }
+    Ok(n)
+}
+
+impl Floor {
+    fn read(r: &mut LsbReader, books: &[Codebook]) -> Result<Floor> {
+        let count = r.get(5) as usize;
+        let mut parts = Vec::new();
+        let mut most = 0;
+        for _ in 0..count {
+            let c = r.get(4) as usize;
+            most = most.max(c + 1);
+            parts.push(c);
+        }
+        let mut classes = Vec::new();
+        for _ in 0..most {
+            let dims = r.get(3) as usize + 1;
+            let bits = r.get(2);
+            let master = if bits > 0 { book_number(r, books)? } else { 0 };
+            let mut own = Vec::new();
+            for _ in 0..1 << bits {
+                let n = r.get(8) as usize;
+                if n > books.len() {
+                    return err("the Vorbis headers name a codebook that isn't there");
+                }
+                own.push(if n == 0 { None } else { Some(n - 1) });
+            }
+            classes.push(FloorClass { dims, bits, master, books: own });
+        }
+        let multiplier = r.get(2) as i32 + 1;
+        let bits = r.get(4);
+        let mut x = vec![0, 1 << bits];
+        for &c in &parts {
+            for _ in 0..classes[c].dims {
+                x.push(r.get(bits) as i32);
+            }
+        }
+        let mut sorted: Vec<usize> = (0..x.len()).collect();
+        sorted.sort_by_key(|&i| x[i]);
+        for w in sorted.windows(2) {
+            if x[w[0]] == x[w[1]] {
+                return err("a Vorbis floor has the same place twice");
+            }
+        }
+        let mut near = vec![(0, 1); x.len()];
+        for i in 2..x.len() {
+            for j in 0..i {
+                if x[j] < x[i] && x[j] > x[near[i].0] {
+                    near[i].0 = j;
+                }
+                if x[j] > x[i] && x[j] < x[near[i].1] {
+                    near[i].1 = j;
+                }
+            }
+        }
+        Ok(Floor { parts, classes, multiplier, x, sorted, near })
+    }
+
+    /// Reads the heights of the points. It gives nothing if the channel is silent.
+    fn heights(&self, r: &mut LsbReader, books: &[Codebook]) -> Option<Vec<i32>> {
+        if r.get(1) == 0 {
+            return None;
+        }
+        let range = [256, 128, 86, 64][self.multiplier as usize - 1];
+        let bits = ilog(range as usize - 1);
+        let mut y = vec![r.get(bits) as i32, r.get(bits) as i32];
+        for &c in &self.parts {
+            let c = &self.classes[c];
+            let mut which = if c.bits > 0 { books[c.master].symbol(r)? } else { 0 };
+            for _ in 0..c.dims {
+                let v = match c.books[which & ((1 << c.bits) - 1)] {
+                    Some(b) => books[b].symbol(r)? as i32,
+                    None => 0,
+                };
+                which >>= c.bits;
+                y.push(v);
+            }
+        }
+        if r.overread() {
+            return None;
+        }
+
+        // Each point is told by how far it is from the line between its neighbours.
+        let mut used = vec![true; y.len()];
+        for i in 2..y.len() {
+            let (a, b) = self.near[i];
+            let guess = on_line(self.x[a], y[a], self.x[b], y[b], self.x[i]);
+            let v = y[i];
+            if v == 0 {
+                used[i] = false;
+                y[i] = guess;
+                continue;
+            }
+            used[a] = true;
+            used[b] = true;
+            let high = range - guess;
+            let low = guess;
+            let room = 2 * high.min(low);
+            y[i] = if v >= room {
+                if high > low { v - low + guess } else { guess - v + high - 1 }
+            } else if v & 1 == 1 {
+                guess - (v + 1) / 2
+            } else {
+                guess + v / 2
+            };
+            y[i] = y[i].clamp(0, 0xffff);
+        }
+        for i in 0..y.len() {
+            if !used[i] {
+                y[i] = -1;
+            }
+        }
+        Some(y)
+    }
+
+    /// Multiplies the frequencies by the curve.
+    fn apply(&self, y: &[i32], levels: &[f32], out: &mut [f32]) {
+        let n = out.len() as i32;
+        let mut x0 = 0;
+        let mut y0 = y[0] * self.multiplier;
+        for &i in &self.sorted[1..] {
+            if y[i] < 0 {
+                continue;
+            }
+            let (x1, y1) = (self.x[i], y[i] * self.multiplier);
+            line(x0, y0, x1, y1, levels, out);
+            x0 = x1;
+            y0 = y1;
+            if x0 >= n {
+                return;
+            }
+        }
+        let last = levels[y0.clamp(0, 255) as usize];
+        for v in &mut out[x0 as usize..] {
+            *v *= last;
+        }
+    }
+}
+
+fn on_line(x0: i32, y0: i32, x1: i32, y1: i32, x: i32) -> i32 {
+    let dy = y1 - y0;
+    let off = dy.abs() * (x - x0) / (x1 - x0);
+    if dy < 0 { y0 - off } else { y0 + off }
+}
+
+/// Multiplies by a line's levels, stepping as Bresenham does.
+fn line(x0: i32, y0: i32, x1: i32, y1: i32, levels: &[f32], out: &mut [f32]) {
+    let dy = y1 - y0;
+    let dx = x1 - x0;
+    let base = dy / dx;
+    let step = if dy < 0 { base - 1 } else { base + 1 };
+    let rest = dy.abs() - base.abs() * dx;
+    let end = (x1 as usize).min(out.len());
+    let mut y = y0;
+    let mut e = 0;
+    let mut x = x0 as usize;
+    while x < end {
+        out[x] *= levels[y.clamp(0, 255) as usize];
+        e += rest;
+        if e >= dx {
+            e -= dx;
+            y += step;
+        } else {
+            y += base;
+        }
+        x += 1;
+    }
+}
+
+impl Residue {
+    fn read(r: &mut LsbReader, books: &[Codebook]) -> Result<Residue> {
+        let kind = r.get(16);
+        let begin = r.get(24) as usize;
+        let end = r.get(24) as usize;
+        let size = r.get(24) as usize + 1;
+        let classes = r.get(6) as usize + 1;
+        let classbook = book_number(r, books)?;
+        if kind > 2 || end < begin || books[classbook].dims == 0 {
+            return err("a Vorbis residue is damaged");
+        }
+        let mut cascade = Vec::new();
+        for _ in 0..classes {
+            let low = r.get(3);
+            let high = if r.get(1) == 1 { r.get(5) } else { 0 };
+            cascade.push(high << 3 | low);
+        }
+        let mut all = Vec::new();
+        for c in cascade {
+            let mut own = [None; 8];
+            for (pass, b) in own.iter_mut().enumerate() {
+                if c >> pass & 1 == 1 {
+                    let n = book_number(r, books)?;
+                    if books[n].vectors.is_empty() {
+                        return err("a Vorbis residue names a codebook without vectors");
+                    }
+                    *b = Some(n);
+                }
+            }
+            all.push(own);
+        }
+        Ok(Residue { kind, begin, end, size, classbook, books: all })
+    }
+
+    /// Adds what's coded for some channels to `out`, where each has `n` places. It stops quietly where the packet ends.
+    fn decode(&self, r: &mut LsbReader, books: &[Codebook], n: usize, out: &mut [Vec<f32>], live: &[usize]) {
+        if live.is_empty() {
+            return;
+        }
+        let joined = self.kind == 2;
+        let channels = if joined { 1 } else { live.len() };
+        let limit = if joined { n * live.len() } else { n };
+        let begin = self.begin.min(limit);
+        let end = self.end.min(limit);
+        let count = (end - begin) / self.size;
+        let book = &books[self.classbook];
+        let per = book.dims;
+        let mut class = vec![vec![0usize; count + per]; channels];
+        for pass in 0..8 {
+            let mut at = 0;
+            while at < count {
+                if pass == 0 {
+                    for c in class.iter_mut() {
+                        let mut v = match book.symbol(r) {
+                            Some(v) => v,
+                            None => return,
+                        };
+                        for i in (0..per).rev() {
+                            c[at + i] = v % self.books.len();
+                            v /= self.books.len();
+                        }
+                    }
+                }
+                let stop = (at + per).min(count);
+                while at < stop {
+                    for ch in 0..channels {
+                        if let Some(b) = self.books[class[ch][at]][pass] {
+                            let from = begin + at * self.size;
+                            let b = &books[b];
+                            let ok = if joined {
+                                self.add_joined(r, b, from, out, live)
+                            } else {
+                                self.add(r, b, &mut out[live[ch]][from..from + self.size])
+                            };
+                            if !ok {
+                                return;
+                            }
+                        }
+                    }
+                    at += 1;
+                }
+            }
+        }
+    }
+
+    fn add(&self, r: &mut LsbReader, b: &Codebook, out: &mut [f32]) -> bool {
+        let d = b.dims;
+        if self.kind == 0 {
+            let step = out.len() / d;
+            for i in 0..step {
+                let s = match b.symbol(r) {
+                    Some(s) => s,
+                    None => return false,
+                };
+                for (j, v) in b.vectors[s * d..s * d + d].iter().enumerate() {
+                    out[i + j * step] += *v;
+                }
+            }
+            return true;
+        }
+        let mut i = 0;
+        while i < out.len() {
+            let s = match b.symbol(r) {
+                Some(s) => s,
+                None => return false,
+            };
+            for v in &b.vectors[s * d..s * d + d] {
+                if i < out.len() {
+                    out[i] += *v;
+                }
+                i += 1;
+            }
+        }
+        true
+    }
+
+    /// Adds to all channels, whose places take turns.
+    fn add_joined(&self, r: &mut LsbReader, b: &Codebook, from: usize, out: &mut [Vec<f32>], live: &[usize]) -> bool {
+        let d = b.dims;
+        let n = live.len();
+        let mut i = from;
+        let (mut place, mut ch) = (from / n, from % n);
+        let end = from + self.size;
+        while i < end {
+            let s = match b.symbol(r) {
+                Some(s) => s,
+                None => return false,
+            };
+            for v in &b.vectors[s * d..s * d + d] {
+                if i < end {
+                    out[live[ch]][place] += *v;
+                }
+                i += 1;
+                ch += 1;
+                if ch == n {
+                    ch = 0;
+                    place += 1;
+                }
+            }
+        }
+        true
+    }
+}
+
+/// What a container needs to know to time the packets.
+#[derive(Clone)]
+pub struct Timing {
+    /// The lengths of the two kinds of block.
+    pub sizes: [usize; 2],
+    /// Whether each mode has long blocks.
+    long: Vec<bool>,
+    last: usize,
+}
+
+impl Timing {
+    pub fn new(extradata: &[u8]) -> Result<Timing> {
+        let s = Setup::new(extradata)?;
+        let long: Vec<bool> = s.modes.iter().map(|m| m.0).collect();
+        let last = s.sizes[long[0] as usize];
+        Ok(Timing { sizes: s.sizes, long, last })
+    }
+
+    /// The samples that a packet brings.
+    pub fn duration(&mut self, b: &[u8]) -> i64 {
+        if b.is_empty() || b[0] & 1 == 1 {
+            return 0;
+        }
+        let bits = ilog(self.long.len() - 1);
+        let mode = (b[0] as usize >> 1) & ((1 << bits) - 1);
+        if mode >= self.long.len() {
+            return 0;
+        }
+        let long = self.long[mode];
+        let before = if long && b.len() > 1 {
+            let both = b[0] as usize | (b[1] as usize) << 8;
+            self.sizes[both >> (1 + bits) & 1]
+        } else {
+            self.last
+        };
+        let size = self.sizes[long as usize];
+        self.last = size;
+        ((before + size) / 4) as i64
+    }
+}
+
+struct Setup {
+    channels: usize,
+    rate: u32,
+    sizes: [usize; 2],
+    books: Vec<Codebook>,
+    floors: Vec<Floor>,
+    residues: Vec<Residue>,
+    mappings: Vec<Mapping>,
+    /// Whether the blocks are long, and the mapping.
+    modes: Vec<(bool, usize)>,
+}
+
+impl Setup {
+    fn new(extradata: &[u8]) -> Result<Setup> {
+        let h = split_headers(extradata)?;
+        for (i, b) in h.iter().enumerate() {
+            if b.len() < 7 || b[0] as usize != 2 * i + 1 || &b[1..7] != b"vorbis" {
+                return err("the Vorbis headers are damaged");
+            }
+        }
+        let id = &h[0];
+        if id.len() < 30 {
+            return err("the Vorbis headers are cut short");
+        }
+        let channels = id[11] as usize;
+        let rate = le32(id, 12);
+        let sizes = [1usize << (id[28] & 15), 1usize << (id[28] >> 4)];
+        if channels == 0 || rate == 0 || sizes[0] < 64 || sizes[1] > 8192 || sizes[0] > sizes[1] {
+            return err("the Vorbis headers are damaged");
+        }
+
+        let mut r = LsbReader::new(&h[2]);
+        r.pos = 56;
+        let mut books = Vec::new();
+        for _ in 0..r.get(8) + 1 {
+            books.push(Codebook::read(&mut r)?);
+        }
+        for _ in 0..r.get(6) + 1 {
+            r.get(16);
+        }
+        let mut floors = Vec::new();
+        for _ in 0..r.get(6) + 1 {
+            let kind = r.get(16);
+            if kind != 1 {
+                return fail(format!("Vorbis floors of type {} aren't supported", kind));
+            }
+            floors.push(Floor::read(&mut r, &books)?);
+        }
+        let mut residues = Vec::new();
+        for _ in 0..r.get(6) + 1 {
+            residues.push(Residue::read(&mut r, &books)?);
+        }
+        let mut mappings = Vec::new();
+        for _ in 0..r.get(6) + 1 {
+            if r.get(16) != 0 {
+                return err("the Vorbis headers have an unknown mapping");
+            }
+            let count = if r.get(1) == 1 { r.get(4) as usize + 1 } else { 1 };
+            let mut pairs = Vec::new();
+            if r.get(1) == 1 {
+                let bits = ilog(channels - 1);
+                for _ in 0..r.get(8) + 1 {
+                    let (m, a) = (r.get(bits) as usize, r.get(bits) as usize);
+                    if m == a || m >= channels || a >= channels {
+                        return err("the Vorbis headers pair channels that can't be");
+                    }
+                    pairs.push((m, a));
+                }
+            }
+            r.get(2);
+            let mut part = vec![0; channels];
+            if count > 1 {
+                for p in part.iter_mut() {
+                    *p = r.get(4) as usize;
+                    if *p >= count {
+                        return err("the Vorbis headers are damaged");
+                    }
+                }
+            }
+            let mut parts = Vec::new();
+            for _ in 0..count {
+                r.get(8);
+                let (f, s) = (r.get(8) as usize, r.get(8) as usize);
+                if f >= floors.len() || s >= residues.len() {
+                    return err("the Vorbis headers are damaged");
+                }
+                parts.push((f, s));
+            }
+            mappings.push(Mapping { pairs, part, parts });
+        }
+        let mut modes = Vec::new();
+        for _ in 0..r.get(6) + 1 {
+            let long = r.get(1) == 1;
+            r.get(32);
+            let m = r.get(8) as usize;
+            if m >= mappings.len() {
+                return err("the Vorbis headers are damaged");
+            }
+            modes.push((long, m));
+        }
+        if r.get(1) != 1 || r.overread() {
+            return err("the Vorbis headers are cut short");
+        }
+        Ok(Setup { channels, rate, sizes, books, floors, residues, mappings, modes })
+    }
+}
+
+pub struct VorbisDecoder {
+    setup: Setup,
+    /// The levels of the floors' scale.
+    levels: Vec<f32>,
+    transforms: [Mdct; 2],
+    /// The rising half of each window.
+    slopes: [Vec<f32>; 2],
+    /// The second half of the last block of each channel, windowed, and the size of that block.
+    tail: Vec<Vec<f32>>,
+    last: usize,
+}
+
+fn slope(n: usize) -> Vec<f32> {
+    let mut o = Vec::with_capacity(n);
+    for i in 0..n {
+        let s = ((i as f64 + 0.5) / n as f64 * PI / 2.0).sin();
+        o.push((PI / 2.0 * s * s).sin() as f32);
+    }
+    o
+}
+
+impl VorbisDecoder {
+    pub fn new(info: &StreamInfo) -> Result<VorbisDecoder> {
+        let setup = Setup::new(&info.extradata)?;
+        let mut levels = Vec::with_capacity(256);
+        for i in 0..256 {
+            // 140 dB in 256 steps of 35/64 dB.
+            levels.push(10f64.powf((i - 255) as f64 * 0.546875 / 20.0) as f32);
+        }
+        let transforms = [Mdct::new(setup.sizes[0]), Mdct::new(setup.sizes[1])];
+        let slopes = [slope(setup.sizes[0] / 2), slope(setup.sizes[1] / 2)];
+        Ok(VorbisDecoder { setup, levels, transforms, slopes, tail: Vec::new(), last: 0 })
+    }
+}
+
+impl Decoder for VorbisDecoder {
+    fn decode(&mut self, p: &Packet, out: &mut Vec<Frame>) -> Result<()> {
+        let s = &self.setup;
+        let mut r = LsbReader::new(&p.bytes);
+        if p.bytes.is_empty() || r.get(1) == 1 {
+            // A header in the middle of the stream has nothing to play.
+            return Ok(());
+        }
+        let mode = r.get(ilog(s.modes.len() - 1)) as usize;
+        if mode >= s.modes.len() {
+            return err("a Vorbis packet has an unknown mode");
+        }
+        let (long, mapping) = s.modes[mode];
+        let map = &s.mappings[mapping];
+        let n = s.sizes[long as usize];
+        let half = n / 2;
+        // Whether the blocks on both sides are long too.
+        let (before, after) = if long { (r.get(1) as usize, r.get(1) as usize) } else { (0, 0) };
+
+        let mut curves = Vec::with_capacity(s.channels);
+        for ch in 0..s.channels {
+            let floor = &s.floors[map.parts[map.part[ch]].0];
+            curves.push(floor.heights(&mut r, &s.books));
+        }
+        let mut live: Vec<bool> = curves.iter().map(|c| c.is_some()).collect();
+        for &(m, a) in &map.pairs {
+            if live[m] || live[a] {
+                live[m] = true;
+                live[a] = true;
+            }
+        }
+        let mut lines = vec![vec![0f32; half]; s.channels];
+        for (i, &(_, residue)) in map.parts.iter().enumerate() {
+            let residue = &s.residues[residue];
+            let mut own: Vec<usize> = (0..s.channels).filter(|&c| map.part[c] == i).collect();
+            // In the joined kind, a silent channel still has its places if any other is live.
+            if residue.kind != 2 {
+                own.retain(|&c| live[c]);
+            } else if !own.iter().any(|&c| live[c]) {
+                own.clear();
+            }
+            residue.decode(&mut r, &s.books, half, &mut lines, &own);
+        }
+        for &(m, a) in map.pairs.iter().rev() {
+            for i in 0..half {
+                let (x, y) = (lines[m][i], lines[a][i]);
+                let (x, y) = if x > 0.0 {
+                    if y > 0.0 { (x, x - y) } else { (x + y, x) }
+                } else if y > 0.0 {
+                    (x, x + y)
+                } else {
+                    (x - y, x)
+                };
+                lines[m][i] = x;
+                lines[a][i] = y;
+            }
+        }
+
+        // The slopes are as long as the shorter of two blocks that meet.
+        let rise = if long { before } else { 0 };
+        let fall = if long { after } else { 0 };
+        let last = self.last;
+        let count = if last == 0 { 0 } else { last / 4 + n / 4 };
+        let mut sound = vec![0f32; count * s.channels];
+        let mut block = vec![0f32; n];
+        let mut tails = Vec::with_capacity(s.channels);
+        for ch in 0..s.channels {
+            match &curves[ch] {
+                Some(y) => {
+                    let floor = &s.floors[map.parts[map.part[ch]].0];
+                    floor.apply(y, &self.levels, &mut lines[ch]);
+                    self.transforms[long as usize].inverse(&lines[ch], 1.0, &mut block);
+                }
+                None => block.fill(0.0),
+            }
+            let up = &self.slopes[rise];
+            let start = n / 4 - up.len() / 2;
+            for v in &mut block[..start] {
+                *v = 0.0;
+            }
+            for (v, w) in block[start..].iter_mut().zip(up.iter()) {
+                *v *= *w;
+            }
+            let down = &self.slopes[fall];
+            let start = half + n / 4 - down.len() / 2;
+            for (v, w) in block[start..].iter_mut().zip(down.iter().rev()) {
+                *v *= *w;
+            }
+            for v in &mut block[start + down.len()..] {
+                *v = 0.0;
+            }
+
+            if last > 0 {
+                let to = if s.channels <= 8 { ORDER[s.channels - 1].iter().position(|&c| c == ch).unwrap_or(ch) } else { ch };
+                // The middles of the blocks are a quarter of each apart.
+                let tail = &self.tail[ch];
+                let (a, b) = (last / 2, half);
+                for i in 0..count {
+                    // Counted from the middle of the last block.
+                    let old = if i < a { tail[i] } else { 0.0 };
+                    let at = i + b;
+                    let new = if at >= count { block[at - count] } else { 0.0 };
+                    sound[i * s.channels + to] = old + new;
+                }
+            }
+            tails.push(block[half..].to_vec());
+        }
+        self.tail = tails;
+        self.last = n;
+        if count > 0 {
+            let mut f = AudioFrame::new(s.channels, s.rate, Samples::F32(sound));
+            f.pts = p.pts;
+            out.push(Frame::Audio(f));
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self, _out: &mut Vec<Frame>) -> Result<()> {
+        self.last = 0;
+        self.tail.clear();
+        Ok(())
+    }
+}

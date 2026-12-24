@@ -2,8 +2,9 @@
 
 use crate::format::{Container, Demuxer};
 use crate::index::{Entry, Index};
+use crate::ogg::opus_samples;
 use crate::riff;
-use avcodec::{aacconf, deflate, nal};
+use avcodec::{aacconf, deflate, nal, vp8};
 use avutil::bytes::le32;
 use avutil::color::{Matrix, Range};
 use avutil::dict::Dict;
@@ -467,27 +468,6 @@ fn read_tags(b: &[u8], o: &mut Vec<(u64, String, String)>) {
     }
 }
 
-/// The samples in an Opus packet at 48 kHz, by its first bytes.
-fn opus_samples(b: &[u8]) -> i64 {
-    if b.is_empty() {
-        return 0;
-    }
-    let config = (b[0] >> 3) as i64;
-    let each = if config < 12 {
-        [480, 960, 1920, 2880][(config & 3) as usize]
-    } else if config < 16 {
-        480 << (config & 1)
-    } else {
-        120 << (config & 3)
-    };
-    match b[0] & 3 {
-        0 => each,
-        3 if b.len() > 1 => each * (b[1] & 63) as i64,
-        3 => 0,
-        _ => each * 2,
-    }
-}
-
 impl Track {
     fn name_codec(&mut self, name: &str) {
         let s = &mut self.info;
@@ -556,6 +536,10 @@ impl Track {
                 self.info.height = h;
                 self.info.sar = sar;
                 self.info.frame_rate = rate;
+            }
+            CodecId::Vp8 | CodecId::Vp9 if !self.entries.is_empty() => {
+                source.seek(self.entries[0].offset);
+                vp8::describe(&source.peek(16)?, &mut self.info);
             }
             CodecId::Aac => {
                 aacconf::describe(&extra, &mut self.info);

@@ -1,0 +1,6 @@
+"""FFmpeg's tools, written anew in Rattle."""
+
+module(name = "rattle_ffmpeg")
+
+# `scripts/rattle.sh` says where Rattle is, with --override_module.
+bazel_dep(name = "rattle")

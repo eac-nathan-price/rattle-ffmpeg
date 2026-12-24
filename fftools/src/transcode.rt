@@ -290,7 +290,7 @@ impl Job {
                 for (o, k) in self.inputs[f].streams[s].copies.clone() {
                     let mut info = info.clone();
                     // Only Matroska says how much to leave out in a way that Matroska can keep.
-                    if self.outputs[o].format.name == "matroska" && self.inputs[f].demux.container().format != "matroska" {
+                    if self.outputs[o].format.name == "matroska" && !matches!(self.inputs[f].demux.container().format, "matroska" | "ogg") {
                         info.priming = 0;
                     }
                     self.outputs[o].set_copy(k, &info)?;

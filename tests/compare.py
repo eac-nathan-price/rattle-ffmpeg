@@ -8,7 +8,8 @@ Each case is one of these:
   file    both programs write a file, and the bytes must agree
   back    ours writes a file, and the reference must decode it to what ours was given
   near    both write raw data, which must agree to a PSNR in decibels
-  h264    the reference's x264 writes a stream, and both must decode it to the same pictures
+  h264    the reference's x264 or libvpx writes a stream, and both must decode it to the same pictures
+  vp8
 """
 import argparse, math, os, re, struct, subprocess, sys
 from array import array
@@ -66,6 +67,12 @@ SETUP = [
     f"{SS} -c:a libmp3lame mp3.mp4",
     f"{V} {S} -c:v libx264 -pix_fmt yuv420p -c:a aac -metadata title=Trial -metadata:s:a:0 language=deu av.mkv",
     f"{V} {SS} -c:v libvpx-vp9 -deadline realtime -cpu-used 8 -c:a libopus vp9.webm",
+    f"{SS} -c:a libvorbis vorbis.ogg",
+    f"{SS} -c:a libvorbis -q:a 1 vorbis.mka",
+    f"{V} {SS} -c:v libvpx -b:v 300k -c:a libvorbis -pix_fmt yuv420p vp8.webm",
+    "-i six.m4a -c:a libvorbis six.ogg",
+    f"{SS} -c:a flac flac.ogg",
+    f"{SS} -c:a libopus opus.ogg",
     f"{V} {S} -c:v libx264 -pix_fmt yuv420p -c:a aac av.ts",
     f"{SS} -c:a aac -b:a 96k stereo.aac",
     f"{SS} -c:a libmp3lame -b:a 128k stereo.mp3",
@@ -89,6 +96,9 @@ SAME = {
     "mp4-seek-copy": "-ss 0.5 -i av.mp4 -map 0 -c copy",
     "mkv-copy": "-i av.mkv -map 0 -c copy",
     "mkv-seek-copy": "-ss 0.5 -i av.mkv -map 0 -c copy",
+    "ogg-flac": "-i flac.ogg",
+    "ogg-copy": "-i vorbis.ogg -c copy",
+    "ogg-opus-copy": "-i opus.ogg -c copy",
     "webm-copy": "-i vp9.webm -map 0 -c copy",
     "ts-copy": "-i av.ts -map 0 -c copy",
     "adts-copy": "-i stereo.aac -c copy",
@@ -318,6 +328,7 @@ BACK = {
     "mkv-copy-back": ("-i av.mkv -map 0 -c copy", "mkv", "-map 0 -c copy"),
     "mp4-mkv-back": ("-i av.mp4 -map 0 -c copy", "mkv", "~-map 0 -c copy"),
     "mkv-mp4-back": ("-i av.mkv -map 0 -c copy", "mp4", "~-map 0 -c copy"),
+    "ogg-flac-back": (PCM, "ogg", ""),
     "webm-copy-back": ("-i vp9.webm -map 0 -c copy", "webm", "-map 0 -c copy"),
     "mkv-flac-back": (PCM + " -c:a flac", "mka", "~"),
     "mkv-pcm-back": (PCM + " -c:a pcm_s24le", "mkv", "~"),
@@ -367,6 +378,10 @@ NEAR = {
     "aac-frag": ("-i frag.mp4 -vn", "s16le", 90),
     "aac-six": ("-i six.m4a", "s16le", 90),
     "aac-low": ("-i low.m4a", "s16le", 90),
+    "vorbis": ("-i vorbis.ogg", "s16le", 90),
+    "vorbis-seek": ("-ss 0.5 -i vorbis.ogg", "s16le", 90),
+    "vorbis-mka": ("-i vorbis.mka", "s16le", 90),
+    "vorbis-six": ("-i six.ogg", "s16le", 90),
     "mp3": ("-i stereo.mp3", "s16le", 90),
     "mp3-vbr": ("-i vbr.mp3", "s16le", 90),
     "mp3-mp4": ("-i mp3.mp4", "s16le", 90),
@@ -388,7 +403,7 @@ NEAR = {
 # What ffprobe says must be the same to the letter. `%` stands for the file.
 STREAMS = "-show_format -show_streams"
 PROBE = {
-    "default": (f"{STREAMS} %", "av.mp4 av.mkv stereo.mp3 stereo.wav s24.wav ima.wav alaw.wav stereo.flac rgb1.png"),
+    "default": (f"{STREAMS} %", "av.mp4 av.mkv stereo.mp3 stereo.wav s24.wav ima.wav alaw.wav stereo.flac rgb1.png vorbis.ogg opus.ogg flac.ogg vp8.webm"),
     "json": (f"{STREAMS} -of json %", "av.mp4 stereo.wav"),
     "json-compact": (f"{STREAMS} -of json=c=1 %", "av.mkv stereo.wav"),
     "csv": (f"{STREAMS} -of csv %", "av.mp4 stereo.mp3"),
@@ -397,7 +412,7 @@ PROBE = {
     "ini": (f"{STREAMS} -of ini %", "av.mkv stereo.wav"),
     "bare": ("-show_entries format=duration -of default=nw=1:nk=1 %", "av.mp4 av.mkv av.ts stereo.mp3 both.avi stereo.wav six.m4a"),
     "some": ("-show_entries stream=index,codec_name:stream_tags=language -of csv=p=0 %", "av.mp4 stereo.wav"),
-    "packets": ("-show_entries packet=stream_index,pts,pts_time,dts,duration,size,pos -of csv %", "av.mp4 frag.mp4 stereo.mp3 stereo.aac stereo.wav both.avi stereo.flac vp9.webm"),
+    "packets": ("-show_entries packet=stream_index,pts,pts_time,dts,duration,size,pos -of csv %", "av.mp4 frag.mp4 stereo.mp3 stereo.aac stereo.wav both.avi stereo.flac vp9.webm vorbis.ogg opus.ogg flac.ogg"),
     "frames": ("-show_entries frame=media_type,key_frame,pts,pts_time,pkt_dts,duration,pkt_pos,pkt_size,pict_type,nb_samples -of csv %", "av.mp4 av.mkv both.avi mp3.mp4 vbr.mp3 stereo.wav"),
     "count": ("-count_frames -count_packets -show_entries stream=nb_read_frames,nb_read_packets %", "av.mp4 av.mkv stereo.mp3"),
 }
@@ -417,6 +432,9 @@ COPY = {
     "avi-mp4": ("-i both.avi", "mp4"),
     "frag-mkv": ("-i frag.mp4", "mkv"),
     "webm-mkv": ("-i vp9.webm", "mkv"),
+    "ogg-ogg": ("-i vorbis.ogg", "ogg"),
+    "ogg-webm": ("-i vorbis.ogg", "webm"),
+    "opus-mkv": ("-i opus.ogg", "mkv"),
     "aac-mp4": ("-i stereo.aac", "mp4"),
     "mp3-mkv": ("-i stereo.mp3", "mkv"),
     "seek-mkv": ("-ss 0.5 -i av.mp4", "mkv"),
@@ -437,6 +455,16 @@ COPY = {
 P420 = "-pix_fmt yuv420p"
 FADE = "-vf fade=in:0:12,fade=out:13:12"
 NOISE = "-vf 'geq=random(1)*255:random(2)*255:random(3)*255'"
+VP8 = {
+    "plain": "-b:v 200k",
+    "low": "-b:v 40k -auto-alt-ref 1 -lag-in-frames 16",
+    "parts": "-b:v 600k -deadline realtime -cpu-used 8 -slices 4",
+    "sharp": "-crf 10 -b:v 1M -g 9 -sharpness 5",
+    "still": "-b:v 80k -error-resilient 1",
+    "profile-1": "-b:v 80k -profile:v 1",
+    "profile-2": "-b:v 80k -profile:v 2",
+    "profile-3": "-b:v 80k -profile:v 3",
+}
 H264 = {
     "baseline": f"{P420} -profile:v baseline",
     "intra-vlc": f"{P420} -g 1 -coder 0 -x264-params 8x8dct=0",
@@ -648,17 +676,19 @@ def main():
         x, z = (run(f"{ref_probe} {show} {p}-copy.{ext}", work).stdout for p in ("ref", "our"))
         same = sum(1 for p, q in zip(x.splitlines(), z.splitlines()) if p == q)
         check(full, x == z and x, y.stderr.strip()[:300] or f"{same} of {len(x.splitlines())} packets agree")
-    for name, args in H264.items():
-        if not chosen("h264-" + name):
+    coded = [("h264-" + n, "libx264 " + args, "h264") for n, args in H264.items()]
+    coded += [("vp8-" + n, f"libvpx {P420} {args}", "webm") for n, args in VP8.items()]
+    for name, args, ext in coded:
+        if not chosen(name):
             continue
-        r = run(f"{ref} -f lavfi -i testsrc2=s=176x144:r=25:d=1 -c:v libx264 {args} x264-{name}.h264", work)
+        r = run(f"{ref} -f lavfi -i testsrc2=s=176x144:r=25:d=1 -c:v {args} coded-{name}.{ext}", work)
         if r.returncode:
-            print("skip", "h264-" + name, "the reference failed:", r.stderr.strip()[:200])
+            print("skip", name, "the reference failed:", r.stderr.strip()[:200])
             continue
-        x = run(f"{ref} -i x264-{name}.h264 -bitexact -f framemd5 -", work)
-        y = run(f"{ours} -i x264-{name}.h264 -bitexact -f framemd5 -", work)
+        x = run(f"{ref} -i coded-{name}.{ext} -bitexact -f framemd5 -", work)
+        y = run(f"{ours} -i coded-{name}.{ext} -bitexact -f framemd5 -", work)
         fx, fy = frames(x.stdout), frames(y.stdout)
-        check("h264-" + name, fx == fy and fx, y.stderr.strip()[:300])
+        check(name, fx == fy and fx, y.stderr.strip()[:300])
     print(f"{good} passed, {len(bad)} failed")
     sys.exit(1 if bad else 0)
 

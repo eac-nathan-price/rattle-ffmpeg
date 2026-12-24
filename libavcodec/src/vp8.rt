@@ -1,0 +1,1451 @@
+//! Decodes VP8.
+
+use crate::codec::Decoder;
+use crate::vp8tab::*;
+use avutil::bits::BitReader;
+use avutil::error::{err, Result};
+use avutil::frame::{Frame, Packet, PictureType, Plane, VideoFrame};
+use avutil::pixfmt::PixFmt;
+use avutil::stream::{CodecId, StreamInfo};
+
+/// Finds the profile and the pixel format of VP8 or VP9 in the first packet, as few containers say them.
+pub fn describe(b: &[u8], info: &mut StreamInfo) {
+    if info.codec == CodecId::Vp8 && b.len() > 3 {
+        info.profile = format!("{}", b[0] >> 1 & 7);
+        info.pix_fmt = PixFmt::Yuv420p;
+    }
+    if info.codec != CodecId::Vp9 || b.len() < 8 || b[0] >> 6 != 2 {
+        return;
+    }
+    let mut r = BitReader::new(b);
+    r.skip(2);
+    let profile = r.get(1) | r.get(1) << 1;
+    info.profile = format!("Profile {}", profile);
+    if profile == 3 {
+        r.skip(1);
+    }
+    // A picture that's shown again and one between key frames say no more.
+    if r.flag() || r.flag() {
+        return;
+    }
+    r.skip(2);
+    if r.get(24) != 0x49_8342 || profile > 1 {
+        return;
+    }
+    let rgb = r.get(3) == 7;
+    let (sx, sy) = if rgb {
+        (0, 0)
+    } else {
+        r.skip(1);
+        if profile == 1 { (r.get(1), r.get(1)) } else { (1, 1) }
+    };
+    info.pix_fmt = match (rgb, sx, sy) {
+        (true, _, _) => PixFmt::Gbrp,
+        (_, 1, 1) => PixFmt::Yuv420p,
+        (_, 1, 0) => PixFmt::Yuv422p,
+        _ => PixFmt::Yuv444p,
+    };
+}
+
+/// Reads bits that were packed by how likely they were.
+struct BoolReader<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+    value: u64,
+    range: u32,
+    /// Bits in `value` past the first 8.
+    count: i32,
+}
+
+impl<'a> BoolReader<'a> {
+    fn new(bytes: &'a [u8]) -> BoolReader<'a> {
+        BoolReader { bytes, pos: 0, value: 0, range: 255, count: -8 }
+    }
+
+    fn fill(&mut self) {
+        let mut shift = 48 - self.count;
+        while shift >= 0 {
+            // Past the end there are zeros.
+            if self.pos < self.bytes.len() {
+                self.value |= (self.bytes[self.pos] as u64) << shift;
+            }
+            self.pos += 1;
+            self.count += 8;
+            shift -= 8;
+        }
+    }
+
+    /// A bit that is 0 with odds of `p` in 256.
+    #[inline]
+    fn read(&mut self, p: u8) -> bool {
+        if self.count < 0 {
+            self.fill();
+        }
+        let split = 1 + (((self.range - 1) * p as u32) >> 8);
+        let big = (split as u64) << 56;
+        let bit = self.value >= big;
+        if bit {
+            self.range -= split;
+            self.value -= big;
+        } else {
+            self.range = split;
+        }
+        let shift = self.range.leading_zeros() - 24;
+        self.range <<= shift;
+        self.value <<= shift;
+        self.count -= shift as i32;
+        bit
+    }
+
+    fn flag(&mut self) -> bool {
+        self.read(128)
+    }
+
+    fn number(&mut self, n: u32) -> u32 {
+        let mut v = 0;
+        for _ in 0..n {
+            v = v << 1 | self.flag() as u32;
+        }
+        v
+    }
+
+    /// A number that has its sign after it, if there is one at all.
+    fn optional(&mut self, n: u32) -> Option<i32> {
+        if !self.flag() {
+            return None;
+        }
+        let v = self.number(n) as i32;
+        Some(if self.flag() { -v } else { v })
+    }
+
+    /// Walks a tree, whose leaves are the numbers up to 0, negated.
+    fn tree(&mut self, tree: &[i8], odds: &[u8]) -> usize {
+        let mut i = 0;
+        loop {
+            let next = tree[i + self.read(odds[i >> 1]) as usize];
+            if next <= 0 {
+                return -next as usize;
+            }
+            i = next as usize;
+        }
+    }
+}
+
+// The ways to predict a whole block.
+const DC: u8 = 0;
+const VERTICAL: u8 = 1;
+const HORIZONTAL: u8 = 2;
+// The number 3 goes on as the edges do.
+/// Each small block has its own way.
+const SMALL: u8 = 4;
+// The ways to find a block in another frame.
+const ZERO: u8 = 5;
+const NEAREST: u8 = 6;
+const NEAR: u8 = 7;
+const NEW: u8 = 8;
+const SPLIT: u8 = 9;
+
+// The ways to predict a small block.
+const S_DC: u8 = 0;
+const S_SLOPE: u8 = 1;
+const S_VERTICAL: u8 = 2;
+const S_HORIZONTAL: u8 = 3;
+const S_LEFT_DOWN: u8 = 4;
+const S_RIGHT_DOWN: u8 = 5;
+const S_VERTICAL_RIGHT: u8 = 6;
+const S_VERTICAL_LEFT: u8 = 7;
+const S_HORIZONTAL_DOWN: u8 = 8;
+
+const MODE_TREE: [i8; 8] = [0, 2, 4, 6, -1, -2, -3, -4];
+const KEY_MODE_TREE: [i8; 8] = [-4, 2, 4, 6, 0, -1, -2, -3];
+const CHROMA_TREE: [i8; 6] = [0, 2, -1, 4, -2, -3];
+const SMALL_TREE: [i8; 18] = [0, 2, -1, 4, -2, 6, 8, 12, -3, 10, -5, -6, -4, 14, -7, 16, -8, -9];
+const MOVE_TREE: [i8; 14] = [2, 8, 4, 6, 0, -1, -2, -3, 10, 12, -4, -5, -6, -7];
+
+const KEY_MODE_ODDS: [u8; 4] = [145, 156, 163, 128];
+const KEY_CHROMA_ODDS: [u8; 3] = [142, 114, 183];
+const SMALL_ODDS: [u8; 9] = [120, 90, 79, 133, 87, 85, 80, 111, 151];
+const NEAR_ODDS: [[u8; 4]; 6] =
+    [[7, 1, 1, 143], [14, 18, 14, 107], [135, 64, 57, 68], [60, 56, 128, 65], [159, 134, 128, 34], [234, 188, 128, 28]];
+const SPLIT_ODDS: [[u8; 3]; 5] = [[147, 136, 18], [106, 145, 1], [179, 121, 1], [223, 1, 34], [208, 1, 1]];
+
+const BANDS: [u8; 17] = [0, 1, 2, 3, 6, 4, 5, 6, 6, 6, 6, 6, 6, 6, 6, 7, 0];
+const ZIGZAG: [u8; 16] = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15];
+
+/// The six taps for each eighth between two pixels.
+const TAPS: [[i32; 6]; 8] = [
+    [0, 0, 128, 0, 0, 0],
+    [0, -6, 123, 12, -1, 0],
+    [2, -11, 108, 36, -8, 1],
+    [0, -9, 93, 50, -6, 0],
+    [3, -16, 77, 77, -16, 3],
+    [0, -6, 50, 93, -9, 0],
+    [1, -8, 36, 108, -11, 2],
+    [0, -1, 12, 123, -6, 0],
+];
+
+/// A movement down and to the right, in quarters of a pixel.
+#[derive(Clone, Copy, PartialEq)]
+struct Move {
+    y: i32,
+    x: i32,
+}
+
+const STILL: Move = Move { y: 0, x: 0 };
+
+/// What's known of a block of 16 by 16 pixels.
+#[derive(Clone, Copy)]
+struct Block {
+    mode: u8,
+    chroma: u8,
+    /// 0 if it's predicted from this frame, 1 for the last, 2 for the golden and 3 for the other one.
+    from: u8,
+    segment: u8,
+    /// Whether it has no coefficients.
+    bare: bool,
+    movement: Move,
+}
+
+const OUTSIDE: Block = Block { mode: DC, chroma: DC, from: 0, segment: 0, bare: false, movement: STILL };
+
+#[derive(Clone)]
+struct Odds {
+    coefficients: [[[[u8; 11]; 3]; 8]; 4],
+    moves: [[u8; 19]; 2],
+    modes: [u8; 4],
+    chroma: [u8; 3],
+}
+
+impl Odds {
+    fn new() -> Odds {
+        Odds { coefficients: COEFFICIENTS, moves: MOVES, modes: [112, 86, 140, 37], chroma: [162, 101, 204] }
+    }
+}
+
+/// The steps for the first and the other coefficients of the three kinds of block.
+#[derive(Clone, Copy)]
+struct Steps {
+    luma: [i32; 2],
+    second: [i32; 2],
+    chroma: [i32; 2],
+}
+
+struct Header {
+    key: bool,
+    version: u8,
+    shown: bool,
+    simple: bool,
+    level: i32,
+    sharpness: i32,
+    steps: [Steps; 4],
+}
+
+pub struct Vp8Decoder {
+    width: usize,
+    height: usize,
+    /// The size in blocks.
+    columns: usize,
+    rows: usize,
+    /// Pictures of whole blocks, and which is the last, the golden and the other one.
+    pictures: Vec<[Plane; 3]>,
+    kept: [usize; 3],
+    odds: Odds,
+    segmented: bool,
+    segment_odds: [u8; 3],
+    segments_absolute: bool,
+    segment_steps: [i32; 4],
+    segment_levels: [i32; 4],
+    adjusted: bool,
+    from_levels: [i32; 4],
+    mode_levels: [i32; 4],
+    /// Whether movements into the golden and the other frame are the other way around.
+    turned: [bool; 4],
+    /// One more column at the left and at the right, and a row above.
+    blocks: Vec<Block>,
+    /// The movements of each block's 16 parts, in the same places.
+    parts: Vec<[Move; 16]>,
+    /// The ways to predict the small blocks, above and to the left.
+    above_modes: Vec<[u8; 4]>,
+    left_modes: [u8; 4],
+}
+
+#[inline]
+fn clip(v: i32) -> u8 {
+    v.clamp(0, 255) as u8
+}
+
+impl Vp8Decoder {
+    pub fn new() -> Vp8Decoder {
+        Vp8Decoder {
+            width: 0,
+            height: 0,
+            columns: 0,
+            rows: 0,
+            pictures: Vec::new(),
+            kept: [0; 3],
+            odds: Odds::new(),
+            segmented: false,
+            segment_odds: [255; 3],
+            segments_absolute: false,
+            segment_steps: [0; 4],
+            segment_levels: [0; 4],
+            adjusted: false,
+            from_levels: [0; 4],
+            mode_levels: [0; 4],
+            turned: [false; 4],
+            blocks: Vec::new(),
+            parts: Vec::new(),
+            above_modes: Vec::new(),
+            left_modes: [S_DC; 4],
+        }
+    }
+
+    fn resize(&mut self, width: usize, height: usize) {
+        self.width = width;
+        self.height = height;
+        self.columns = width.div_ceil(16);
+        self.rows = height.div_ceil(16);
+        let (w, h) = (self.columns * 16, self.rows * 16);
+        self.pictures.clear();
+        for _ in 0..4 {
+            self.pictures.push([Plane::new(w, h, 0), Plane::new(w / 2, h / 2, 0), Plane::new(w / 2, h / 2, 0)]);
+        }
+        self.kept = [0; 3];
+        self.blocks = vec![OUTSIDE; (self.columns + 2) * (self.rows + 1)];
+        self.parts = vec![[STILL; 16]; (self.columns + 2) * (self.rows + 1)];
+        self.above_modes = vec![[S_DC; 4]; self.columns];
+    }
+
+    fn read_segments(&mut self, r: &mut BoolReader) -> bool {
+        self.segmented = r.flag();
+        if !self.segmented {
+            return false;
+        }
+        let mapped = r.flag();
+        if r.flag() {
+            self.segments_absolute = r.flag();
+            for v in self.segment_steps.iter_mut() {
+                *v = r.optional(7).unwrap_or(0);
+            }
+            for v in self.segment_levels.iter_mut() {
+                *v = r.optional(6).unwrap_or(0);
+            }
+        }
+        if mapped {
+            for v in self.segment_odds.iter_mut() {
+                *v = if r.flag() { r.number(8) as u8 } else { 255 };
+            }
+        }
+        mapped
+    }
+
+    fn read_steps(&self, r: &mut BoolReader) -> [Steps; 4] {
+        let base = r.number(7) as i32;
+        let mut off = [0; 5];
+        for v in off.iter_mut() {
+            *v = r.optional(4).unwrap_or(0);
+        }
+        let mut o = [Steps { luma: [0; 2], second: [0; 2], chroma: [0; 2] }; 4];
+        for (i, s) in o.iter_mut().enumerate() {
+            let mut q = base;
+            if self.segmented {
+                q = if self.segments_absolute { self.segment_steps[i] } else { q + self.segment_steps[i] };
+            }
+            let q = q.clamp(0, 127);
+            let first = |d: i32| FIRST_STEPS[(q + d).clamp(0, 127) as usize] as i32;
+            let other = |d: i32| OTHER_STEPS[(q + d).clamp(0, 127) as usize] as i32;
+            s.luma = [first(off[0]), other(0)];
+            s.second = [first(off[1]) * 2, (other(off[2]) * 155 / 100).max(8)];
+            s.chroma = [first(off[3]).min(132), other(off[4])];
+        }
+        o
+    }
+
+    /// Reads how one block is predicted.
+    fn read_block(&mut self, r: &mut BoolReader, x: usize, y: usize, h: &FrameOdds, small: &mut [u8; 16]) {
+        let at = (y + 1) * (self.columns + 2) + x + 1;
+        let mut b = OUTSIDE;
+        b.segment = self.blocks[at].segment;
+        if h.mapped {
+            b.segment = if r.read(self.segment_odds[0]) {
+                2 + r.read(self.segment_odds[2]) as u8
+            } else {
+                r.read(self.segment_odds[1]) as u8
+            };
+        }
+        b.bare = match h.bare {
+            Some(p) => r.read(p),
+            None => false,
+        };
+        if !h.key && r.read(h.inter) {
+            self.read_inter(r, x, y, h, &mut b);
+            self.blocks[at] = b;
+            return;
+        }
+        self.parts[at] = [STILL; 16];
+        if h.key {
+            b.mode = r.tree(&KEY_MODE_TREE, &KEY_MODE_ODDS) as u8;
+            if b.mode == SMALL {
+                for i in 0..16 {
+                    let up = if i < 4 { self.above_modes[x][i] } else { small[i - 4] };
+                    let left = if i % 4 == 0 { self.left_modes[i / 4] } else { small[i - 1] };
+                    small[i] = r.tree(&SMALL_TREE, &KEY_SMALL_MODES[up as usize][left as usize]) as u8;
+                }
+            } else {
+                let same = [S_DC, S_VERTICAL, S_HORIZONTAL, S_SLOPE][b.mode as usize];
+                small.fill(same);
+            }
+            for i in 0..4 {
+                self.above_modes[x][i] = small[12 + i];
+                self.left_modes[i] = small[4 * i + 3];
+            }
+            b.chroma = r.tree(&CHROMA_TREE, &KEY_CHROMA_ODDS) as u8;
+        } else {
+            b.mode = r.tree(&MODE_TREE, &self.odds.modes) as u8;
+            if b.mode == SMALL {
+                for m in small.iter_mut() {
+                    *m = r.tree(&SMALL_TREE, &SMALL_ODDS) as u8;
+                }
+            }
+            b.chroma = r.tree(&CHROMA_TREE, &self.odds.chroma) as u8;
+        }
+        self.blocks[at] = b;
+    }
+
+    fn read_inter(&mut self, r: &mut BoolReader, x: usize, y: usize, h: &FrameOdds, b: &mut Block) {
+        let wide = self.columns + 2;
+        let at = (y + 1) * wide + x + 1;
+        b.from = if r.read(h.last) { 2 + r.read(h.golden) as u8 } else { 1 };
+
+        // The movements of the blocks around it, and how much speaks for each.
+        let mut near = [STILL; 4];
+        let mut count = [0usize; 4];
+        let mut n = 0;
+        for (place, weight) in [(at - wide, 2), (at - 1, 2), (at - wide - 1, 1)] {
+            let o = &self.blocks[place];
+            if o.from == 0 {
+                continue;
+            }
+            if o.movement == STILL {
+                count[0] += weight;
+                continue;
+            }
+            let mut m = o.movement;
+            if self.turned[o.from as usize] != self.turned[b.from as usize] {
+                m = Move { y: -m.y, x: -m.x };
+            }
+            if n == 0 || m != near[n] {
+                n += 1;
+                near[n] = m;
+            }
+            count[n] += weight;
+        }
+        if count[3] > 0 && near[3] == near[1] {
+            count[1] += 1;
+        }
+        let split = |place: usize| (self.blocks[place].mode == SPLIT) as usize;
+        count[3] = 2 * (split(at - wide) + split(at - 1)) + split(at - wide - 1);
+        if count[2] > count[1] {
+            count.swap(1, 2);
+            near.swap(1, 2);
+        }
+        if count[1] >= count[0] {
+            near[0] = near[1];
+        }
+        // None of them may lead further than a block outside of the picture.
+        let limit = |m: Move| Move {
+            y: m.y.clamp(-64 * y as i32 - 64, 64 * (self.rows - y) as i32),
+            x: m.x.clamp(-64 * x as i32 - 64, 64 * (self.columns - x) as i32),
+        };
+        let best = limit(near[0]);
+
+        if !r.read(NEAR_ODDS[count[0]][0]) {
+            b.mode = ZERO;
+        } else if !r.read(NEAR_ODDS[count[1]][1]) {
+            b.mode = NEAREST;
+            b.movement = limit(near[1]);
+        } else if !r.read(NEAR_ODDS[count[2]][2]) {
+            b.mode = NEAR;
+            b.movement = limit(near[2]);
+        } else if !r.read(NEAR_ODDS[count[3]][3]) {
+            b.mode = NEW;
+            b.movement = self.read_move(r, best);
+        } else {
+            b.mode = SPLIT;
+            // Two halves, one above the other or side by side, four quarters, or sixteen parts.
+            let shape = if !r.read(110) {
+                3
+            } else if !r.read(111) {
+                2
+            } else {
+                r.read(150) as usize
+            };
+            let count = [2, 2, 4, 16][shape];
+            let owner = |i: usize| match shape {
+                0 => i / 8,
+                1 => i % 4 / 2,
+                2 => i / 8 * 2 + i % 4 / 2,
+                _ => i,
+            };
+            let mut own = [STILL; 16];
+            for k in 0..count {
+                let first = [[0, 8, 0, 0], [0, 2, 0, 0], [0, 2, 8, 10], [0; 4]][shape];
+                let i = if shape == 3 { k } else { first[k] };
+                let left = if i % 4 == 0 { self.parts[at - 1][i + 3] } else { own[i - 1] };
+                let up = if i < 4 { self.parts[at - wide][i + 12] } else { own[i - 4] };
+                let odds = &SPLIT_ODDS[if left == up {
+                    if up == STILL { 4 } else { 3 }
+                } else if up == STILL {
+                    2
+                } else if left == STILL {
+                    1
+                } else {
+                    0
+                }];
+                let m = if !r.read(odds[0]) {
+                    left
+                } else if !r.read(odds[1]) {
+                    up
+                } else if !r.read(odds[2]) {
+                    STILL
+                } else {
+                    self.read_move(r, best)
+                };
+                for (i, v) in own.iter_mut().enumerate() {
+                    if owner(i) == k {
+                        *v = m;
+                    }
+                }
+            }
+            b.movement = own[15];
+            // How it's split says how it's filtered between pixels.
+            b.chroma = if shape == 3 { 1 } else { 0 };
+            self.parts[at] = own;
+            return;
+        }
+        self.parts[at] = [b.movement; 16];
+    }
+
+    fn read_move(&self, r: &mut BoolReader, base: Move) -> Move {
+        let y = read_part(r, &self.odds.moves[0]);
+        let x = read_part(r, &self.odds.moves[1]);
+        Move { y: base.y + y, x: base.x + x }
+    }
+}
+
+/// The odds that only one frame has.
+struct FrameOdds {
+    key: bool,
+    mapped: bool,
+    bare: Option<u8>,
+    inter: u8,
+    last: u8,
+    golden: u8,
+}
+
+fn read_part(r: &mut BoolReader, p: &[u8; 19]) -> i32 {
+    let mut v = 0;
+    if r.read(p[0]) {
+        for i in [0, 1, 2, 9, 8, 7, 6, 5, 4] {
+            v += (r.read(p[9 + i]) as i32) << i;
+        }
+        // One bit is only written if it isn't clear from the others.
+        if v & 0xfff0 == 0 || r.read(p[12]) {
+            v += 8;
+        }
+    } else {
+        v = r.tree(&MOVE_TREE, &p[2..9]) as i32;
+    }
+    if v != 0 && r.read(p[1]) { -v } else { v }
+}
+
+/// Reads a block's coefficients from place `first` on, multiplied by their steps. It gives where they end.
+fn read_coefficients(r: &mut BoolReader, odds: &[[[u8; 11]; 3]; 8], before: usize, first: usize, steps: [i32; 2], out: &mut [i32; 16]) -> usize {
+    let mut i = first;
+    let mut p = &odds[BANDS[i] as usize][before];
+    if !r.read(p[0]) {
+        return 0;
+    }
+    loop {
+        // After a zero, the end can't come at once.
+        while !r.read(p[1]) {
+            i += 1;
+            if i == 16 {
+                return 16;
+            }
+            p = &odds[BANDS[i] as usize][0];
+        }
+        let next = BANDS[i + 1] as usize;
+        let v;
+        if !r.read(p[2]) {
+            v = 1;
+            p = &odds[next][1];
+        } else {
+            v = read_large(r, p);
+            p = &odds[next][2];
+        }
+        let v = if r.read(128) { -v } else { v };
+        out[ZIGZAG[i] as usize] = wrap(v * steps[(i > 0) as usize]);
+        i += 1;
+        if i == 16 || !r.read(p[0]) {
+            return i;
+        }
+    }
+}
+
+fn read_large(r: &mut BoolReader, p: &[u8; 11]) -> i32 {
+    if !r.read(p[3]) {
+        if !r.read(p[4]) {
+            return 2;
+        }
+        return 3 + r.read(p[5]) as i32;
+    }
+    let (base, bits): (i32, &[u8]) = if !r.read(p[6]) {
+        if !r.read(p[7]) { (5, &[159]) } else { (7, &[165, 145]) }
+    } else if !r.read(p[8]) {
+        if !r.read(p[9]) { (11, &[173, 148, 140]) } else { (19, &[176, 155, 140, 135]) }
+    } else if !r.read(p[10]) {
+        (35, &[180, 157, 141, 134, 130])
+    } else {
+        (67, &[254, 254, 243, 230, 196, 177, 153, 140, 133, 130, 129])
+    };
+    let mut v = 0;
+    for &q in bits {
+        v = v << 1 | r.read(q) as i32;
+    }
+    base + v
+}
+
+/// Coefficients have 16 bits. Only damaged ones need more.
+#[inline]
+fn wrap(v: i32) -> i32 {
+    v as i16 as i32
+}
+
+/// Turns the second layer of coefficients into the first of each block.
+fn unfold(c: &[i32; 16]) -> [i32; 16] {
+    let mut t = [0; 16];
+    for i in 0..4 {
+        let (a, b) = (c[i] + c[12 + i], c[4 + i] + c[8 + i]);
+        let (e, d) = (c[4 + i] - c[8 + i], c[i] - c[12 + i]);
+        t[i] = wrap(a + b);
+        t[4 + i] = wrap(e + d);
+        t[8 + i] = wrap(a - b);
+        t[12 + i] = wrap(d - e);
+    }
+    let mut o = [0; 16];
+    for i in 0..4 {
+        let r = &t[4 * i..4 * i + 4];
+        let (a, b) = (r[0] + r[3], r[1] + r[2]);
+        let (e, d) = (r[1] - r[2], r[0] - r[3]);
+        o[4 * i] = wrap((a + b + 3) >> 3);
+        o[4 * i + 1] = wrap((e + d + 3) >> 3);
+        o[4 * i + 2] = wrap((a - b + 3) >> 3);
+        o[4 * i + 3] = wrap((d - e + 3) >> 3);
+    }
+    o
+}
+
+/// One direction of the transform.
+#[inline]
+fn turn(a: i32, b: i32, c: i32, d: i32) -> [i32; 4] {
+    let less = |v: i32| (v * 35468) >> 16;
+    let more = |v: i32| v + ((v * 20091) >> 16);
+    let (s, t) = (a + c, a - c);
+    let (u, v) = (less(b) - more(d), more(b) + less(d));
+    [s + v, t + u, t - u, s - v]
+}
+
+/// Adds what a small block's coefficients stand for.
+fn add_transform(c: &[i32; 16], p: &mut Plane, x: usize, y: usize) {
+    let mut t = [0; 16];
+    for i in 0..4 {
+        let v = turn(c[i], c[4 + i], c[8 + i], c[12 + i]);
+        for k in 0..4 {
+            t[4 * k + i] = wrap(v[k]);
+        }
+    }
+    for k in 0..4 {
+        let v = turn(t[4 * k], t[4 * k + 1], t[4 * k + 2], t[4 * k + 3]);
+        let at = (y + k) * p.stride + x;
+        for (o, d) in p.bytes[at..at + 4].iter_mut().zip(v.iter()) {
+            *o = clip(*o as i32 + ((*d + 4) >> 3));
+        }
+    }
+}
+
+/// Predicts a square of `n` pixels from the ones above it and to its left.
+fn predict_square(p: &mut Plane, x: usize, y: usize, n: usize, mode: u8) {
+    let mut above = [127u8; 16];
+    let mut left = [129u8; 16];
+    let stride = p.stride;
+    let at = y * stride + x;
+    if y > 0 {
+        above[..n].copy_from_slice(&p.bytes[at - stride..at - stride + n]);
+    }
+    if x > 0 {
+        for i in 0..n {
+            left[i] = p.bytes[at + i * stride - 1];
+        }
+    }
+    let corner = if y == 0 {
+        127
+    } else if x == 0 {
+        129
+    } else {
+        p.bytes[at - stride - 1]
+    } as i32;
+    let bits = n.trailing_zeros();
+    let average = {
+        let mut sum = 0;
+        let mut sides = 0;
+        if y > 0 {
+            sum += above[..n].iter().map(|&v| v as u32).sum::<u32>();
+            sides += 1;
+        }
+        if x > 0 {
+            sum += left[..n].iter().map(|&v| v as u32).sum::<u32>();
+            sides += 1;
+        }
+        if sides == 0 { 128 } else { (sum + ((n as u32 * sides) >> 1)) >> (bits + sides - 1) }
+    };
+    for i in 0..n {
+        let row = &mut p.bytes[at + i * stride..at + i * stride + n];
+        match mode {
+            DC => row.fill(average as u8),
+            VERTICAL => row.copy_from_slice(&above[..n]),
+            HORIZONTAL => row.fill(left[i]),
+            _ => {
+                let base = left[i] as i32 - corner;
+                for (o, a) in row.iter_mut().zip(above.iter()) {
+                    *o = clip(base + *a as i32);
+                }
+            }
+        }
+    }
+}
+
+/// Predicts 4 by 4 pixels. `e` has the ones around: up the left side, the corner, and then 8 above.
+fn predict_small(mode: u8, e: &[i32; 13], o: &mut [u8; 16]) {
+    // Averages of two and of three neighbours along the edge.
+    let two = |i: usize| ((e[i] + e[i + 1] + 1) >> 1) as u8;
+    let three = |i: usize| ((e[i - 1] + 2 * e[i] + e[i + 1] + 2) >> 2) as u8;
+    match mode {
+        S_DC => {
+            let sum: i32 = e[..4].iter().sum::<i32>() + e[5..9].iter().sum::<i32>();
+            o.fill(((sum + 4) >> 3) as u8);
+        }
+        S_SLOPE => {
+            for i in 0..16 {
+                o[i] = clip(e[3 - i / 4] + e[5 + i % 4] - e[4]);
+            }
+        }
+        S_VERTICAL => {
+            for i in 0..16 {
+                o[i] = three(5 + i % 4);
+            }
+        }
+        S_HORIZONTAL => {
+            for i in 0..12 {
+                o[i] = three(3 - i / 4);
+            }
+            let last = ((e[1] + 3 * e[0] + 2) >> 2) as u8;
+            o[12..].fill(last);
+        }
+        S_LEFT_DOWN => {
+            for i in 0..15 {
+                o[i] = three(6 + i / 4 + i % 4);
+            }
+            o[15] = ((e[11] + 3 * e[12] + 2) >> 2) as u8;
+        }
+        S_RIGHT_DOWN => {
+            for i in 0..16 {
+                o[i] = three(4 + i % 4 - i / 4);
+            }
+        }
+        S_VERTICAL_RIGHT => {
+            for x in 0..4 {
+                o[x] = two(4 + x);
+                o[4 + x] = three(4 + x);
+            }
+            o[8] = three(3);
+            o[12] = three(2);
+            for x in 1..4 {
+                o[8 + x] = o[x - 1];
+                o[12 + x] = o[4 + x - 1];
+            }
+        }
+        S_VERTICAL_LEFT => {
+            for x in 0..4 {
+                o[x] = two(5 + x);
+                o[4 + x] = three(6 + x);
+            }
+            for x in 0..3 {
+                o[8 + x] = o[x + 1];
+                o[12 + x] = o[4 + x + 1];
+            }
+            o[11] = three(10);
+            o[15] = three(11);
+        }
+        S_HORIZONTAL_DOWN => {
+            for y in 0..4 {
+                o[4 * y] = two(3 - y);
+                o[4 * y + 1] = three(4 - y);
+            }
+            o[2] = three(5);
+            o[3] = three(6);
+            for y in 1..4 {
+                o[4 * y + 2] = o[4 * y - 4];
+                o[4 * y + 3] = o[4 * y - 3];
+            }
+        }
+        _ => {
+            // Up the left side, and then all the same.
+            let last = e[0] as u8;
+            let line = [
+                two(2),
+                three(2),
+                two(1),
+                three(1),
+                two(0),
+                ((e[1] + 3 * e[0] + 2) >> 2) as u8,
+                last,
+                last,
+                last,
+                last,
+            ];
+            for i in 0..16 {
+                o[i] = line[2 * (i / 4) + i % 4];
+            }
+        }
+    }
+}
+
+/// Room for a block with what the filters need around it.
+struct Patch {
+    around: [u8; 21 * 21],
+    between: [i32; 21 * 16],
+}
+
+/// Finds `w` by `h` pixels in another picture. `mx` and `my` are eighths of a pixel past the whole ones.
+fn find(
+    from: &Plane,
+    to: &mut Plane,
+    place: (usize, usize),
+    size: (usize, usize),
+    whole: (i32, i32),
+    part: (usize, usize),
+    lines: bool,
+    patch: &mut Patch,
+) {
+    let (w, h) = size;
+    let (fw, fh) = (from.width as i32, from.height as i32);
+    let (x, y) = (whole.0 - 2, whole.1 - 2);
+    let (aw, ah) = (w + 5, h + 5);
+    let out = place.1 * to.stride + place.0;
+    let inside = x >= 0 && y >= 0 && x + aw as i32 <= fw && y + ah as i32 <= fh;
+    if !inside {
+        // Past the edges, the outermost pixels go on.
+        for i in 0..ah {
+            let row = from.row((y + i as i32).clamp(0, fh - 1) as usize);
+            for j in 0..aw {
+                patch.around[i * 21 + j] = row[(x + j as i32).clamp(0, fw - 1) as usize];
+            }
+        }
+    }
+    let (source, step, start): (&[u8], usize, usize) =
+        if inside { (&from.bytes, from.stride, y as usize * from.stride + x as usize) } else { (&patch.around, 21, 0) };
+    let (px, py) = part;
+    if px == 0 && py == 0 {
+        for i in 0..h {
+            let a = start + (i + 2) * step + 2;
+            to.bytes[out + i * to.stride..out + i * to.stride + w].copy_from_slice(&source[a..a + w]);
+        }
+        return;
+    }
+    let taps = |p: usize| if lines { [0, 0, 128 - 16 * p as i32, 16 * p as i32, 0, 0] } else { TAPS[p] };
+    let t = taps(px);
+    for i in 0..ah {
+        let row = &source[start + i * step..start + i * step + aw];
+        let line = &mut patch.between[i * 16..i * 16 + w];
+        if px == 0 {
+            for (o, v) in line.iter_mut().zip(row[2..].iter()) {
+                *o = *v as i32;
+            }
+        } else {
+            for (o, s) in line.iter_mut().zip(row.windows(6)) {
+                let v = s[0] as i32 * t[0]
+                    + s[1] as i32 * t[1]
+                    + s[2] as i32 * t[2]
+                    + s[3] as i32 * t[3]
+                    + s[4] as i32 * t[4]
+                    + s[5] as i32 * t[5];
+                *o = ((v + 64) >> 7).clamp(0, 255);
+            }
+        }
+    }
+    let t = taps(py);
+    for i in 0..h {
+        let row = &mut to.bytes[out + i * to.stride..out + i * to.stride + w];
+        let b = &patch.between[i * 16..];
+        if py == 0 {
+            for (o, v) in row.iter_mut().zip(b[32..].iter()) {
+                *o = *v as u8;
+            }
+        } else {
+            let b = &b[..80 + w];
+            for (j, o) in row.iter_mut().enumerate() {
+                let v = b[j] * t[0]
+                    + b[16 + j] * t[1]
+                    + b[32 + j] * t[2]
+                    + b[48 + j] * t[3]
+                    + b[64 + j] * t[4]
+                    + b[80 + j] * t[5];
+                *o = clip((v + 64) >> 7);
+            }
+        }
+    }
+}
+
+#[inline]
+fn small(v: i32) -> i32 {
+    v.clamp(-128, 127)
+}
+
+/// Smooths across one edge, at 4 pixels on each side of `at` that are `step` apart.
+#[inline]
+fn smooth(b: &mut [u8], at: usize, step: usize, edge: i32, inner: i32, sharp: i32, outer: bool) {
+    let v = |i: usize| b[at + i * step - 4 * step] as i32;
+    let (p3, p2, p1, p0) = (v(0), v(1), v(2), v(3));
+    let (q0, q1, q2, q3) = (v(4), v(5), v(6), v(7));
+    if (p0 - q0).abs() * 2 + ((p1 - q1).abs() >> 1) > edge
+        || (p3 - p2).abs() > inner
+        || (p2 - p1).abs() > inner
+        || (p1 - p0).abs() > inner
+        || (q1 - q0).abs() > inner
+        || (q2 - q1).abs() > inner
+        || (q3 - q2).abs() > inner
+    {
+        return;
+    }
+    let uneven = (p1 - p0).abs() > sharp || (q1 - q0).abs() > sharp;
+    let mut put = |i: usize, v: i32| b[at + i * step - 4 * step] = (small(v) + 128) as u8;
+    let (p2, p1, p0) = (p2 - 128, p1 - 128, p0 - 128);
+    let (q0, q1, q2) = (q0 - 128, q1 - 128, q2 - 128);
+    if outer && !uneven {
+        let w = small(small(p1 - q1) + 3 * (q0 - p0));
+        let a = small((27 * w + 63) >> 7);
+        put(3, p0 + a);
+        put(4, q0 - a);
+        let a = small((18 * w + 63) >> 7);
+        put(2, p1 + a);
+        put(5, q1 - a);
+        let a = small((9 * w + 63) >> 7);
+        put(1, p2 + a);
+        put(6, q2 - a);
+        return;
+    }
+    let w = small(if outer || uneven { small(p1 - q1) } else { 0 } + 3 * (q0 - p0));
+    let a = small(w + 4) >> 3;
+    let c = small(w + 3) >> 3;
+    put(4, q0 - a);
+    put(3, p0 + c);
+    if !outer && !uneven {
+        let a = (a + 1) >> 1;
+        put(5, q1 - a);
+        put(2, p1 + a);
+    }
+}
+
+/// The same, with the simpler filter that only changes two pixels.
+#[inline]
+fn smooth_simply(b: &mut [u8], at: usize, step: usize, edge: i32) {
+    let v = |i: usize| b[at + i * step - 2 * step] as i32 - 128;
+    let (p1, p0, q0, q1) = (v(0), v(1), v(2), v(3));
+    if (p0 - q0).abs() * 2 + ((p1 - q1).abs() >> 1) > edge {
+        return;
+    }
+    let w = small(small(p1 - q1) + 3 * (q0 - p0));
+    b[at] = (small(q0 - (small(w + 4) >> 3)) + 128) as u8;
+    b[at - step] = (small(p0 + (small(w + 3) >> 3)) + 128) as u8;
+}
+
+impl Vp8Decoder {
+    /// Rebuilds one block of the picture in place `new`.
+    fn rebuild(&mut self, new: usize, x: usize, y: usize, version: u8, modes: &[u8; 16], c: &Coefficients, patch: &mut Patch) {
+        let at = (y + 1) * (self.columns + 2) + x + 1;
+        let b = self.blocks[at];
+        if b.from == 0 {
+            let p = &mut self.pictures[new];
+            if b.mode == SMALL {
+                predict_all_small(&mut p[0], x, y, self.columns, modes, c);
+            } else {
+                predict_square(&mut p[0], 16 * x, 16 * y, 16, b.mode);
+            }
+            predict_square(&mut p[1], 8 * x, 8 * y, 8, b.chroma);
+            predict_square(&mut p[2], 8 * x, 8 * y, 8, b.chroma);
+        } else {
+            let old = self.kept[b.from as usize - 1];
+            let (from, to) = pair(&mut self.pictures, old, new);
+            find_block(&b, &self.parts[at], from, to, (16 * x, 16 * y), version, patch);
+        }
+        let p = &mut self.pictures[new];
+        for i in 0..24 {
+            if !c.used[i] || i < 16 && b.mode == SMALL {
+                continue;
+            }
+            if i < 16 {
+                add_transform(&c.all[i], &mut p[0], 16 * x + 4 * (i % 4), 16 * y + 4 * (i / 4));
+            } else {
+                let k = i % 4;
+                add_transform(&c.all[i], &mut p[i / 4 - 3], 8 * x + 4 * (k % 2), 8 * y + 4 * (k / 2));
+            }
+        }
+    }
+
+    /// Smooths the edges between the blocks of a finished picture.
+    fn smooth_all(&mut self, new: usize, h: &Header) {
+        if h.level == 0 {
+            return;
+        }
+        for y in 0..self.rows {
+            for x in 0..self.columns {
+                let b = self.blocks[(y + 1) * (self.columns + 2) + x + 1];
+                let mut level = h.level;
+                if self.segmented {
+                    let own = self.segment_levels[b.segment as usize];
+                    level = if self.segments_absolute { own } else { level + own }.clamp(0, 63);
+                }
+                if self.adjusted {
+                    level += self.from_levels[b.from as usize];
+                    level += match b.mode {
+                        SMALL => self.mode_levels[0],
+                        ZERO => self.mode_levels[1],
+                        SPLIT => self.mode_levels[3],
+                        NEAREST | NEAR | NEW => self.mode_levels[2],
+                        _ => 0,
+                    };
+                    level = level.clamp(0, 63);
+                }
+                if level == 0 {
+                    continue;
+                }
+                let mut inner = level >> ((h.sharpness > 0) as i32 + (h.sharpness > 4) as i32);
+                if h.sharpness > 0 {
+                    inner = inner.min(9 - h.sharpness);
+                }
+                let inner = inner.max(1);
+                let sharp = match level {
+                    40.. => if h.key { 2 } else { 3 },
+                    20.. => if h.key { 1 } else { 2 },
+                    15.. => 1,
+                    _ => 0,
+                };
+                let outside = (level + 2) * 2 + inner;
+                let within = level * 2 + inner;
+                let full = !b.bare || b.mode == SMALL || b.mode == SPLIT;
+                let p = &mut self.pictures[new];
+                if h.simple {
+                    let s = p[0].stride;
+                    let at = 16 * y * s + 16 * x;
+                    let l = &mut p[0].bytes;
+                    for i in 0..if x > 0 { 16 } else { 0 } {
+                        smooth_simply(l, at + i * s, 1, outside);
+                    }
+                    for k in (if full { 4..16 } else { 0..0 }).step_by(4) {
+                        for i in 0..16 {
+                            smooth_simply(l, at + i * s + k, 1, within);
+                        }
+                    }
+                    for i in 0..if y > 0 { 16 } else { 0 } {
+                        smooth_simply(l, at + i, s, outside);
+                    }
+                    for k in (if full { 4..16 } else { 0..0 }).step_by(4) {
+                        for i in 0..16 {
+                            smooth_simply(l, at + k * s + i, s, within);
+                        }
+                    }
+                    continue;
+                }
+                for (i, p) in p.iter_mut().enumerate() {
+                    let n = if i == 0 { 16 } else { 8 };
+                    let s = p.stride;
+                    let at = n * y * s + n * x;
+                    let l = &mut p.bytes;
+                    if x > 0 {
+                        for i in 0..n {
+                            smooth(l, at + i * s, 1, outside, inner, sharp, true);
+                        }
+                    }
+                    if full {
+                        for k in (4..n).step_by(4) {
+                            for i in 0..n {
+                                smooth(l, at + i * s + k, 1, within, inner, sharp, false);
+                            }
+                        }
+                    }
+                    if y > 0 {
+                        for i in 0..n {
+                            smooth(l, at + i, s, outside, inner, sharp, true);
+                        }
+                    }
+                    if full {
+                        for k in (4..n).step_by(4) {
+                            for i in 0..n {
+                                smooth(l, at + k * s + i, s, within, inner, sharp, false);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// One picture to read, and another to write.
+fn pair(list: &mut [[Plane; 3]], old: usize, new: usize) -> (&[Plane; 3], &mut [Plane; 3]) {
+    if old < new {
+        let (a, b) = list.split_at_mut(new);
+        (&a[old], &mut b[0])
+    } else {
+        let (a, b) = list.split_at_mut(old);
+        (&b[0], &mut a[new])
+    }
+}
+
+/// Finds a whole block in another picture, at `place` moved as `b` or its `parts` say.
+fn find_block(
+    b: &Block,
+    parts: &[Move; 16],
+    from: &[Plane; 3],
+    to: &mut [Plane; 3],
+    place: (usize, usize),
+    version: u8,
+    patch: &mut Patch,
+) {
+    let lines = version > 0;
+    let (x, y) = place;
+    let luma = |m: Move, x: usize, y: usize| {
+        ((x as i32 + (m.x >> 2), y as i32 + (m.y >> 2)), ((m.x & 3) as usize * 2, (m.y & 3) as usize * 2))
+    };
+    // In the third version, the color has no places between pixels.
+    let whole = if version == 3 { !7 } else { !0 };
+    let chroma = |m: Move, x: usize, y: usize| {
+        let (mx, my) = (m.x & whole, m.y & whole);
+        ((x as i32 + (mx >> 3), y as i32 + (my >> 3)), ((mx & 7) as usize, (my & 7) as usize))
+    };
+    if b.mode != SPLIT {
+        let (w, p) = luma(b.movement, x, y);
+        find(&from[0], &mut to[0], (x, y), (16, 16), w, p, lines, patch);
+        let (w, p) = chroma(b.movement, x / 2, y / 2);
+        for i in 1..3 {
+            find(&from[i], &mut to[i], (x / 2, y / 2), (8, 8), w, p, lines, patch);
+        }
+        return;
+    }
+    if b.chroma == 0 {
+        for i in [0, 2, 8, 10] {
+            let (x, y) = (x + 4 * (i % 4), y + 4 * (i / 4));
+            let (w, p) = luma(parts[i], x, y);
+            find(&from[0], &mut to[0], (x, y), (8, 8), w, p, lines, patch);
+        }
+    } else {
+        for i in 0..16 {
+            let (x, y) = (x + 4 * (i % 4), y + 4 * (i / 4));
+            let (w, p) = luma(parts[i], x, y);
+            find(&from[0], &mut to[0], (x, y), (4, 4), w, p, lines, patch);
+        }
+    }
+    for i in 0..4 {
+        // The color moves as the four parts over it do on average.
+        let k = i / 2 * 8 + i % 2 * 2;
+        let four = [parts[k], parts[k + 1], parts[k + 4], parts[k + 5]];
+        let average = |s: i32| (s + if s < 0 { -2 } else { 2 }) / 4;
+        let m = Move { y: average(four.iter().map(|m| m.y).sum()), x: average(four.iter().map(|m| m.x).sum()) };
+        let (x, y) = (x / 2 + 4 * (i % 2), y / 2 + 4 * (i / 2));
+        let (w, p) = chroma(m, x, y);
+        for i in 1..3 {
+            find(&from[i], &mut to[i], (x, y), (4, 4), w, p, lines, patch);
+        }
+    }
+}
+
+struct Coefficients {
+    /// 16 for the luma, and 4 for each of the colors.
+    all: [[i32; 16]; 24],
+    used: [bool; 24],
+}
+
+fn predict_all_small(p: &mut Plane, x: usize, y: usize, columns: usize, modes: &[u8; 16], c: &Coefficients) {
+    let stride = p.stride;
+    // The pixels above and to the right of the whole block serve all of its rows.
+    let mut beyond = [127i32; 4];
+    if y > 0 {
+        for (i, v) in beyond.iter_mut().enumerate() {
+            let col = if x + 1 < columns { 16 * x + 16 + i } else { 16 * x + 15 };
+            *v = p.bytes[(16 * y - 1) * stride + col] as i32;
+        }
+    }
+    for i in 0..16 {
+        let (sx, sy) = (16 * x + 4 * (i % 4), 16 * y + 4 * (i / 4));
+        let at = sy * stride + sx;
+        let mut e = [0i32; 13];
+        for k in 0..4 {
+            e[3 - k] = if sx > 0 { p.bytes[at + k * stride - 1] as i32 } else { 129 };
+        }
+        e[4] = if sy == 0 {
+            127
+        } else if sx == 0 {
+            129
+        } else {
+            p.bytes[at - stride - 1] as i32
+        };
+        for k in 0..8 {
+            e[5 + k] = if k >= 4 && i % 4 == 3 {
+                beyond[k - 4]
+            } else if sy > 0 {
+                p.bytes[at - stride + k] as i32
+            } else {
+                127
+            };
+        }
+        let mut o = [0u8; 16];
+        predict_small(modes[i], &e, &mut o);
+        for k in 0..4 {
+            p.bytes[at + k * stride..at + k * stride + 4].copy_from_slice(&o[4 * k..4 * k + 4]);
+        }
+        if c.used[i] {
+            add_transform(&c.all[i], p, sx, sy);
+        }
+    }
+}
+
+impl Decoder for Vp8Decoder {
+    fn decode(&mut self, packet: &Packet, out: &mut Vec<Frame>) -> Result<()> {
+        let b = &packet.bytes;
+        if b.len() < 3 {
+            return err("a VP8 frame is cut short");
+        }
+        let tag = b[0] as u32 | (b[1] as u32) << 8 | (b[2] as u32) << 16;
+        let key = tag & 1 == 0;
+        let mut at = 3;
+        if key {
+            if b.len() < 10 || b[3..6] != [0x9d, 0x01, 0x2a] {
+                return err("a VP8 key frame doesn't start as it should");
+            }
+            let width = (b[6] as usize | (b[7] as usize) << 8) & 0x3fff;
+            let height = (b[8] as usize | (b[9] as usize) << 8) & 0x3fff;
+            if width == 0 || height == 0 {
+                return err("a VP8 key frame has no size");
+            }
+            if width != self.width || height != self.height {
+                self.resize(width, height);
+            }
+            at = 10;
+        } else if self.pictures.is_empty() {
+            return err("a VP8 stream has no key frame at its start");
+        }
+        let first = (tag >> 5) as usize;
+        if first > b.len() - at {
+            return err("a VP8 frame is cut short");
+        }
+        let mut r = BoolReader::new(&b[at..at + first]);
+        if key {
+            r.number(2);
+            self.odds = Odds::new();
+            self.segments_absolute = false;
+            self.segment_steps = [0; 4];
+            self.segment_levels = [0; 4];
+            self.from_levels = [0; 4];
+            self.mode_levels = [0; 4];
+            self.turned = [false; 4];
+        }
+        let mapped = self.read_segments(&mut r);
+        let simple = r.flag();
+        let level = r.number(6) as i32;
+        let sharpness = r.number(3) as i32;
+        self.adjusted = r.flag();
+        if self.adjusted && r.flag() {
+            for v in self.from_levels.iter_mut() {
+                *v = r.optional(6).unwrap_or(*v);
+            }
+            for v in self.mode_levels.iter_mut() {
+                *v = r.optional(6).unwrap_or(*v);
+            }
+        }
+        let count = 1usize << r.number(2);
+        let steps = self.read_steps(&mut r);
+        let h = Header { key, version: (tag >> 1 & 7) as u8, shown: tag >> 4 & 1 == 1, simple, level, sharpness, steps };
+
+        // Which pictures are kept after this one. A picture that isn't in use takes the new one.
+        let mut new = 0;
+        while self.kept.contains(&new) {
+            new += 1;
+        }
+        let mut kept = [new; 3];
+        let mut keeps = true;
+        if key {
+            keeps = r.flag();
+        } else {
+            let golden = r.flag();
+            let other = r.flag();
+            if !golden {
+                kept[1] = [self.kept[1], self.kept[0], self.kept[2], self.kept[1]][r.number(2) as usize];
+            }
+            if !other {
+                kept[2] = [self.kept[2], self.kept[0], self.kept[1], self.kept[2]][r.number(2) as usize];
+            }
+            self.turned[2] = r.flag();
+            self.turned[3] = r.flag();
+            keeps = r.flag() && keeps;
+            if !r.flag() {
+                kept[0] = self.kept[0];
+            }
+        }
+        let saved = if keeps { None } else { Some(self.odds.clone()) };
+        for (own, still) in self.odds.coefficients.iter_mut().zip(COEFFICIENTS_KEPT.iter()) {
+            for (own, still) in own.iter_mut().zip(still.iter()) {
+                for (own, still) in own.iter_mut().zip(still.iter()) {
+                    for (p, &s) in own.iter_mut().zip(still.iter()) {
+                        if r.read(s) {
+                            *p = r.number(8) as u8;
+                        }
+                    }
+                }
+            }
+        }
+        let bare = if r.flag() { Some(r.number(8) as u8) } else { None };
+        let mut odds = FrameOdds { key, mapped, bare, inter: 0, last: 0, golden: 0 };
+        if !key {
+            odds.inter = r.number(8) as u8;
+            odds.last = r.number(8) as u8;
+            odds.golden = r.number(8) as u8;
+            if r.flag() {
+                for p in self.odds.modes.iter_mut() {
+                    *p = r.number(8) as u8;
+                }
+            }
+            if r.flag() {
+                for p in self.odds.chroma.iter_mut() {
+                    *p = r.number(8) as u8;
+                }
+            }
+            for (own, still) in self.odds.moves.iter_mut().zip(MOVES_KEPT.iter()) {
+                for (p, &s) in own.iter_mut().zip(still.iter()) {
+                    if r.read(s) {
+                        let v = r.number(7) as u8;
+                        *p = if v > 0 { v << 1 } else { 1 };
+                    }
+                }
+            }
+        }
+
+        // The coefficients are in parts of their own, which take turns with the rows.
+        let sizes = at + first;
+        let mut from = sizes + 3 * (count - 1);
+        if from > b.len() {
+            return err("a VP8 frame is cut short");
+        }
+        let mut readers = Vec::with_capacity(count);
+        for i in 0..count {
+            let k = sizes + 3 * i;
+            let n = if i + 1 < count { b[k] as usize | (b[k + 1] as usize) << 8 | (b[k + 2] as usize) << 16 } else { b.len() };
+            let end = (from + n).min(b.len());
+            readers.push(BoolReader::new(&b[from..end]));
+            from = end;
+        }
+
+        for m in self.above_modes.iter_mut() {
+            *m = [S_DC; 4];
+        }
+        let mut patch = Patch { around: [0; 21 * 21], between: [0; 21 * 16] };
+        // Whether the blocks above and to the left had coefficients: 4 for luma, 2 for each color, and the second layer.
+        let mut above = vec![[0u8; 9]; self.columns];
+        let mut c = Coefficients { all: [[0; 16]; 24], used: [false; 24] };
+        for y in 0..self.rows {
+            self.left_modes = [S_DC; 4];
+            let mut left = [0u8; 9];
+            for x in 0..self.columns {
+                let mut modes = [S_DC; 16];
+                self.read_block(&mut r, x, y, &odds, &mut modes);
+                let place = (y + 1) * (self.columns + 2) + x + 1;
+                let k = self.blocks[place];
+                let layered = k.mode != SMALL && k.mode != SPLIT;
+                for i in 0..24 {
+                    if c.used[i] {
+                        c.all[i] = [0; 16];
+                        c.used[i] = false;
+                    }
+                }
+                let up = &mut above[x];
+                if k.bare {
+                    let n = if layered { 9 } else { 8 };
+                    up[..n].fill(0);
+                    left[..n].fill(0);
+                } else {
+                    let r = &mut readers[y % count];
+                    let s = &h.steps[if self.segmented { k.segment as usize } else { 0 }];
+                    let odds = &self.odds.coefficients;
+                    let mut any = false;
+                    let mut start = 0;
+                    if layered {
+                        let mut second = [0; 16];
+                        let n = read_coefficients(r, &odds[1], (up[8] + left[8]) as usize, 0, s.second, &mut second);
+                        up[8] = (n > 0) as u8;
+                        left[8] = up[8];
+                        if n > 0 {
+                            any = true;
+                            for (i, v) in unfold(&second).iter().enumerate() {
+                                c.all[i][0] = *v;
+                                c.used[i] = true;
+                            }
+                        }
+                        start = 1;
+                    }
+                    for i in 0..24 {
+                        let (u, l, kind, steps, start) = if i < 16 {
+                            (i % 4, i / 4, if layered { 0 } else { 3 }, s.luma, start)
+                        } else {
+                            let base = if i < 20 { 4 } else { 6 };
+                            (base + i % 2, base + i % 4 / 2, 2, s.chroma, 0)
+                        };
+                        let n = read_coefficients(r, &odds[kind], (up[u] + left[l]) as usize, start, steps, &mut c.all[i]);
+                        up[u] = (n > 0) as u8;
+                        left[l] = up[u];
+                        if n > 0 {
+                            any = true;
+                            c.used[i] = true;
+                        }
+                    }
+                    self.blocks[place].bare = !any;
+                }
+                self.rebuild(new, x, y, h.version, &modes, &c, &mut patch);
+            }
+        }
+        self.smooth_all(new, &h);
+        self.kept = kept;
+        if let Some(s) = saved {
+            self.odds = s;
+        }
+
+        if h.shown {
+            let mut f = VideoFrame::new(self.width, self.height, PixFmt::Yuv420p);
+            for (to, from) in f.planes.iter_mut().zip(self.pictures[new].iter()) {
+                let w = to.width;
+                for y in 0..to.height {
+                    to.row_mut(y).copy_from_slice(&from.row(y)[..w]);
+                }
+            }
+            f.pts = packet.pts;
+            f.duration = packet.duration;
+            f.key = key;
+            f.kind = if key { PictureType::I } else { PictureType::P };
+            out.push(Frame::Video(f));
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self, _out: &mut Vec<Frame>) -> Result<()> {
+        Ok(())
+    }
+}
