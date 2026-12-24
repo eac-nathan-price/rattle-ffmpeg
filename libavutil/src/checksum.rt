@@ -82,20 +82,3 @@ impl ForwardCrc {
         c >> (32 - self.width)
     }
 }
-
-pub fn adler32(start: u32, bytes: &[u8]) -> u32 {
-    let mut a = start & 0xffff;
-    let mut b = start >> 16;
-    let mut at = 0;
-    while at < bytes.len() {
-        let end = if at + 5552 < bytes.len() { at + 5552 } else { bytes.len() };
-        for &x in &bytes[at..end] {
-            a += x as u32;
-            b += a;
-        }
-        a %= 65521;
-        b %= 65521;
-        at = end;
-    }
-    b << 16 | a
-}

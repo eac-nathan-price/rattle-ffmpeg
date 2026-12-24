@@ -1,0 +1,7 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+# The functions here do what specs/Lib.antt says, for every input.
+rattle_library(
+    name = "avproved",
+    deps = ["@rattle//library/std"],
+)

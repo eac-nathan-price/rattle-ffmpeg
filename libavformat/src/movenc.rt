@@ -205,6 +205,10 @@ impl Track {
             if s.codec != CodecId::MovText {
                 return fail(format!("{} can't be kept in MP4", s.codec.name()));
             }
+            if s.extradata.len() > 30 {
+                o.extend_from_slice(&s.extradata);
+                return Ok(wrap(b"tx3g", &o));
+            }
             o.extend_from_slice(&[0, 0, 0, 0, 1, 0xff, 0, 0, 0, 0]);
             o.extend_from_slice(&[0; 8]);
             o.extend_from_slice(&[0, 0, 0, 0, 0, 1, 0, 18, 255, 255, 255, 255]);
@@ -666,6 +670,28 @@ impl MovMuxer {
     }
 }
 
+impl MovMuxer {
+    /// Between two subtitles there has to be an empty one, since each lasts until the next.
+    fn fill_gap(&mut self, i: usize, dts: i64) -> Result<bool> {
+        let t = &self.tracks[i];
+        let end = match t.samples.last() {
+            Some(s) => s.dts + t.last_duration,
+            None => 0,
+        };
+        if dts <= end {
+            return Ok(false);
+        }
+        let mut p = Packet::new(vec![0, 0]);
+        p.stream = i;
+        p.pts = end;
+        p.dts = end;
+        p.duration = dts - end;
+        p.key = true;
+        self.put(&p)?;
+        Ok(true)
+    }
+}
+
 impl Muxer for MovMuxer {
     fn start(&mut self, streams: &mut Vec<StreamInfo>, metadata: &Dict) -> Result<()> {
         self.metadata = metadata.clone();
@@ -744,6 +770,9 @@ impl Muxer for MovMuxer {
             if t.info.kind == MediaType::Video || dts - old >= t.info.time_base.den {
                 self.fragment()?;
             }
+        }
+        if self.tracks[i].info.kind == MediaType::Subtitle && self.fill_gap(i, dts)? {
+            return self.put(p);
         }
         let offset = self.sink.pos();
         let sample = Sample {

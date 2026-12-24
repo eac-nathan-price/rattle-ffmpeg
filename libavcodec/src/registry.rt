@@ -16,6 +16,7 @@ use crate::mpadec::MpaDecoder;
 use crate::pcm::{self, PcmDecoder, PcmEncoder};
 use crate::png::{PngDecoder, PngEncoder};
 use crate::raw::{RawDecoder, RawEncoder};
+use crate::subtitle::is_text;
 use crate::vorbis::VorbisDecoder;
 use crate::vp8::Vp8Decoder;
 use avutil::error::{fail, Result};
@@ -49,7 +50,7 @@ pub fn has_decoder(id: CodecId) -> bool {
 }
 
 pub fn has_encoder(id: CodecId) -> bool {
-    has_decoder(id) && id != CodecId::Mp1 && id != CodecId::Vorbis && id != CodecId::Vp8
+    is_text(id) || has_decoder(id) && id != CodecId::Mp1 && id != CodecId::Vorbis && id != CodecId::Vp8
 }
 
 pub fn open_decoder(info: &StreamInfo) -> Result<Box<dyn Decoder>> {

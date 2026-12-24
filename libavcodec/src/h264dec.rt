@@ -6,6 +6,7 @@ use crate::h264common::{Mb, Picture, Scales, Shape, EMPTY};
 use crate::h264mb::{Codes, SliceDecoder};
 use crate::h264par::{make_lists, read_pps, read_slice, Pps, RefInfo, SliceHeader, SliceKind};
 use crate::nal::{self, Sps};
+use avproved::unescape;
 use avutil::color::{ColorInfo, Matrix, Range};
 use avutil::error::{err, Result};
 use avutil::frame::{Frame, Packet, PictureType, VideoFrame};
@@ -385,7 +386,7 @@ impl H264Decoder {
     }
 
     fn slice(&mut self, unit: &[u8], packet_key: bool, out: &mut Vec<Frame>) -> Result<()> {
-        let b = nal::unescape(&unit[1..]);
+        let b = unescape(&unit[1..]);
         let h = read_slice(unit[0], &b, &self.sets, &self.pics)?;
         if !self.started && h.kind != SliceKind::I {
             return Ok(());

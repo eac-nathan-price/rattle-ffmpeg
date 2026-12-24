@@ -2,6 +2,7 @@
 
 use avcodec::codec::{Encoder, EncoderConfig};
 use avcodec::registry::open_encoder;
+use avcodec::subtitle::TextConverter;
 use avfilter::filter::{Args, Filter, Output};
 use avfilter::timing::Trim;
 use avformat::format::Muxer;
@@ -98,6 +99,8 @@ pub struct OutStream {
     pub max_frames: u64,
     pub trim: Chain,
     encoder: Option<Box<dyn Encoder>>,
+    /// For subtitles that change their kind.
+    pub converter: Option<TextConverter>,
     info: Option<StreamInfo>,
     tb: Rational,
     filter_tb: Rational,
@@ -137,6 +140,7 @@ impl OutStream {
             max_frames: u64::MAX,
             trim: Chain::new(),
             encoder: None,
+            converter: None,
             info: None,
             tb: MICROS,
             filter_tb: MICROS,
@@ -212,6 +216,11 @@ impl OutputFile {
         i.metadata = o.metadata.clone();
         i.is_default = o.is_default;
         i.tag = o.tag.clone();
+        if let Some(c) = &o.converter {
+            i.codec = o.codec;
+            i.extradata = c.extradata();
+            i.time_base = MICROS;
+        }
         if let Some(r) = o.rate {
             i.frame_rate = r;
         }
@@ -595,6 +604,12 @@ impl OutputFile {
             }
         }
         let mut p = packet.clone();
+        if let Some(c) = &mut o.converter {
+            match c.convert(&p.bytes) {
+                Some(b) => p.bytes = b,
+                None => return Ok(()),
+            }
+        }
         let shift = rescale(start, MICROS, o.tb);
         p.pts = if p.pts == NOPTS { NOPTS } else { p.pts - shift };
         p.dts = if p.dts == NOPTS { estimate } else { p.dts } - shift;

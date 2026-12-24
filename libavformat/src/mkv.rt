@@ -22,7 +22,7 @@ pub const SEGMENT: u32 = 0x1853_8067;
 pub const CLUSTER: u32 = 0x1f43_b675;
 
 /// The name of a codec, and the name that Matroska has for it. The first that fits is written.
-pub const NAMES: [(CodecId, &str); 28] = [
+pub const NAMES: [(CodecId, &str); 31] = [
     (CodecId::H264, "V_MPEG4/ISO/AVC"),
     (CodecId::Hevc, "V_MPEGH/ISO/HEVC"),
     (CodecId::Vp8, "V_VP8"),
@@ -50,6 +50,9 @@ pub const NAMES: [(CodecId, &str); 28] = [
     (CodecId::PcmF32le, "A_PCM/FLOAT/IEEE"),
     (CodecId::PcmF64le, "A_PCM/FLOAT/IEEE"),
     (CodecId::Subrip, "S_TEXT/UTF8"),
+    (CodecId::Ass, "S_TEXT/ASS"),
+    (CodecId::WebVtt, "S_TEXT/WEBVTT"),
+    (CodecId::Ass, "S_TEXT/SSA"),
     (CodecId::MovText, "S_TEXT/ASCII"),
 ];
 
@@ -135,6 +138,8 @@ struct Track {
     delay: i64,
     /// What was taken off the start of every packet.
     prefix: Vec<u8>,
+    /// How many lines at the start of each packet aren't part of it.
+    leading_lines: usize,
     deflated: bool,
     /// Where blocks are whose end isn't to be heard, and by how many nanoseconds.
     cuts: Vec<(u64, i64)>,
@@ -282,12 +287,21 @@ impl MkvDemuxer {
         }
         c.start_time = NOPTS;
         for s in &c.streams {
-            if s.start_time != NOPTS {
+            if s.start_time != NOPTS && s.kind != MediaType::Subtitle {
                 let us = rescale(s.start_time, s.time_base, MICROS);
                 c.start_time = if c.start_time == NOPTS || us < c.start_time { us } else { c.start_time };
             }
         }
         c.duration = if length > 0.0 { (length * w.scale as f64 / 1000.0).round() as i64 } else { last };
+        // Subtitles come now and then, so they are taken to last as long as the file does.
+        for s in c.streams.iter_mut().filter(|s| s.kind == MediaType::Subtitle) {
+            if c.start_time != NOPTS {
+                s.start_time = rescale(c.start_time, MICROS, s.time_base);
+            }
+            if c.duration > 0 {
+                s.duration = rescale(c.duration, MICROS, s.time_base);
+            }
+        }
         if c.duration > 0 {
             c.bit_rate = (source.len() as i128 * 8_000_000 / c.duration as i128) as i64;
         }
@@ -323,6 +337,7 @@ fn read_track(b: &[u8], from: usize, to: usize) -> Option<Track> {
         each: 0,
         delay: 0,
         prefix: Vec::new(),
+        leading_lines: 0,
         deflated: false,
         cuts: Vec::new(),
     };
@@ -501,6 +516,11 @@ impl Track {
                 Err(_) => CodecId::None,
             },
             n if n.starts_with("A_AAC") => CodecId::Aac,
+            // Each packet starts with a line for the cue's name and one for its place.
+            "D_WEBVTT/SUBTITLES" | "D_WEBVTT/CAPTIONS" => {
+                self.leading_lines = 2;
+                CodecId::WebVtt
+            }
             n => {
                 let mut c = CodecId::None;
                 for (id, known) in NAMES.iter() {
@@ -745,6 +765,11 @@ impl Demuxer for MkvDemuxer {
             p.bytes = b;
         } else if t.deflated {
             p.bytes = deflate::zlib_decompress(&p.bytes, 1 << 26)?;
+        }
+        for _ in 0..t.leading_lines {
+            if let Some(end) = p.bytes.iter().position(|b| *b == b'\n') {
+                p.bytes.drain(..end + 1);
+            }
         }
         for (at, ns) in &t.cuts {
             if *at == p.pos as u64 {

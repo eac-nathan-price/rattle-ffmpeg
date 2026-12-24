@@ -1,2 +1,5 @@
 build/
 compare-work/
+bazel-*
+__pycache__/
+MODULE.bazel.lock

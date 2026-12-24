@@ -1,0 +1,39 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.avproved.crate.given use adler32-given, escape-given, unescape-given
+from Rattle.avproved.specs use adler, escaped, unescaped
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use append-nil, append_assoc, map, reverse
+from std.Path use ap, subst, sym, ◌∙◌
+
+abbrev pub escape {𝓁} : escape-given {𝓁, _}
+escape = record {
+  loop-x = λ now.
+    (now.zeros ≤ 2)
+    × (length now.out + 2 * length now.x-iterator ≤ 2 * length now.raw.now)
+    × (now.out ++ escaped now.zeros now.x-iterator ≡ escaped 0 now.raw.now);
+}
+
+abbrev pub unescape {𝓁} : unescape-given {𝓁, _}
+unescape = record {
+  loop-x = λ now.
+    (now.zeros ≤ 2)
+    × (length now.out + length now.x-iterator ≤ length now.bytes.now)
+    × (now.out ++ unescaped now.zeros now.x-iterator ≡ unescaped 0 now.bytes.now);
+}
+
+abbrev pub adler32 {𝓁} : adler32-given {𝓁, _}
+adler32 = record {
+  loop-x = λ now.
+    (now.a < 65521)
+    × (now.b < 65521)
+    × (adler now.a now.b now.x-iterator
+        ≡ adler (now.start % 65536 % 65521) (now.start / 65536 % 65521) now.bytes.now);
+}

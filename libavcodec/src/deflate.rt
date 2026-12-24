@@ -2,7 +2,7 @@
 
 use crate::huffman;
 use avutil::bits::{LsbReader, LsbWriter};
-use avutil::checksum::adler32;
+use avproved::adler32;
 use avutil::error::{err, Result};
 
 const LENGTH_BASE: [u32; 29] = [

@@ -40,6 +40,7 @@ pub mod png;
 pub mod raw;
 pub mod registry;
 pub mod vlc;
+pub mod subtitle;
 pub mod vorbis;
 pub mod vp8;
 pub mod vp8tab;

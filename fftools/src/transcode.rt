@@ -7,11 +7,12 @@ use crate::options::{covers, log_level, parse, CommandLine, Group, ERROR, INFO, 
 use crate::output::{Chain, Fit, Origin, OutStream, OutputFile, MICROS};
 use avcodec::codec::{Decoder, EncoderConfig};
 use avcodec::registry::{has_encoder, max_channels, open_decoder, pixel_formats, sample_formats, sample_rates};
+use avcodec::subtitle::{is_text, TextConverter};
 use avfilter::geometry::{parse_scaler, Flip, Transpose};
 use avfilter::graph::Graph;
 use avformat::format::Demuxer;
 use avformat::image2;
-use avformat::registry::{find_format, guess_format, open_input, open_output, wants_global_header, FormatEntry};
+use avformat::registry::{default_subtitle, find_format, guess_format, open_input, open_output, wants_global_header, FormatEntry};
 use avutil::dict::Dict;
 use avutil::error::{fail, Result};
 use avutil::frame::{Frame, Packet};
@@ -582,6 +583,17 @@ impl Job {
                 found.push(Mapped::Stream(f, i));
             }
         }
+        // The first subtitles join them, if the format has a usual kind or the command names one.
+        let named = g.opts.iter().any(|o| o.name == "codec" && o.spec.starts_with('s'));
+        if (named || default_subtitle(format.name, &g.url) != CodecId::None) && !off(g, MediaType::Subtitle) {
+            for (f, file) in self.inputs.iter().enumerate() {
+                let first = file.streams.iter().position(|s| is_text(s.info.codec));
+                if let (Some(s), false) = (first, off(&file.group, MediaType::Subtitle)) {
+                    found.push(Mapped::Stream(f, s));
+                    break;
+                }
+            }
+        }
         Ok(found)
     }
 
@@ -770,6 +782,14 @@ impl Job {
                 o.metadata.set(k, v);
             }
         }
+        if info.kind == MediaType::Subtitle && o.codec != CodecId::None {
+            // ASS holds more than what the others can say, so it stays as it is.
+            if o.codec != CodecId::Ass || info.codec != CodecId::Ass {
+                o.converter = Some(TextConverter::new(info.codec, o.codec)?);
+            }
+            self.inputs[f].streams[s].copies.push((index, nth));
+            return Ok(o);
+        }
         if o.codec == CodecId::None {
             o.codec = info.codec;
             self.inputs[f].streams[s].copies.push((index, nth));
@@ -815,6 +835,8 @@ impl Job {
             } else {
                 out.format.video
             }
+        } else if info.kind == MediaType::Subtitle {
+            default_subtitle(out.format.name, &out.url)
         } else {
             out.format.audio
         };
@@ -825,7 +847,7 @@ impl Job {
                 _ => return fail(format!("Unknown encoder '{}'", name)),
             },
             None => {
-                if info.kind != MediaType::Video && info.kind != MediaType::Audio {
+                if info.kind == MediaType::Other || info.kind == MediaType::Subtitle && (default == CodecId::None || !is_text(info.codec)) {
                     CodecId::None
                 } else if default == CodecId::None {
                     return fail(format!(
@@ -871,7 +893,7 @@ impl Job {
                 o.aspect = Some(rate_of(&a.replace(':', "/"))?);
             }
         }
-        if codec == CodecId::None {
+        if codec == CodecId::None || info.kind == MediaType::Subtitle {
             return Ok(o);
         }
         o.trim.window(out.start, out.length)?;
@@ -1022,6 +1044,10 @@ impl Job {
         for (oi, o) in self.outputs.iter().enumerate() {
             for (si, s) in o.streams.iter().enumerate() {
                 match s.origin {
+                    Origin::Copy(f, i) if s.converter.is_some() => {
+                        let from = self.inputs[f].streams[i].info.codec.name();
+                        eprintln!("  Stream #{}:{} -> #{}:{} ({} (native) -> {} (native))", f, i, oi, si, from, s.codec.name());
+                    }
                     Origin::Copy(f, i) => eprintln!("  Stream #{}:{} -> #{}:{} (copy)", f, i, oi, si),
                     Origin::Graph(g, _) if self.graphs[g].simple => {
                         let (f, i) = self.graphs[g].sources[0];

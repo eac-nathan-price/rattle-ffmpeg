@@ -1,0 +1,279 @@
+//! Files of subtitles: SubRip, WebVTT and ASS.
+
+use crate::format::{Container, Demuxer, Muxer};
+use avcodec::subtitle::ASS_HEADER;
+use avutil::dict::Dict;
+use avutil::error::{err, fail, Result};
+use avutil::frame::Packet;
+use avutil::io::{Sink, Source};
+use avutil::rational::{rescale, Rational, NOPTS};
+use avutil::stream::{CodecId, MediaType, StreamInfo};
+
+/// Reads `h:mm:ss,mmm`, with any number of parts and digits, in milliseconds.
+fn read_time(t: &str) -> Option<i64> {
+    let t = t.trim();
+    let (whole, part) = match t.find(|c: char| c == ',' || c == '.') {
+        Some(at) => (&t[..at], &t[at + 1..]),
+        None => (t, ""),
+    };
+    let mut s = 0i64;
+    for p in whole.split(':') {
+        s = s.checked_mul(60)?.checked_add(p.trim().parse::<u32>().ok()? as i64)?;
+    }
+    let mut ms = 0;
+    let mut unit = 100;
+    for c in part.chars() {
+        ms += c.to_digit(10)? as i64 * unit;
+        unit /= 10;
+    }
+    s.checked_mul(1000)?.checked_add(ms)
+}
+
+/// The two times around an arrow. What follows the second one is about the place on the screen.
+fn read_times(line: &str) -> Option<(i64, i64)> {
+    let at = line.find("-->")?;
+    let end = line[at + 3..].split_whitespace().next()?;
+    Some((read_time(&line[..at])?, read_time(end)?))
+}
+
+struct Line<'a> {
+    text: &'a str,
+    /// Where it starts in the file.
+    at: usize,
+}
+
+fn lines(t: &str) -> Vec<Line<'_>> {
+    let mut o = Vec::new();
+    let mut at = 0;
+    for l in t.split('\n') {
+        o.push(Line { text: l.trim_end_matches('\r'), at });
+        at += l.len() + 1;
+    }
+    o
+}
+
+pub struct TextDemuxer {
+    container: Container,
+    packets: Vec<Packet>,
+    next: usize,
+}
+
+fn packet(from: i64, to: i64, bytes: Vec<u8>, at: usize) -> Packet {
+    let mut p = Packet::new(bytes);
+    p.pts = from;
+    p.dts = from;
+    p.duration = if to > from { to - from } else { 0 };
+    p.key = true;
+    p.pos = at as i64;
+    p
+}
+
+impl TextDemuxer {
+    pub fn new(mut source: Source, format: &'static str) -> Result<TextDemuxer> {
+        let bytes = source.read_all()?;
+        let text = if bytes.starts_with(&[0xff, 0xfe]) || bytes.starts_with(&[0xfe, 0xff]) {
+            let big = bytes[0] == 0xfe;
+            let units: Vec<u16> = bytes[2..]
+                .chunks_exact(2)
+                .map(|b| if big { (b[0] as u16) << 8 | b[1] as u16 } else { (b[1] as u16) << 8 | b[0] as u16 })
+                .collect();
+            String::from_utf16_lossy(&units)
+        } else {
+            String::from_utf8_lossy(&bytes).trim_start_matches('\u{feff}').to_string()
+        };
+        let codec = match format {
+            "srt" => CodecId::Subrip,
+            "webvtt" => CodecId::WebVtt,
+            _ => CodecId::Ass,
+        };
+        let mut info = StreamInfo::new(MediaType::Subtitle, codec);
+        info.time_base = Rational::new(1, if codec == CodecId::Ass { 100 } else { 1000 });
+        let mut packets = if codec == CodecId::Ass { read_ass(&text, &mut info) } else { read_cues(&text, codec == CodecId::Subrip) };
+        if packets.is_empty() && codec == CodecId::Subrip && !text.trim().is_empty() {
+            return err("the file has no subtitles");
+        }
+        // Files may have them in any order.
+        packets.sort_by_key(|p| p.pts);
+        let mut container = Container::new(format);
+        container.streams.push(info);
+        Ok(TextDemuxer { container, packets, next: 0 })
+    }
+}
+
+/// Reads the cues of SubRip and WebVTT, which both start with a line that has an arrow.
+fn read_cues(t: &str, subrip: bool) -> Vec<Packet> {
+    let all = lines(t);
+    let mut o = Vec::new();
+    let mut i = 0;
+    while i < all.len() {
+        let (from, to) = match read_times(all[i].text) {
+            Some(x) => x,
+            None => {
+                i += 1;
+                continue;
+            }
+        };
+        i += 1;
+        let first = i;
+        let at = if i < all.len() { all[i].at } else { t.len() };
+        // The text goes on to an empty line. In SubRip it may have one, if no number and arrow follow that.
+        while i < all.len() {
+            if all[i].text.trim().is_empty() {
+                let mut k = i;
+                while k < all.len() && all[k].text.trim().is_empty() {
+                    k += 1;
+                }
+                let starts = k >= all.len()
+                    || read_times(all[k].text).is_some()
+                    || k + 1 < all.len() && read_times(all[k + 1].text).is_some();
+                if starts || !subrip {
+                    break;
+                }
+            }
+            i += 1;
+        }
+        let text: Vec<&str> = all[first..i].iter().map(|l| l.text).collect();
+        let text = text.join("\n");
+        o.push(packet(from, to, text.trim_end().as_bytes().to_vec(), at));
+    }
+    o
+}
+
+fn read_ass(t: &str, info: &mut StreamInfo) -> Vec<Packet> {
+    let mut head = String::new();
+    let mut o = Vec::new();
+    let mut in_events = false;
+    for l in lines(t) {
+        if l.text.starts_with('[') {
+            in_events = l.text.trim().eq_ignore_ascii_case("[events]");
+        }
+        let line = match l.text.strip_prefix("Dialogue:") {
+            Some(line) if in_events => line.trim_start(),
+            _ => {
+                if !in_events || !l.text.starts_with("Comment:") && !l.text.is_empty() {
+                    head.push_str(l.text);
+                    head.push_str("\r\n");
+                }
+                continue;
+            }
+        };
+        let parts: Vec<&str> = line.splitn(4, ',').collect();
+        if parts.len() < 4 {
+            continue;
+        }
+        if let (Some(from), Some(to)) = (read_time(parts[1]), read_time(parts[2])) {
+            let layer = parts[0].trim().trim_start_matches("Marked=");
+            let text = format!("{},{},{}", o.len(), layer, parts[3]);
+            o.push(packet(from / 10, to / 10, text.into_bytes(), l.at));
+        }
+    }
+    info.extradata = head.into_bytes();
+    o
+}
+
+impl Demuxer for TextDemuxer {
+    fn container(&self) -> &Container {
+        &self.container
+    }
+
+    fn next_packet(&mut self) -> Result<Option<Packet>> {
+        if self.next >= self.packets.len() {
+            return Ok(None);
+        }
+        self.next += 1;
+        Ok(Some(self.packets[self.next - 1].clone()))
+    }
+
+    fn seek_to(&mut self, us: i64) -> Result<bool> {
+        let at = rescale(us, Rational::new(1, 1_000_000), self.container.streams[0].time_base);
+        // One that is still shown at that time counts too.
+        self.next = 0;
+        while self.next < self.packets.len() && self.packets[self.next].pts + self.packets[self.next].duration <= at {
+            self.next += 1;
+        }
+        Ok(true)
+    }
+}
+
+pub struct TextMuxer {
+    sink: Sink,
+    codec: CodecId,
+    count: usize,
+}
+
+impl TextMuxer {
+    pub fn new(sink: Sink, format: &str) -> TextMuxer {
+        let codec = match format {
+            "srt" => CodecId::Subrip,
+            "webvtt" => CodecId::WebVtt,
+            _ => CodecId::Ass,
+        };
+        TextMuxer { sink, codec, count: 0 }
+    }
+}
+
+/// Writes a time in milliseconds.
+fn clock(ms: i64, codec: CodecId) -> String {
+    let ms = ms.max(0);
+    let (h, m, s) = (ms / 3_600_000, ms / 60_000 % 60, ms / 1000 % 60);
+    match codec {
+        CodecId::Subrip => format!("{:02}:{:02}:{:02},{:03}", h, m, s, ms % 1000),
+        CodecId::WebVtt if h > 0 => format!("{:02}:{:02}:{:02}.{:03}", h, m, s, ms % 1000),
+        CodecId::WebVtt => format!("{:02}:{:02}.{:03}", m, s, ms % 1000),
+        _ => format!("{}:{:02}:{:02}.{:02}", h, m, s, ms % 1000 / 10),
+    }
+}
+
+impl Muxer for TextMuxer {
+    fn start(&mut self, streams: &mut Vec<StreamInfo>, _metadata: &Dict) -> Result<()> {
+        if streams.len() != 1 || streams[0].codec != self.codec {
+            return fail(format!("this format takes one stream of {}", self.codec.name()));
+        }
+        streams[0].time_base = Rational::new(1, if self.codec == CodecId::Ass { 100 } else { 1000 });
+        match self.codec {
+            CodecId::WebVtt => self.sink.write(b"WEBVTT\n"),
+            CodecId::Ass if streams[0].extradata.is_empty() => self.sink.write(ASS_HEADER.as_bytes()),
+            CodecId::Ass => {
+                let head = streams[0].extradata.clone();
+                self.sink.write(&head)?;
+                if !String::from_utf8_lossy(&head).to_ascii_lowercase().contains("[events]") {
+                    let events = ASS_HEADER.find("[Events]").unwrap_or(0);
+                    self.sink.write(ASS_HEADER[events..].as_bytes())?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn put(&mut self, p: &Packet) -> Result<()> {
+        if p.pts == NOPTS || p.bytes.is_empty() {
+            return Ok(());
+        }
+        self.count += 1;
+        let unit = if self.codec == CodecId::Ass { 10 } else { 1 };
+        let from = clock(p.pts * unit, self.codec);
+        let to = clock((p.pts + p.duration) * unit, self.codec);
+        let text = String::from_utf8_lossy(&p.bytes).to_string();
+        let o = match self.codec {
+            CodecId::Subrip => format!("{}\n{} --> {}\n{}\n\n", self.count, from, to, text),
+            CodecId::WebVtt => format!("\n{} --> {}\n{}\n", from, to, text),
+            _ => {
+                let parts: Vec<&str> = text.splitn(3, ',').collect();
+                if parts.len() < 3 {
+                    return Ok(());
+                }
+                format!("Dialogue: {},{},{},{}\r\n", parts[1], from, to, parts[2].trim_end())
+            }
+        };
+        self.sink.write(o.as_bytes())
+    }
+
+    fn end(&mut self, _streams: &[StreamInfo]) -> Result<()> {
+        self.sink.finish()
+    }
+
+    fn size(&self) -> u64 {
+        self.sink.pos()
+    }
+}

@@ -80,6 +80,8 @@ pub enum CodecId {
     Mpeg1Video,
     Ac3,
     Subrip,
+    WebVtt,
+    Ass,
     MovText,
 }
 
@@ -94,7 +96,7 @@ const fn entry(id: CodecId, name: &'static str, kind: MediaType, long_name: &'st
     CodecEntry { id, name, long_name, kind }
 }
 
-pub static CODECS: [CodecEntry; 44] = [
+pub static CODECS: [CodecEntry; 46] = [
     entry(CodecId::RawVideo, "rawvideo", MediaType::Video, "raw video"),
     entry(CodecId::WrappedFrame, "wrapped_avframe", MediaType::Video, "frames passed as they are"),
     entry(CodecId::H264, "h264", MediaType::Video, "H.264 / AVC / MPEG-4 AVC / MPEG-4 part 10"),
@@ -138,6 +140,8 @@ pub static CODECS: [CodecEntry; 44] = [
     entry(CodecId::Mpeg1Video, "mpeg1video", MediaType::Video, "MPEG-1 video"),
     entry(CodecId::Ac3, "ac3", MediaType::Audio, "ATSC A/52A (AC-3)"),
     entry(CodecId::Subrip, "subrip", MediaType::Subtitle, "SubRip subtitle"),
+    entry(CodecId::WebVtt, "webvtt", MediaType::Subtitle, "WebVTT subtitle"),
+    entry(CodecId::Ass, "ass", MediaType::Subtitle, "ASS (Advanced SSA) subtitle"),
     entry(CodecId::MovText, "mov_text", MediaType::Subtitle, "MOV text"),
 ];
 
@@ -199,6 +203,8 @@ impl CodecId {
             "libmp3lame" | "mp3float" => "mp3",
             "libtwolame" | "mp2float" | "mp2fixed" => "mp2",
             "libfdk_aac" => "aac",
+            "srt" => "subrip",
+            "ssa" => "ass",
             other => other,
         };
         for e in CODECS.iter() {

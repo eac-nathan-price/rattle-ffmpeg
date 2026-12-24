@@ -3,6 +3,7 @@ load("@rattle//bazel:rules.bzl", "rattle_library")
 rattle_library(
     name = "avcodec",
     deps = [
+        "//libavproved:avproved",
         "//libavutil:avutil",
         "@rattle//library/std",
     ],

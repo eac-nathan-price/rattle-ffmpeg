@@ -1,5 +1,6 @@
 //! H.264's units, with start codes or with lengths before them, and its parameter sets.
 
+use avproved::{escape, unescape};
 use avutil::bits::BitReader;
 use avutil::bytes::{be16, put_be16, put_be32};
 use avutil::rational::Rational;
@@ -59,33 +60,10 @@ pub fn split_lengths(b: &[u8], size: usize) -> Vec<(usize, usize)> {
     found
 }
 
-/// Removes the 3 that follows two zeros.
-pub fn unescape(b: &[u8]) -> Vec<u8> {
-    let mut o = Vec::with_capacity(b.len());
-    let mut zeros = 0;
-    for &x in b {
-        if zeros >= 2 && x == 3 {
-            zeros = 0;
-            continue;
-        }
-        zeros = if x == 0 { zeros + 1 } else { 0 };
-        o.push(x);
-    }
-    o
-}
-
 /// Writes a unit with a start code, with a 3 wherever its bytes could look like one.
 pub fn write_unit(o: &mut Vec<u8>, head: u8, body: &[u8]) {
     o.extend_from_slice(&[0, 0, 0, 1, head]);
-    let mut zeros = 0;
-    for &x in body {
-        if zeros >= 2 && x <= 3 {
-            o.push(3);
-            zeros = 0;
-        }
-        zeros = if x == 0 { zeros + 1 } else { 0 };
-        o.push(x);
-    }
+    o.extend_from_slice(&escape(body));
 }
 
 pub struct AvcConfig {

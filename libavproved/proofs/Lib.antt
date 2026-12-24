@@ -1,0 +1,43 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.avproved.specs use escaped, unescaped, zeros-after
+from Rattle.core.specs.Lemmas.Auto use auto
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use append-nil, append_assoc, map, reverse
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- Taking the 3s out undoes putting them in, whatever came before.
+pub undone : (run : ℕ) (raw : List ℕ) → unescaped run (escaped run raw) ≡ raw
+undone _ [] = refl
+undone run (x ∷ rest) = grind (undone (zeros-after 0 x) rest, undone (zeros-after run x) rest)
+
+-- After two zeros comes a 3, or a larger byte.
+pub after-two : (raw : List ℕ) (x : ℕ) → get_elem? (escaped 2 raw) 0 ≡ Some x → 3 ≤ x
+after-two [] x found = grind
+after-two (a ∷ rest) x found = grind
+
+-- After one or two zeros, a zero has no byte under 3 behind it.
+pub after-one : (run : ℕ) (raw : List ℕ) (x : ℕ) → 1 ≤ run → run ≤ 2 →
+  get_elem? (escaped run raw) 0 ≡ Some 0 → get_elem? (escaped run raw) 1 ≡ Some x → 3 ≤ x
+after-one run [] x _ _ first next = grind
+after-one run (a ∷ rest) x some few first next = grind (after-two rest x)
+
+-- No two zeros have a byte under 3 behind them, so nothing looks like the start of a unit.
+pub clean : (run : ℕ) (raw : List ℕ) (i x : ℕ) → run ≤ 2 →
+  get_elem? (escaped run raw) i ≡ Some 0 → get_elem? (escaped run raw) (i + 1) ≡ Some 0 →
+  get_elem? (escaped run raw) (i + 2) ≡ Some x → 3 ≤ x
+clean run [] i x few first second third = grind
+clean run (a ∷ rest) zero x few first second third = grind (after-one (zeros-after run a) rest x)
+clean run (a ∷ rest) (suc zero) x few first second third =
+  grind (after-one (zeros-after 0 a) rest x, clean (zeros-after run a) rest 0 x)
+clean run (a ∷ rest) (suc (suc i)) x few first second third =
+  grind (clean (zeros-after 0 a) rest i x, clean (zeros-after run a) rest (suc i) x)
+
+pub ruleset default_tactic = (auto, append-nil, append_assoc)

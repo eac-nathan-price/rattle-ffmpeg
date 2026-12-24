@@ -1,6 +1,7 @@
 //! H.264's picture parameter sets, slice headers and the order of reference pictures.
 
 use crate::nal::{self, Sps, DEFAULT4, DEFAULT8, FLAT4, FLAT8};
+use avproved::unescape;
 use avutil::bits::BitReader;
 use avutil::error::{err, Result};
 
@@ -27,7 +28,7 @@ pub fn read_pps(unit: &[u8], sets: &[Option<Sps>]) -> Result<(usize, Pps)> {
     if unit.len() < 2 {
         return err("a picture parameter set is too short");
     }
-    let b = nal::unescape(&unit[1..]);
+    let b = unescape(&unit[1..]);
     let mut last = b.len() * 8;
     while last > 0 && b[(last - 1) / 8] >> (7 - (last - 1) % 8) & 1 == 0 {
         last -= 1;

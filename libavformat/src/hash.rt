@@ -1,7 +1,7 @@
 //! Outputs that only tell what the packets were: checksums, or nothing.
 
 use crate::format::Muxer;
-use avutil::checksum::adler32;
+use avproved::adler32;
 use avutil::dict::Dict;
 use avutil::error::Result;
 use avutil::frame::Packet;

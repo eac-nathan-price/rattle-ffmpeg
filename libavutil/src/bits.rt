@@ -1,6 +1,7 @@
 //! Readers and writers of bits, in both orders.
 
 use crate::error::{err, Result};
+use avproved::{code_of_signed, signed_of_code};
 
 /// Reads bits from the most significant end. Past the end it gives zeros, and `overread` says so.
 #[derive(Clone)]
@@ -115,13 +116,7 @@ impl<'a> BitReader<'a> {
     /// Signed Exp-Golomb, `se(v)`.
     #[inline]
     pub fn se(&mut self) -> i32 {
-        let k = self.ue();
-        let half = (k >> 1) as i32;
-        if k & 1 == 1 {
-            half.wrapping_add(1)
-        } else {
-            -half
-        }
+        signed_of_code(self.ue())
     }
 
     /// Counts zeros up to the next one, and takes that one too.
@@ -275,8 +270,7 @@ impl BitWriter {
     }
 
     pub fn se(&mut self, v: i32) {
-        let k = if v > 0 { 2 * v as u32 - 1 } else { 2 * v.unsigned_abs() };
-        self.ue(k);
+        self.ue(code_of_signed(v));
     }
 
     pub fn bit_count(&self) -> usize {

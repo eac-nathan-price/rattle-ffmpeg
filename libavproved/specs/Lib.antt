@@ -1,0 +1,39 @@
+-- What the functions of this crate compute.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use append-nil, append_assoc, map, reverse
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- How many zeros end the bytes so far, up to 2, once `byte` follows them.
+abbrev pub zeros-after : ℕ → ℕ → ℕ
+zeros-after zeros byte = cond (eqb byte 0) (cond (eqb zeros 2) 2 (zeros + 1)) 0
+
+-- Clause 7.4.1 of the H.264 standard: a 3 goes between two zeros and a byte up to 3.
+abbrev pub escaped : ℕ → List ℕ → List ℕ
+escaped _ [] = []
+escaped zeros (x ∷ rest) =
+  cond (eqb zeros 2 && leb x 3)
+    (3 ∷ x ∷ escaped (zeros-after 0 x) rest)
+    (x ∷ escaped (zeros-after zeros x) rest)
+
+abbrev pub unescaped : ℕ → List ℕ → List ℕ
+unescaped _ [] = []
+unescaped zeros (x ∷ rest) =
+  cond (eqb zeros 2 && eqb x 3)
+    (unescaped 0 rest)
+    (x ∷ unescaped (zeros-after zeros x) rest)
+
+-- RFC 1950: `a` is the sum of all bytes, and `b` that of all values of `a`.
+abbrev pub adler : ℕ → ℕ → List ℕ → ℕ
+adler a b [] = b * 65536 + a
+adler a b (x ∷ rest) = adler ((a + x) % 65521) ((b + (a + x) % 65521) % 65521) rest
+
+-- Clause 9.1.1 of the H.264 standard: 0, 1, 2, 3, 4 and so on stand for 0, 1, -1, 2, -2.
+abbrev pub signed-of-code : ℕ → ℤ
+signed-of-code k = cond (eqb (k % 2) 0) (pos 0 -ℤ pos (k / 2)) (pos (k / 2 + 1))

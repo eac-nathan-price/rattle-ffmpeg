@@ -1,0 +1,112 @@
+//! Small functions that the rest is built on, each proved to do what its contract says.
+//!
+//! This is plain Rattle and not the Rust dialect, so nothing here can overflow, panic or loop forever.
+
+#![targets("x86_64-linux")]
+
+ghost { from native.List use get_elem? };
+
+/// What comes after a byte: how many zeros end the bytes so far, up to 2.
+#[total]
+fn zeros_after(zeros: u8, byte: u8) -> u8
+    requires { zeros ≤ 2 }
+    ensures { result ≡ specs.zeros-after zeros byte }
+{
+    if byte != 0 {
+        0
+    } else if zeros == 2 {
+        2
+    } else {
+        zeros + 1
+    }
+}
+
+/// Puts a 3 into the bytes of an H.264 unit wherever they could look like the start of another unit.
+///
+/// `undone` says that `unescape` gives the same bytes back, and `clean` that no two zeros have a
+/// byte under 3 after them.
+#[total]
+pub fn escape(raw: &[u8]) -> Vec<u8>
+    ensures value { result ≡ specs.escaped 0 raw.now }
+    ensures undone { specs.unescaped 0 result ≡ raw.now }
+    ensures clean {
+        (i x : ℕ) → get_elem? result i ≡ Some 0 → get_elem? result (i + 1) ≡ Some 0 →
+        get_elem? result (i + 2) ≡ Some x → 3 ≤ x
+    }
+{
+    let mut out = Vec::new();
+    let mut zeros = 0;
+    for &x in raw {
+        if zeros == 2 && x <= 3 {
+            out.push(3);
+            zeros = 0;
+        }
+        zeros = zeros_after(zeros, x);
+        out.push(x);
+    }
+    out
+}
+
+/// Takes the 3s out again.
+#[total]
+pub fn unescape(bytes: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.unescaped 0 bytes.now }
+{
+    let mut out = Vec::new();
+    let mut zeros = 0;
+    for &x in bytes {
+        if zeros == 2 && x == 3 {
+            zeros = 0;
+        } else {
+            zeros = zeros_after(zeros, x);
+            out.push(x);
+        }
+    }
+    out
+}
+
+/// The checksum of zlib streams, which PNG files hold.
+#[total]
+pub fn adler32(start: u32, bytes: &[u8]) -> u32
+    ensures { result ≡ specs.adler (start % 65536 % 65521) (start / 65536 % 65521) bytes.now }
+{
+    let mut a = start % 65536 % 65521;
+    let mut b = start / 65536 % 65521;
+    for &x in bytes {
+        a += x as u32;
+        if a >= 65521 {
+            a -= 65521;
+        }
+        b += a;
+        if b >= 65521 {
+            b -= 65521;
+        }
+    }
+    b * 65536 + a
+}
+
+/// The number that H.264 writes for a signed one, so that small ones stay small.
+///
+/// The lowest `i32` has none, as it would take 33 bits.
+#[total]
+pub fn code_of_signed(value: i32) -> u32
+    ensures { pos 0 -ℤ pos (2 ^ 31) <ℤ value → specs.signed-of-code result ≡ value }
+{
+    if value == i32::MIN {
+        0
+    } else if value > 0 {
+        value as u32 * 2 - 1
+    } else {
+        (-value) as u32 * 2
+    }
+}
+
+/// The signed number that such a number stands for. The highest `u32` stands for none.
+#[total]
+pub fn signed_of_code(code: u32) -> i32
+    ensures { code < 2 ^ 32 - 1 → result ≡ specs.signed-of-code code }
+{
+    if code == u32::MAX {
+        0
+    } else if code % 2 == 0 { -((code / 2) as i32) } else { (code / 2) as i32 + 1 }
+}

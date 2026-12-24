@@ -70,9 +70,12 @@ SETUP = [
     f"{SS} -c:a libvorbis vorbis.ogg",
     f"{SS} -c:a libvorbis -q:a 1 vorbis.mka",
     f"{V} {SS} -c:v libvpx -b:v 300k -c:a libvorbis -pix_fmt yuv420p vp8.webm",
-    "-i six.m4a -c:a libvorbis six.ogg",
     f"{SS} -c:a flac flac.ogg",
     f"{SS} -c:a libopus opus.ogg",
+    "-i sub.srt sub.vtt",
+    "-i sub.srt sub.ass",
+    f"{V} -i sub.srt -pix_fmt yuv420p -c:s mov_text sub.mp4",
+    f"{V} -i sub.srt -pix_fmt yuv420p sub.mkv",
     f"{V} {S} -c:v libx264 -pix_fmt yuv420p -c:a aac av.ts",
     f"{SS} -c:a aac -b:a 96k stereo.aac",
     f"{SS} -c:a libmp3lame -b:a 128k stereo.mp3",
@@ -82,6 +85,7 @@ SETUP = [
     f"{SS} -c:a mp2 -b:a 192k stereo.mp2",
     f"{S} -c:a mp2 -ar 24000 -b:a 48k half.mp2",
     f"{S} -af 'pan=5.1|c0=c0|c1=0.5*c0|c2=0.3*c0|c3=0.2*c0|c4=0.4*c0|c5=0.1*c0' -c:a aac -b:a 256k six.m4a",
+    "-i six.m4a -c:a libvorbis six.ogg",
     f"{S} -c:a aac -ar 16000 -b:a 24k low.m4a",
     f"{V} -c:v libx264 -bf 0 -pix_fmt yuv420p plain.h264",
 ]
@@ -295,6 +299,14 @@ FILE = {
     "yuv-file": (YUV, "yuv"),
     "ppm-file": (V2 + " -frames:v 1", "ppm"),
     "bmp-file": (V2 + " -frames:v 1", "bmp"),
+    "srt-file": ("-i sub.srt", "srt"),
+    "srt-copy-file": ("-i sub.srt -c copy", "srt"),
+    "srt-vtt-file": ("-i sub.srt", "vtt"),
+    "srt-vtt-srt-file": ("-i sub.vtt", "srt"),
+    "srt-mp4-file": ("-i sub.mp4", "srt"),
+    "srt-mkv-file": ("-i sub.mkv", "srt"),
+    "srt-ass-file": ("-i sub.ass", "srt"),
+    "srt-ass-copy-file": ("-i sub.mkv -c copy", "ass"),
     "aiff-file": (PCM, "aiff"),
     "au-file": (PCM, "au"),
     "qoi-file": (V2 + " -frames:v 1 -pix_fmt rgb24", "qoi"),
@@ -403,7 +415,7 @@ NEAR = {
 # What ffprobe says must be the same to the letter. `%` stands for the file.
 STREAMS = "-show_format -show_streams"
 PROBE = {
-    "default": (f"{STREAMS} %", "av.mp4 av.mkv stereo.mp3 stereo.wav s24.wav ima.wav alaw.wav stereo.flac rgb1.png vorbis.ogg opus.ogg flac.ogg vp8.webm"),
+    "default": (f"{STREAMS} %", "av.mp4 av.mkv stereo.mp3 stereo.wav s24.wav ima.wav alaw.wav stereo.flac rgb1.png vorbis.ogg opus.ogg flac.ogg vp8.webm sub.srt sub.vtt sub.ass sub.mkv"),
     "json": (f"{STREAMS} -of json %", "av.mp4 stereo.wav"),
     "json-compact": (f"{STREAMS} -of json=c=1 %", "av.mkv stereo.wav"),
     "csv": (f"{STREAMS} -of csv %", "av.mp4 stereo.mp3"),
@@ -417,12 +429,14 @@ PROBE = {
     "count": ("-count_frames -count_packets -show_entries stream=nb_read_frames,nb_read_packets %", "av.mp4 av.mkv stereo.mp3"),
 }
 
-# Packets are copied, and must have the same times and sizes afterwards.
+# Files that are written out before anything else.
 LISTS = {
+    "sub.srt": "1\n00:00:00,500 --> 00:00:01,800\nHello <i>there</i>, world\n\n2\n00:00:02,000 --> 00:00:03,250\nTwo lines\nand <b>bold</b> or <font color=\"#ff0000\">red</font>\n\n3\n00:00:03,300 --> 00:00:04,000 \n- <u>One</u>\n- Two {\\an8}top\n",
     "same.txt": "file 'vp9.webm'\nfile 'vp9.webm'\n",
     "sound.txt": "file 'stereo.wav'\nfile 'stereo.wav'\n",
     "motion.txt": "file 'both.avi'\nfile 'both.avi'\n",
 }
+# Packets are copied, and must have the same times and sizes afterwards.
 COPY = {
     "mp4-mkv": ("-i av.mp4", "mkv"),
     "mkv-mkv": ("-i av.mkv", "mkv"),
@@ -435,6 +449,9 @@ COPY = {
     "ogg-ogg": ("-i vorbis.ogg", "ogg"),
     "ogg-webm": ("-i vorbis.ogg", "webm"),
     "opus-mkv": ("-i opus.ogg", "mkv"),
+    "sub-mp4": ("-i sub.mp4 -map 0", "mp4"),
+    "sub-mkv": ("-i sub.mkv -map 0", "mkv"),
+    "sub-mkv-srt": ("-i sub.srt", "mkv"),
     "aac-mp4": ("-i stereo.aac", "mp4"),
     "mp3-mkv": ("-i stereo.mp3", "mkv"),
     "seek-mkv": ("-ss 0.5 -i av.mp4", "mkv"),
@@ -545,6 +562,8 @@ def main():
     os.makedirs(work, exist_ok=True)
     ours = os.path.join(os.path.abspath(a.ours), "ffmpeg") + " -v error -y"
     ref = a.reference + " -v error -nostdin -y -threads 1"
+    for f, text in LISTS.items():
+        open(f"{work}/{f}", "w").write(text)
     done = os.path.join(work, ".setup")
     if not os.path.exists(done) or open(done).read() != "\n".join(SETUP):
         for s in SETUP:
@@ -610,7 +629,7 @@ def main():
         z = run(f"{ref} -i back-{name}.{ext} {how} -bitexact -f framemd5 -", work)
         w = run(f"{ours} -i back-{name}.{ext} {how} -bitexact -f framemd5 -", work)
         data = lambda t: [r.split(",")[-1].strip() for r in frames(t) if not r.startswith("#")]
-        if ext == "flac":
+        if ext in ("flac", "ogg"):
             # Frames are cut at other places, so only the whole can be compared.
             x = run(f"{ref} {args.replace('-c:a flac', '')} {how or '-c:a pcm_s16le'} -f md5 -", work)
             z = run(f"{ref} -i back-{name}.{ext} {how or '-c:a pcm_s16le'} -f md5 -", work)
@@ -664,8 +683,6 @@ def main():
             rows = [(p, q) for p, q in zip(fx, fy) if p != q]
             why = f"want {rows[0][0]}\n     got  {rows[0][1]}" if rows else y.stderr.strip()[:300]
             check(full, fx == fy and fx, why)
-    for f, text in LISTS.items():
-        open(f"{work}/{f}", "w").write(text)
     show = "-show_entries packet=stream_index,pts_time,dts_time,duration_time,size -of csv=p=0"
     for name, (args, ext) in COPY.items():
         full = f"copy-{name}"

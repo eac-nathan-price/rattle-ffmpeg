@@ -21,6 +21,7 @@ pub mod pcmfile;
 pub mod rawfile;
 pub mod registry;
 pub mod riff;
+pub mod subfile;
 pub mod ts;
 pub mod tsenc;
 pub mod wav;

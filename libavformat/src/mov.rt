@@ -482,6 +482,9 @@ impl Track {
         let s = &mut self.info;
         s.tag = String::from_utf8_lossy(&kind).to_string();
         s.codec = codec_of(&kind);
+        if s.codec == CodecId::MovText {
+            s.extradata = e.to_vec();
+        }
         if s.kind == MediaType::Video && e.len() >= 70 {
             s.width = be16(e, 16) as usize;
             s.height = be16(e, 18) as usize;
