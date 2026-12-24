@@ -1,0 +1,702 @@
+//! The H.264 decoder: pictures, which of them are kept, and the order in which they're shown.
+
+use crate::codec::Decoder;
+use crate::h264filter::{filter_picture, FilterRule};
+use crate::h264mb::{Codes, Mb, Picture, Scales, Shape, SliceDecoder, EMPTY};
+use crate::h264par::{make_lists, read_pps, read_slice, Pps, RefInfo, SliceHeader, SliceKind};
+use crate::nal::{self, Sps};
+use avutil::color::{ColorInfo, Matrix, Range};
+use avutil::error::{err, Result};
+use avutil::frame::{Frame, Packet, PictureType, VideoFrame};
+use avutil::pixfmt::PixFmt;
+use avutil::rational::NOPTS;
+use avutil::stream::StreamInfo;
+
+pub struct H264Decoder {
+    /// How many bytes each length has, or 0 if there are start codes.
+    length_size: usize,
+    sets: Vec<Option<Sps>>,
+    pics: Vec<Option<Pps>>,
+    codes: Codes,
+    /// The factors for each picture parameter set, once they're needed.
+    scales: Vec<Option<Scales>>,
+    active: Option<Sps>,
+    shape: Shape,
+    grid: Vec<Mb>,
+    pool: Vec<Picture>,
+    spare: Vec<Picture>,
+    current: Option<Picture>,
+    header: Option<SliceHeader>,
+    rules: Vec<FilterRule>,
+    decoded: usize,
+    next_id: i32,
+    epoch: i64,
+    /// How many pictures may wait to be shown.
+    delay: usize,
+    last_ref_num: i32,
+    last_num: i32,
+    last_offset: i32,
+    last_reset: bool,
+    poc_msb: i32,
+    poc_lsb: i32,
+    pts: i64,
+    duration: i64,
+    /// Nothing can be decoded before the first key picture.
+    started: bool,
+    /// x264 before build 151 chose the wrong contexts for the block flags of 4:4:4.
+    old_flags: bool,
+}
+
+/// How many macroblocks a level lets a decoder hold.
+fn capacity(level: u32) -> usize {
+    match level {
+        0..=10 => 396,
+        11 => 900,
+        12 | 13 | 20 => 2376,
+        21 => 4752,
+        22 | 30 => 8100,
+        31 => 18000,
+        32 => 20480,
+        40 | 41 => 32768,
+        42 => 34816,
+        50 => 110400,
+        51 | 52 => 184320,
+        _ => 696320,
+    }
+}
+
+fn show_delay(s: &Sps) -> usize {
+    if s.reorder >= 0 {
+        return s.reorder as usize;
+    }
+    if s.poc_type == 2 || s.profile == 66 {
+        return 0;
+    }
+    (capacity(s.level) / (s.mb_width * s.mb_height)).clamp(1, 16)
+}
+
+/// The build of x264 that made a stream, if a message in it says so.
+fn x264_build(unit: &[u8]) -> Option<u32> {
+    let wanted = b"x264 - core ";
+    let at = unit.windows(wanted.len()).position(|w: &[u8]| w == wanted)? + wanted.len();
+    let mut v = 0u32;
+    for &c in unit[at..].iter().take(6) {
+        if !c.is_ascii_digit() {
+            break;
+        }
+        v = v * 10 + (c - b'0') as u32;
+    }
+    Some(v)
+}
+
+impl H264Decoder {
+    pub fn new(info: &StreamInfo) -> Result<H264Decoder> {
+        let mut d = H264Decoder {
+            length_size: 0,
+            sets: Vec::new(),
+            pics: Vec::new(),
+            codes: Codes::new(),
+            scales: Vec::new(),
+            active: None,
+            shape: Shape { mb_width: 0, mb_height: 0, chroma: 1 },
+            grid: Vec::new(),
+            pool: Vec::new(),
+            spare: Vec::new(),
+            current: None,
+            header: None,
+            rules: Vec::new(),
+            decoded: 0,
+            next_id: 0,
+            epoch: 0,
+            delay: 0,
+            last_ref_num: 0,
+            last_num: 0,
+            last_offset: 0,
+            last_reset: false,
+            poc_msb: 0,
+            poc_lsb: 0,
+            pts: NOPTS,
+            duration: 0,
+            started: false,
+            old_flags: false,
+        };
+        for _ in 0..32 {
+            d.sets.push(None);
+        }
+        for _ in 0..256 {
+            d.pics.push(None);
+            d.scales.push(None);
+        }
+        let c = match nal::read_avcc(&info.extradata) {
+            Some(c) => {
+                d.length_size = c.length_size;
+                c
+            }
+            None => nal::config_of(&info.extradata),
+        };
+        for u in c.sps.iter().chain(c.pps.iter()) {
+            d.read_set(u).unwrap_or(());
+        }
+        Ok(d)
+    }
+
+    fn read_set(&mut self, u: &[u8]) -> Result<()> {
+        if u[0] & 31 == 7 {
+            if let Some(s) = nal::read_sps(u) {
+                let id = s.id as usize;
+                self.sets[id] = Some(s);
+            }
+            return Ok(());
+        }
+        let (id, p) = read_pps(u, &self.sets)?;
+        self.pics[id] = Some(p);
+        self.scales[id] = None;
+        Ok(())
+    }
+
+    fn activate(&mut self, s: &Sps, out: &mut Vec<Frame>) -> Result<()> {
+        if s.depth_luma != 8 || s.depth_chroma != 8 {
+            return err("only 8-bit H.264 is supported");
+        }
+        let shape = Shape { mb_width: s.mb_width, mb_height: s.mb_height, chroma: s.chroma_format };
+        if shape != self.shape || self.grid.is_empty() {
+            self.show_all(out);
+            self.pool.clear();
+            self.spare.clear();
+            self.shape = shape;
+            self.grid = vec![EMPTY; s.mb_width * s.mb_height];
+        }
+        self.delay = show_delay(s);
+        self.active = Some(s.clone());
+        Ok(())
+    }
+
+    /// A picture with nothing in it yet, made from one that's no longer needed if there is one.
+    fn fresh(&mut self) -> Picture {
+        let count = self.shape.mb_width * self.shape.mb_height;
+        let mut p = match self.spare.pop() {
+            Some(p) => p,
+            None => {
+                let mut planes = [Vec::new(), Vec::new(), Vec::new()];
+                for i in 0..3 {
+                    let (w, h) = self.shape.block(i);
+                    planes[i] = vec![if i == 0 { 16 } else { 128 }; count * w * h];
+                }
+                Picture {
+                    id: 0,
+                    planes,
+                    poc: 0,
+                    frame_num: 0,
+                    mark: 0,
+                    long: -1,
+                    waiting: false,
+                    epoch: 0,
+                    pts: NOPTS,
+                    duration: 0,
+                    key: false,
+                    kind: SliceKind::I,
+                    mv: [Vec::new(), Vec::new()],
+                    refs: [Vec::new(), Vec::new()],
+                    ids: [Vec::new(), Vec::new()],
+                }
+            }
+        };
+        for l in 0..2 {
+            p.mv[l].clear();
+            p.mv[l].resize(count * 16, [0; 2]);
+            p.refs[l].clear();
+            p.refs[l].resize(count * 4, -1);
+            p.ids[l].clear();
+            p.ids[l].resize(count * 4, -1);
+        }
+        p.id = self.next_id;
+        self.next_id += 1;
+        p.mark = 0;
+        p.long = -1;
+        p.waiting = false;
+        p.epoch = self.epoch;
+        p
+    }
+
+    /// Works out when a picture is shown, relative to its neighbours.
+    fn order(&mut self, h: &SliceHeader, s: &Sps) -> i32 {
+        let max = 1i32 << s.log2_frame_num;
+        if self.last_reset {
+            self.last_num = 0;
+            self.last_offset = 0;
+        }
+        let offset = if h.idr {
+            0
+        } else if self.last_num > h.frame_num {
+            self.last_offset.wrapping_add(max)
+        } else {
+            self.last_offset
+        };
+        self.last_offset = offset;
+        self.last_num = h.frame_num;
+        self.last_reset = false;
+        let count = offset.wrapping_add(h.frame_num);
+        if s.poc_type == 0 {
+            if h.idr {
+                self.poc_msb = 0;
+                self.poc_lsb = 0;
+            }
+            let turn = 1i32 << s.log2_poc_lsb;
+            let msb = if h.poc_lsb < self.poc_lsb && self.poc_lsb - h.poc_lsb >= turn / 2 {
+                self.poc_msb.wrapping_add(turn)
+            } else if h.poc_lsb > self.poc_lsb && h.poc_lsb - self.poc_lsb > turn / 2 {
+                self.poc_msb.wrapping_sub(turn)
+            } else {
+                self.poc_msb
+            };
+            if h.ref_idc != 0 {
+                self.poc_msb = msb;
+                self.poc_lsb = h.poc_lsb;
+            }
+            let top = msb.wrapping_add(h.poc_lsb);
+            return top.min(top.wrapping_add(h.poc_delta_bottom));
+        }
+        if s.poc_type == 1 {
+            let n = s.offset_ref.len() as i32;
+            let mut k = if n > 0 { count } else { 0 };
+            if h.ref_idc == 0 && k > 0 {
+                k -= 1;
+            }
+            let mut expected = 0i32;
+            if k > 0 {
+                let mut sum = 0i32;
+                for v in &s.offset_ref {
+                    sum = sum.wrapping_add(*v);
+                }
+                expected = ((k - 1) / n).wrapping_mul(sum);
+                for i in 0..(k - 1) % n + 1 {
+                    expected = expected.wrapping_add(s.offset_ref[i as usize]);
+                }
+            }
+            if h.ref_idc == 0 {
+                expected = expected.wrapping_add(s.offset_non_ref);
+            }
+            let top = expected.wrapping_add(h.poc_delta[0]);
+            return top.min(top.wrapping_add(s.offset_top_bottom).wrapping_add(h.poc_delta[1]));
+        }
+        count.wrapping_mul(2).wrapping_sub((h.ref_idc == 0) as i32)
+    }
+
+    /// Lets go of the oldest short-term references once there are too many.
+    fn slide(&mut self, frame_num: i32, max: i32, limit: usize) {
+        loop {
+            let mut oldest = usize::MAX;
+            let mut least = i32::MAX;
+            let mut count = 0;
+            for (i, p) in self.pool.iter().enumerate() {
+                if p.mark == 0 {
+                    continue;
+                }
+                count += 1;
+                let n = if p.frame_num > frame_num { p.frame_num - max } else { p.frame_num };
+                if p.mark == 1 && n < least {
+                    least = n;
+                    oldest = i;
+                }
+            }
+            if count < limit || oldest == usize::MAX {
+                return;
+            }
+            self.pool[oldest].mark = 0;
+        }
+    }
+
+    fn begin_picture(&mut self, h: &SliceHeader, packet_key: bool, out: &mut Vec<Frame>) -> Result<()> {
+        let set = match &self.pics[h.pps] {
+            Some(p) => p.sps,
+            None => return err("a slice names a picture parameter set that isn't there"),
+        };
+        let s = match &self.sets[set] {
+            Some(s) => s.clone(),
+            None => return err("a slice belongs to no sequence"),
+        };
+        if h.idr || self.active.is_none() {
+            self.activate(&s, out)?;
+        }
+        if h.idr {
+            for p in &mut self.pool {
+                p.mark = 0;
+            }
+            self.epoch += 1;
+        }
+        let max = 1i32 << s.log2_frame_num;
+        let limit = (s.refs as usize).max(1);
+        if !h.idr && self.started && h.frame_num != self.last_ref_num && h.frame_num != (self.last_ref_num + 1) % max && s.gaps {
+            // Pictures were left out on purpose. The ones after them count on their numbers having been used.
+            let mut n = (self.last_ref_num + 1) % max;
+            let gap = (h.frame_num - n).rem_euclid(max);
+            if gap as usize > limit {
+                n = (h.frame_num - limit as i32).rem_euclid(max);
+            }
+            while n != h.frame_num {
+                self.slide(n, max, limit);
+                let mut p = self.fresh();
+                if let Some(q) = self.pool.last() {
+                    for i in 0..3 {
+                        p.planes[i].copy_from_slice(&q.planes[i]);
+                    }
+                }
+                p.frame_num = n;
+                p.mark = 1;
+                p.poc = i32::MIN / 2;
+                self.pool.push(p);
+                self.last_ref_num = n;
+                n = (n + 1) % max;
+            }
+        }
+        let poc = self.order(h, &s);
+        self.recycle();
+        let mut p = self.fresh();
+        p.poc = poc;
+        p.frame_num = h.frame_num;
+        p.pts = self.pts;
+        p.duration = self.duration;
+        p.key = h.idr || packet_key && h.kind == SliceKind::I;
+        p.kind = SliceKind::I;
+        for m in &mut self.grid {
+            m.slice = -1;
+        }
+        self.rules.clear();
+        self.decoded = 0;
+        self.current = Some(p);
+        self.header = Some(h.clone());
+        self.started = true;
+        Ok(())
+    }
+
+    fn recycle(&mut self) {
+        let mut i = 0;
+        while i < self.pool.len() {
+            if self.pool[i].mark == 0 && !self.pool[i].waiting {
+                let p = self.pool.swap_remove(i);
+                if self.spare.len() < 4 {
+                    self.spare.push(p);
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn slice(&mut self, unit: &[u8], packet_key: bool, out: &mut Vec<Frame>) -> Result<()> {
+        let b = nal::unescape(&unit[1..]);
+        let h = read_slice(unit[0], &b, &self.sets, &self.pics)?;
+        if !self.started && h.kind != SliceKind::I {
+            return Ok(());
+        }
+        let fresh = match &self.header {
+            Some(o) if self.current.is_some() => {
+                h.first == 0
+                    || h.frame_num != o.frame_num
+                    || h.idr != o.idr
+                    || (h.ref_idc == 0) != (o.ref_idc == 0)
+                    || h.poc_lsb != o.poc_lsb
+                    || h.poc_delta != o.poc_delta
+                    || h.idr_id != o.idr_id
+            }
+            _ => true,
+        };
+        if fresh {
+            self.end_picture(out);
+            self.begin_picture(&h, packet_key, out)?;
+        }
+        let mut pic = match self.current.take() {
+            Some(p) => p,
+            None => return Ok(()),
+        };
+        let r = self.slice_data(&b, &h, &mut pic);
+        self.current = Some(pic);
+        match r {
+            Ok(n) => {
+                self.decoded += n;
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn slice_data(&mut self, b: &[u8], h: &SliceHeader, pic: &mut Picture) -> Result<usize> {
+        let sps = match &self.active {
+            Some(s) => s,
+            None => return err("a slice belongs to no sequence"),
+        };
+        let pps = match &self.pics[h.pps] {
+            Some(p) => p,
+            None => return err("a slice names a picture parameter set that isn't there"),
+        };
+        if self.scales[h.pps].is_none() {
+            self.scales[h.pps] = Some(Scales::new(pps));
+        }
+        let scales = match &self.scales[h.pps] {
+            Some(s) => s,
+            None => return Ok(0),
+        };
+        if h.kind == SliceKind::B || h.kind == SliceKind::P && pic.kind == SliceKind::I {
+            pic.kind = h.kind;
+        }
+        let max = 1i32 << sps.log2_frame_num;
+        let mut refs = Vec::new();
+        for (i, p) in self.pool.iter().enumerate() {
+            if p.mark != 0 {
+                let num = if p.frame_num > h.frame_num { p.frame_num - max } else { p.frame_num };
+                refs.push(RefInfo { at: i, poc: p.poc, num, long: if p.mark == 2 { p.long } else { -1 } });
+            }
+        }
+        let places = make_lists(h, pic.poc, h.frame_num, max, &refs);
+        let mut lists: [Vec<&Picture>; 2] = [Vec::new(), Vec::new()];
+        for l in 0..2 {
+            for &i in &places[l] {
+                // A lost picture's place is taken by the newest one.
+                let i = if i < self.pool.len() { i } else { self.pool.len().wrapping_sub(1) };
+                match self.pool.get(i) {
+                    Some(p) => lists[l].push(p),
+                    None => return err("a slice refers to pictures, but there are none"),
+                }
+            }
+        }
+        let number = self.rules.len() as i32;
+        self.rules.push(FilterRule { off: h.filter_off, offset_a: h.offset_a, offset_b: h.offset_b });
+        let mut d =
+            SliceDecoder::new(sps, pps, h, &self.codes, scales, self.shape, number, b, &mut self.grid, pic, lists);
+        d.old_flags = self.old_flags;
+        d.run()
+    }
+
+    /// Finishes the picture that is being decoded: filters it, updates the references, and shows what's due.
+    fn end_picture(&mut self, out: &mut Vec<Frame>) {
+        let (mut pic, h) = match (self.current.take(), self.header.take()) {
+            (Some(p), Some(h)) => (p, h),
+            _ => return,
+        };
+        if self.decoded < self.grid.len() {
+            self.conceal(&mut pic);
+        }
+        filter_picture(&mut pic, &self.grid, &self.rules, self.shape);
+        let (max, limit) = match &self.active {
+            Some(s) => (1i32 << s.log2_frame_num, (s.refs as usize).max(1)),
+            None => return,
+        };
+        if h.ref_idc != 0 {
+            self.last_ref_num = h.frame_num;
+            pic.mark = 1;
+            if h.idr {
+                if h.long_term {
+                    pic.mark = 2;
+                    pic.long = 0;
+                }
+            } else if !h.adaptive {
+                self.slide(h.frame_num, max, limit);
+            } else {
+                self.mark(&h, &mut pic, max);
+            }
+            if h.adaptive {
+                // Damaged streams may never let anything go.
+                self.slide(h.frame_num, max, limit.max(16));
+            }
+        }
+        pic.waiting = true;
+        pic.epoch = self.epoch;
+        self.pool.push(pic);
+        self.show_due(out);
+    }
+
+    fn mark(&mut self, h: &SliceHeader, pic: &mut Picture, max: i32) {
+        let near = |p: &Picture| if p.frame_num > h.frame_num { p.frame_num - max } else { p.frame_num };
+        for &(command, a, b) in &h.marks {
+            match command {
+                1 | 3 => {
+                    let wanted = h.frame_num as i64 - (a as i64 + 1);
+                    if command == 3 {
+                        for p in &mut self.pool {
+                            if p.mark == 2 && p.long as i64 == b as i64 && near(p) as i64 != wanted {
+                                p.mark = 0;
+                            }
+                        }
+                    }
+                    for p in &mut self.pool {
+                        if p.mark == 1 && near(p) as i64 == wanted {
+                            p.mark = if command == 1 { 0 } else { 2 };
+                            p.long = if command == 1 { -1 } else { b as i32 };
+                        }
+                    }
+                }
+                2 => {
+                    for p in &mut self.pool {
+                        if p.mark == 2 && p.long as i64 == a as i64 {
+                            p.mark = 0;
+                        }
+                    }
+                }
+                4 => {
+                    for p in &mut self.pool {
+                        if p.mark == 2 && p.long as i64 >= a as i64 {
+                            p.mark = 0;
+                        }
+                    }
+                }
+                5 => {
+                    for p in &mut self.pool {
+                        p.mark = 0;
+                    }
+                    self.epoch += 1;
+                    pic.frame_num = 0;
+                    pic.poc = 0;
+                    self.last_ref_num = 0;
+                    self.last_reset = true;
+                    self.poc_msb = 0;
+                    self.poc_lsb = 0;
+                }
+                _ => {
+                    for p in &mut self.pool {
+                        if p.mark == 2 && p.long as i64 == a as i64 {
+                            p.mark = 0;
+                        }
+                    }
+                    pic.mark = 2;
+                    pic.long = a as i32;
+                }
+            }
+        }
+    }
+
+    /// Fills what wasn't decoded from the newest picture.
+    fn conceal(&mut self, pic: &mut Picture) {
+        let from = match self.pool.last() {
+            Some(p) => p,
+            None => return,
+        };
+        let w = self.shape.mb_width;
+        for at in 0..self.grid.len() {
+            if self.grid[at].slice >= 0 {
+                continue;
+            }
+            for p in 0..3 {
+                let (bw, bh) = self.shape.block(p);
+                let stride = self.shape.stride(p);
+                for y in 0..bh {
+                    let i = (at / w * bh + y) * stride + at % w * bw;
+                    pic.planes[p][i..i + bw].copy_from_slice(&from.planes[p][i..i + bw]);
+                }
+            }
+        }
+    }
+
+    fn show_due(&mut self, out: &mut Vec<Frame>) {
+        loop {
+            let mut first = usize::MAX;
+            let mut count = 0;
+            for (i, p) in self.pool.iter().enumerate() {
+                if !p.waiting {
+                    continue;
+                }
+                count += 1;
+                if first == usize::MAX || (p.epoch, p.poc) < (self.pool[first].epoch, self.pool[first].poc) {
+                    first = i;
+                }
+            }
+            // Pictures from before a restart come before all others, so nothing can go in front of them.
+            if first == usize::MAX || count <= self.delay && self.pool[first].epoch == self.epoch {
+                return;
+            }
+            self.pool[first].waiting = false;
+            let f = self.picture(&self.pool[first]);
+            out.push(Frame::Video(f));
+        }
+    }
+
+    fn show_all(&mut self, out: &mut Vec<Frame>) {
+        let delay = self.delay;
+        self.delay = 0;
+        self.show_due(out);
+        self.delay = delay;
+    }
+
+    /// Cuts out the part of a picture that's shown.
+    fn picture(&self, p: &Picture) -> VideoFrame {
+        let s = match &self.active {
+            Some(s) => s,
+            None => return VideoFrame::new(0, 0, PixFmt::Yuv420p),
+        };
+        let mut info = StreamInfo::video(avutil::stream::CodecId::H264, 0, 0, s.frame_rate);
+        info.color = ColorInfo { matrix: Matrix::Unknown, range: Range::Unknown };
+        nal::apply(s, &mut info);
+        let mut f = VideoFrame::new(info.width, info.height, info.pix_fmt);
+        for i in 0..f.planes.len() {
+            if i > 0 && self.shape.chroma == 0 {
+                f.planes[i].bytes.fill(128);
+                continue;
+            }
+            let (bw, bh) = self.shape.block(i);
+            let stride = self.shape.stride(i);
+            let left = s.crop[0] * bw / 16;
+            let top = s.crop[2] * bh / 16;
+            let to = f.planes[i].stride;
+            let w = to.min(stride);
+            let rows = f.planes[i].bytes.len() / to.max(1);
+            for y in 0..rows {
+                let at = (top + y) * stride + left;
+                f.planes[i].bytes[y * to..y * to + w].copy_from_slice(&p.planes[i][at..at + w]);
+            }
+        }
+        f.pts = p.pts;
+        f.duration = p.duration;
+        f.key = p.key;
+        f.kind = match p.kind {
+            SliceKind::I => PictureType::I,
+            SliceKind::P => PictureType::P,
+            SliceKind::B => PictureType::B,
+        };
+        if s.sar.is_valid() {
+            f.sar = s.sar;
+        }
+        f.color = info.color;
+        f
+    }
+}
+
+impl Decoder for H264Decoder {
+    fn decode(&mut self, packet: &Packet, out: &mut Vec<Frame>) -> Result<()> {
+        self.pts = packet.pts;
+        self.duration = packet.duration;
+        let b = &packet.bytes;
+        let units = if self.length_size > 0 { nal::split_lengths(b, self.length_size) } else { nal::split(b) };
+        let mut problem = Ok(());
+        for (s, e) in units {
+            let unit = &b[s..e];
+            let r = match unit[0] & 31 {
+                1 | 5 if unit.len() > 1 => self.slice(unit, packet.key, out),
+                7 | 8 => {
+                    self.end_picture(out);
+                    self.read_set(unit)
+                }
+                6 => {
+                    if let Some(build) = x264_build(unit) {
+                        self.old_flags = build < 151;
+                    }
+                    Ok(())
+                }
+                _ => Ok(()),
+            };
+            if r.is_err() && problem.is_ok() {
+                problem = r;
+            }
+        }
+        self.end_picture(out);
+        problem
+    }
+
+    fn flush(&mut self, out: &mut Vec<Frame>) -> Result<()> {
+        self.end_picture(out);
+        self.show_all(out);
+        for p in &mut self.pool {
+            p.mark = 0;
+        }
+        self.started = false;
+        Ok(())
+    }
+}

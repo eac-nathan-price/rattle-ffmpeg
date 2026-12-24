@@ -263,7 +263,8 @@ pub struct Sps {
     pub lossless_bypass: bool,
     pub has_matrix: bool,
     pub scaling4: [[u8; 16]; 6],
-    pub scaling8: [[u8; 64]; 2],
+    /// For intra and inter luma, then the same for each chroma plane.
+    pub scaling8: [[u8; 64]; 6],
     pub log2_frame_num: u32,
     pub poc_type: u32,
     pub log2_poc_lsb: u32,
@@ -331,11 +332,11 @@ fn read_list(r: &mut BitReader, list: &mut [u8]) -> bool {
 /// Reads the scaling lists. A list that's absent takes the one before it, or `back4` and `back8`.
 pub fn read_matrices(
     r: &mut BitReader,
-    with8: bool,
+    count8: usize,
     back4: [[u8; 16]; 2],
     back8: [[u8; 64]; 2],
     m4: &mut [[u8; 16]; 6],
-    m8: &mut [[u8; 64]; 2],
+    m8: &mut [[u8; 64]; 6],
 ) {
     for i in 0..6 {
         if r.flag() {
@@ -345,12 +346,12 @@ pub fn read_matrices(
             m4[i] = if i % 3 == 0 { back4[i / 3] } else { m4[i - 1] };
         }
     }
-    for i in 0..2 {
-        if with8 && r.flag() {
+    for i in 0..6 {
+        if i < count8 && r.flag() {
             let mut l = [0u8; 64];
-            m8[i] = if read_list(r, &mut l) { l } else { DEFAULT8[i] };
+            m8[i] = if read_list(r, &mut l) { l } else { DEFAULT8[i % 2] };
         } else {
-            m8[i] = back8[i];
+            m8[i] = if i < 2 { back8[i] } else { m8[i - 2] };
         }
     }
 }
@@ -377,7 +378,7 @@ pub fn read_sps(unit: &[u8]) -> Option<Sps> {
         lossless_bypass: false,
         has_matrix: false,
         scaling4: [FLAT4; 6],
-        scaling8: [FLAT8; 2],
+        scaling8: [FLAT8; 6],
         log2_frame_num: 4,
         poc_type: 0,
         log2_poc_lsb: 4,
@@ -420,7 +421,7 @@ pub fn read_sps(unit: &[u8]) -> Option<Sps> {
             s.lossless_bypass = r.flag();
             s.has_matrix = r.flag();
             if s.has_matrix {
-                read_matrices(&mut r, true, DEFAULT4, DEFAULT8, &mut s.scaling4, &mut s.scaling8);
+                read_matrices(&mut r, if s.chroma_format == 3 { 6 } else { 2 }, DEFAULT4, DEFAULT8, &mut s.scaling4, &mut s.scaling8);
             }
         }
         _ => {}
@@ -617,11 +618,12 @@ pub fn apply(s: &Sps, info: &mut avutil::stream::StreamInfo) {
     info.width = s.mb_width * 16 - s.crop[0] - s.crop[1];
     info.height = s.mb_height * 16 - s.crop[2] - s.crop[3];
     info.pix_fmt = match s.chroma_format {
-        0 => PixFmt::Gray8,
-        1 if s.full_range => PixFmt::Yuvj420p,
-        1 => PixFmt::Yuv420p,
+        // FFmpeg shows gray pictures with flat chroma.
+        0 | 1 if s.full_range => PixFmt::Yuvj420p,
+        0 | 1 => PixFmt::Yuv420p,
         2 if s.full_range => PixFmt::Yuvj422p,
         2 => PixFmt::Yuv422p,
+        _ if s.matrix == 0 => PixFmt::Gbrp,
         _ if s.full_range => PixFmt::Yuvj444p,
         _ => PixFmt::Yuv444p,
     };

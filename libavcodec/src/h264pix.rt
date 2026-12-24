@@ -1,0 +1,773 @@
+//! The parts of H.264 that work on samples: transforms, prediction and the loop filter.
+
+use crate::h264tab::{ALPHA, BETA, TC0};
+
+#[inline]
+pub fn clip(v: i32) -> u8 {
+    if v < 0 {
+        0
+    } else if v > 255 {
+        255
+    } else {
+        v as u8
+    }
+}
+
+/// Adds a 4x4 block of coefficients to a picture.
+pub fn add4(d: &mut [u8], at: usize, stride: usize, c: &mut [i32]) {
+    let c = &mut c[..16];
+    for i in 0..4 {
+        let (a, b, e, f) = (c[4 * i], c[4 * i + 1], c[4 * i + 2], c[4 * i + 3]);
+        let z0 = a + e;
+        let z1 = a - e;
+        let z2 = (b >> 1) - f;
+        let z3 = b + (f >> 1);
+        c[4 * i] = z0 + z3;
+        c[4 * i + 1] = z1 + z2;
+        c[4 * i + 2] = z1 - z2;
+        c[4 * i + 3] = z0 - z3;
+    }
+    for i in 0..4 {
+        let (a, b, e, f) = (c[i], c[4 + i], c[8 + i], c[12 + i]);
+        let z0 = a + e + 32;
+        let z1 = a - e + 32;
+        let z2 = (b >> 1) - f;
+        let z3 = b + (f >> 1);
+        let v = [(z0 + z3) >> 6, (z1 + z2) >> 6, (z1 - z2) >> 6, (z0 - z3) >> 6];
+        for y in 0..4 {
+            let p = &mut d[at + y * stride + i];
+            *p = clip(*p as i32 + v[y]);
+        }
+    }
+    c.fill(0);
+}
+
+/// Adds a 4x4 block that has only its first coefficient.
+pub fn add4_flat(d: &mut [u8], at: usize, stride: usize, c: &mut [i32]) {
+    let v = (c[0] + 32) >> 6;
+    c[0] = 0;
+    for y in 0..4 {
+        for p in &mut d[at + y * stride..at + y * stride + 4] {
+            *p = clip(*p as i32 + v);
+        }
+    }
+}
+
+#[inline]
+fn eight(s: [i32; 8]) -> [i32; 8] {
+    let a0 = s[0] + s[4];
+    let a2 = s[0] - s[4];
+    let a4 = (s[2] >> 1) - s[6];
+    let a6 = (s[6] >> 1) + s[2];
+    let b0 = a0 + a6;
+    let b2 = a2 + a4;
+    let b4 = a2 - a4;
+    let b6 = a0 - a6;
+    let a1 = -s[3] + s[5] - s[7] - (s[7] >> 1);
+    let a3 = s[1] + s[7] - s[3] - (s[3] >> 1);
+    let a5 = -s[1] + s[7] + s[5] + (s[5] >> 1);
+    let a7 = s[3] + s[5] + s[1] + (s[1] >> 1);
+    let b1 = (a7 >> 2) + a1;
+    let b3 = a3 + (a5 >> 2);
+    let b5 = (a3 >> 2) - a5;
+    let b7 = a7 - (a1 >> 2);
+    [b0 + b7, b2 + b5, b4 + b3, b6 + b1, b6 - b1, b4 - b3, b2 - b5, b0 - b7]
+}
+
+/// Adds an 8x8 block of coefficients to a picture.
+pub fn add8(d: &mut [u8], at: usize, stride: usize, c: &mut [i32]) {
+    let c = &mut c[..64];
+    for i in 0..8 {
+        let r = &mut c[8 * i..8 * i + 8];
+        let o = eight([r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]]);
+        r.copy_from_slice(&o);
+    }
+    for i in 0..8 {
+        let o = eight([c[i] + 32, c[8 + i], c[16 + i], c[24 + i], c[32 + i], c[40 + i], c[48 + i], c[56 + i]]);
+        for y in 0..8 {
+            let p = &mut d[at + y * stride + i];
+            *p = clip(*p as i32 + (o[y] >> 6));
+        }
+    }
+    c.fill(0);
+}
+
+/// Adds samples as they are, for blocks that weren't transformed. `way` is 1 if each adds to the one above it,
+/// 2 if to the one on its left, and otherwise 0.
+pub fn add_plain(d: &mut [u8], at: usize, stride: usize, c: &mut [i32], n: usize, way: u32) {
+    if way == 1 {
+        for i in n..n * n {
+            c[i] = c[i].wrapping_add(c[i - n]);
+        }
+    } else if way == 2 {
+        for i in 0..n * n {
+            if i % n != 0 {
+                c[i] = c[i].wrapping_add(c[i - 1]);
+            }
+        }
+    }
+    for y in 0..n {
+        for x in 0..n {
+            let p = &mut d[at + y * stride + x];
+            *p = clip((*p as i32).wrapping_add(c[y * n + x]));
+        }
+    }
+    c[..n * n].fill(0);
+}
+
+/// The transform of a 16x16 block's DC levels. `scale` is the first coefficient's.
+pub fn luma_dc(c: &mut [i32; 16], scale: i32) {
+    for i in 0..4 {
+        let (a, b, e, f) = (c[4 * i], c[4 * i + 1], c[4 * i + 2], c[4 * i + 3]);
+        let (p, q, r, s) = (a + b, a - b, e + f, e - f);
+        c[4 * i] = p + r;
+        c[4 * i + 1] = p - r;
+        c[4 * i + 2] = q - s;
+        c[4 * i + 3] = q + s;
+    }
+    for i in 0..4 {
+        let (a, b, e, f) = (c[i], c[4 + i], c[8 + i], c[12 + i]);
+        let (p, q, r, s) = (a + b, a - b, e + f, e - f);
+        for (k, v) in [p + r, p - r, q - s, q + s].iter().enumerate() {
+            c[4 * k + i] = v.wrapping_mul(scale).wrapping_add(32) >> 6;
+        }
+    }
+}
+
+/// The transform of the DC levels of 4:2:0 chroma.
+pub fn chroma_dc(c: &mut [i32; 8], scale: i32) {
+    let (a, b, e, f) = (c[0], c[1], c[2], c[3]);
+    let v = [a + b + e + f, a - b + e - f, a + b - e - f, a - b - e + f];
+    for i in 0..4 {
+        c[i] = v[i].wrapping_mul(scale) >> 5;
+    }
+}
+
+/// The transform of the DC levels of 4:2:2 chroma, which are two wide and four high.
+pub fn chroma_dc422(c: &mut [i32; 8], scale: i32) {
+    let mut t = [0i32; 8];
+    for y in 0..4 {
+        t[2 * y] = c[2 * y] + c[2 * y + 1];
+        t[2 * y + 1] = c[2 * y] - c[2 * y + 1];
+    }
+    for x in 0..2 {
+        let (a, b, e, f) = (t[x], t[2 + x], t[4 + x], t[6 + x]);
+        let v = [a + b + e + f, a + b - e - f, a - b - e + f, a - b + e - f];
+        for y in 0..4 {
+            c[2 * y + x] = v[y].wrapping_mul(scale).wrapping_add(32) >> 6;
+        }
+    }
+}
+
+/// Predicts a 4x4 block. `e` has the samples around it: 0 to 3 are on the left from the bottom up, 4 is the corner,
+/// and 5 to 12 are above.
+pub fn predict4(d: &mut [u8], at: usize, stride: usize, mode: u32, e: &[i32; 13], has_left: bool, has_top: bool) {
+    let mut o = [[0i32; 4]; 4];
+    let three = |i: usize| (e[i - 1] + 2 * e[i] + e[i + 1] + 2) >> 2;
+    let two = |i: usize| (e[i] + e[i + 1] + 1) >> 1;
+    match mode {
+        0 => {
+            for y in 0..4 {
+                for x in 0..4 {
+                    o[y][x] = e[5 + x];
+                }
+            }
+        }
+        1 => {
+            for y in 0..4 {
+                o[y] = [e[3 - y]; 4];
+            }
+        }
+        2 => {
+            let left = e[0] + e[1] + e[2] + e[3];
+            let top = e[5] + e[6] + e[7] + e[8];
+            let v = match (has_left, has_top) {
+                (true, true) => (left + top + 4) >> 3,
+                (true, false) => (left + 2) >> 2,
+                (false, true) => (top + 2) >> 2,
+                _ => 128,
+            };
+            o = [[v; 4]; 4];
+        }
+        3 => {
+            for y in 0..4 {
+                for x in 0..4 {
+                    o[y][x] = if x + y == 6 { (e[11] + 3 * e[12] + 2) >> 2 } else { three(6 + x + y) };
+                }
+            }
+        }
+        4 => {
+            for y in 0..4 {
+                for x in 0..4 {
+                    o[y][x] = three(4 + x - y);
+                }
+            }
+        }
+        5 => {
+            for y in 0..4 {
+                for x in 0..4 {
+                    let z = 2 * x as i32 - y as i32;
+                    o[y][x] = if z >= 0 {
+                        let i = 4 + x - (y >> 1);
+                        if z & 1 == 0 {
+                            two(i)
+                        } else {
+                            three(i)
+                        }
+                    } else if z == -1 {
+                        three(4)
+                    } else {
+                        three(5 - y)
+                    };
+                }
+            }
+        }
+        6 => {
+            for y in 0..4 {
+                for x in 0..4 {
+                    let z = 2 * y as i32 - x as i32;
+                    o[y][x] = if z >= 0 {
+                        let i = 4 - y + (x >> 1);
+                        if z & 1 == 0 {
+                            two(i - 1)
+                        } else {
+                            three(i)
+                        }
+                    } else if z == -1 {
+                        three(4)
+                    } else {
+                        three(3 + x)
+                    };
+                }
+            }
+        }
+        7 => {
+            for y in 0..4 {
+                for x in 0..4 {
+                    let i = 5 + x + (y >> 1);
+                    o[y][x] = if y & 1 == 0 { two(i) } else { three(i + 1) };
+                }
+            }
+        }
+        _ => {
+            for y in 0..4 {
+                for x in 0..4 {
+                    let z = x + 2 * y;
+                    // From here the left column is counted from the top down.
+                    let l = |i: usize| e[3 - i];
+                    o[y][x] = if z > 5 {
+                        l(3)
+                    } else if z == 5 {
+                        (l(2) + 3 * l(3) + 2) >> 2
+                    } else {
+                        let i = y + (x >> 1);
+                        if z & 1 == 0 {
+                            (l(i) + l(i + 1) + 1) >> 1
+                        } else {
+                            (l(i) + 2 * l(i + 1) + l(i + 2) + 2) >> 2
+                        }
+                    };
+                }
+            }
+        }
+    }
+    for y in 0..4 {
+        for x in 0..4 {
+            d[at + y * stride + x] = o[y][x] as u8;
+        }
+    }
+}
+
+/// Smooths the samples around an 8x8 block. In `e`, 0 to 7 are on the left from the bottom up, 8 is the corner, and 9 to
+/// 24 are above.
+pub fn smooth8(e: &mut [i32; 25], has_left: bool, has_top: bool, has_corner: bool) {
+    let s = *e;
+    if has_top {
+        e[9] = if has_corner { (s[8] + 2 * s[9] + s[10] + 2) >> 2 } else { (3 * s[9] + s[10] + 2) >> 2 };
+        for i in 10..24 {
+            e[i] = (s[i - 1] + 2 * s[i] + s[i + 1] + 2) >> 2;
+        }
+        e[24] = (s[23] + 3 * s[24] + 2) >> 2;
+    }
+    if has_corner {
+        e[8] = match (has_left, has_top) {
+            (true, true) => (s[7] + 2 * s[8] + s[9] + 2) >> 2,
+            (true, false) => (s[7] + 3 * s[8] + 2) >> 2,
+            (false, true) => (3 * s[8] + s[9] + 2) >> 2,
+            _ => s[8],
+        };
+    }
+    if has_left {
+        e[7] = if has_corner { (s[8] + 2 * s[7] + s[6] + 2) >> 2 } else { (3 * s[7] + s[6] + 2) >> 2 };
+        for i in 1..7 {
+            e[i] = (s[i - 1] + 2 * s[i] + s[i + 1] + 2) >> 2;
+        }
+        e[0] = (3 * s[0] + s[1] + 2) >> 2;
+    }
+}
+
+/// Predicts an 8x8 block from samples that `smooth8` prepared.
+pub fn predict8(d: &mut [u8], at: usize, stride: usize, mode: u32, e: &[i32; 25], has_left: bool, has_top: bool) {
+    let mut o = [[0i32; 8]; 8];
+    let three = |i: usize| (e[i - 1] + 2 * e[i] + e[i + 1] + 2) >> 2;
+    let two = |i: usize| (e[i] + e[i + 1] + 1) >> 1;
+    match mode {
+        0 => {
+            for y in 0..8 {
+                for x in 0..8 {
+                    o[y][x] = e[9 + x];
+                }
+            }
+        }
+        1 => {
+            for y in 0..8 {
+                o[y] = [e[7 - y]; 8];
+            }
+        }
+        2 => {
+            let mut left = 0;
+            let mut top = 0;
+            for i in 0..8 {
+                left += e[i];
+                top += e[9 + i];
+            }
+            let v = match (has_left, has_top) {
+                (true, true) => (left + top + 8) >> 4,
+                (true, false) => (left + 4) >> 3,
+                (false, true) => (top + 4) >> 3,
+                _ => 128,
+            };
+            o = [[v; 8]; 8];
+        }
+        3 => {
+            for y in 0..8 {
+                for x in 0..8 {
+                    o[y][x] = if x + y == 14 { (e[23] + 3 * e[24] + 2) >> 2 } else { three(10 + x + y) };
+                }
+            }
+        }
+        4 => {
+            for y in 0..8 {
+                for x in 0..8 {
+                    o[y][x] = three(8 + x - y);
+                }
+            }
+        }
+        5 => {
+            for y in 0..8 {
+                for x in 0..8 {
+                    let z = 2 * x as i32 - y as i32;
+                    o[y][x] = if z >= 0 {
+                        let i = 8 + x - (y >> 1);
+                        if z & 1 == 0 {
+                            two(i)
+                        } else {
+                            three(i)
+                        }
+                    } else if z == -1 {
+                        three(8)
+                    } else {
+                        three(9 + 2 * x - y)
+                    };
+                }
+            }
+        }
+        6 => {
+            for y in 0..8 {
+                for x in 0..8 {
+                    let z = 2 * y as i32 - x as i32;
+                    o[y][x] = if z >= 0 {
+                        let i = 8 - y + (x >> 1);
+                        if z & 1 == 0 {
+                            two(i - 1)
+                        } else {
+                            three(i)
+                        }
+                    } else if z == -1 {
+                        three(8)
+                    } else {
+                        three(7 + x - 2 * y)
+                    };
+                }
+            }
+        }
+        7 => {
+            for y in 0..8 {
+                for x in 0..8 {
+                    let i = 9 + x + (y >> 1);
+                    o[y][x] = if y & 1 == 0 { two(i) } else { three(i + 1) };
+                }
+            }
+        }
+        _ => {
+            for y in 0..8 {
+                for x in 0..8 {
+                    let z = x + 2 * y;
+                    let l = |i: usize| e[7 - i];
+                    o[y][x] = if z > 13 {
+                        l(7)
+                    } else if z == 13 {
+                        (l(6) + 3 * l(7) + 2) >> 2
+                    } else {
+                        let i = y + (x >> 1);
+                        if z & 1 == 0 {
+                            (l(i) + l(i + 1) + 1) >> 1
+                        } else {
+                            (l(i) + 2 * l(i + 1) + l(i + 2) + 2) >> 2
+                        }
+                    };
+                }
+            }
+        }
+    }
+    for y in 0..8 {
+        for x in 0..8 {
+            d[at + y * stride + x] = o[y][x] as u8;
+        }
+    }
+}
+
+/// The slope part of plane prediction for a block of `w` by `h`.
+fn plane(d: &mut [u8], at: usize, stride: usize, w: usize, h: usize) {
+    let up = at - stride;
+    let p = |i: usize| d[i] as i32;
+    let mut a = 0;
+    let mut b = 0;
+    for i in 1..w / 2 + 1 {
+        let far = if i == w / 2 { up - 1 } else { up + w / 2 - 1 - i };
+        a += i as i32 * (p(up + w / 2 - 1 + i) - p(far));
+    }
+    for i in 1..h / 2 + 1 {
+        let far = if i == h / 2 { up - 1 } else { at + (h / 2 - 1 - i) * stride - 1 };
+        b += i as i32 * (p(at + (h / 2 - 1 + i) * stride - 1) - p(far));
+    }
+    let slope = |n: usize, v: i32| if n == 16 { (5 * v + 32) >> 6 } else { (34 * v + 32) >> 6 };
+    let a = slope(w, a);
+    let b = slope(h, b);
+    let base = 16 * (p(at + (h - 1) * stride - 1) + p(up + w - 1)) + 16;
+    for y in 0..h {
+        for x in 0..w {
+            let v = base + a * (x as i32 - (w as i32 / 2 - 1)) + b * (y as i32 - (h as i32 / 2 - 1));
+            d[at + y * stride + x] = clip(v >> 5);
+        }
+    }
+}
+
+/// Predicts 16x16 samples. Modes are vertical, horizontal, DC and plane.
+pub fn predict16(d: &mut [u8], at: usize, stride: usize, mode: u32, has_left: bool, has_top: bool) {
+    match mode {
+        0 => {
+            for y in 0..16 {
+                d.copy_within(at - stride..at - stride + 16, at + y * stride);
+            }
+        }
+        1 => {
+            for y in 0..16 {
+                let v = d[at + y * stride - 1];
+                d[at + y * stride..at + y * stride + 16].fill(v);
+            }
+        }
+        2 => {
+            let mut left = 0;
+            let mut top = 0;
+            for i in 0..16 {
+                if has_left {
+                    left += d[at + i * stride - 1] as u32;
+                }
+                if has_top {
+                    top += d[at - stride + i] as u32;
+                }
+            }
+            let v = match (has_left, has_top) {
+                (true, true) => (left + top + 16) >> 5,
+                (true, false) => (left + 8) >> 4,
+                (false, true) => (top + 8) >> 4,
+                _ => 128,
+            } as u8;
+            for y in 0..16 {
+                d[at + y * stride..at + y * stride + 16].fill(v);
+            }
+        }
+        _ => plane(d, at, stride, 16, 16),
+    }
+}
+
+/// Predicts chroma that is 8 wide and `h` high. Modes are DC, horizontal, vertical and plane.
+pub fn predict_chroma(d: &mut [u8], at: usize, stride: usize, h: usize, mode: u32, has_left: bool, has_top: bool) {
+    match mode {
+        0 => {
+            for by in 0..h / 4 {
+                for bx in 0..2 {
+                    let mut left = 0;
+                    let mut top = 0;
+                    for i in 0..4 {
+                        if has_left {
+                            left += d[at + (4 * by + i) * stride - 1] as u32;
+                        }
+                        if has_top {
+                            top += d[at - stride + 4 * bx + i] as u32;
+                        }
+                    }
+                    let both = (bx == 0) == (by == 0);
+                    let v = if both && has_left && has_top {
+                        (left + top + 4) >> 3
+                    } else if has_top && (!has_left || bx > 0 && by == 0) {
+                        (top + 2) >> 2
+                    } else if has_left {
+                        (left + 2) >> 2
+                    } else {
+                        128
+                    } as u8;
+                    for y in 0..4 {
+                        let row = at + (4 * by + y) * stride + 4 * bx;
+                        d[row..row + 4].fill(v);
+                    }
+                }
+            }
+        }
+        1 => {
+            for y in 0..h {
+                let v = d[at + y * stride - 1];
+                d[at + y * stride..at + y * stride + 8].fill(v);
+            }
+        }
+        2 => {
+            for y in 0..h {
+                d.copy_within(at - stride..at - stride + 8, at + y * stride);
+            }
+        }
+        _ => plane(d, at, stride, 8, h),
+    }
+}
+
+/// A plane to predict from.
+pub struct Source<'a> {
+    pub bytes: &'a [u8],
+    pub stride: usize,
+    pub w: usize,
+    pub h: usize,
+}
+
+const ROW: usize = 24;
+
+/// Copies a block, with samples beyond the edges taken from the edges.
+fn fetch(s: &Source, x: i32, y: i32, w: usize, h: usize, o: &mut [u8; ROW * ROW]) {
+    if x >= 0 && y >= 0 && x as usize + w <= s.w && y as usize + h <= s.h {
+        let mut at = y as usize * s.stride + x as usize;
+        for row in o.chunks_exact_mut(ROW).take(h) {
+            row[..w].copy_from_slice(&s.bytes[at..at + w]);
+            at += s.stride;
+        }
+        return;
+    }
+    let right = s.w as i32 - 1;
+    let bottom = s.h as i32 - 1;
+    for j in 0..h {
+        let row = (y + j as i32).clamp(0, bottom) as usize * s.stride;
+        for i in 0..w {
+            o[j * ROW + i] = s.bytes[row + (x + i as i32).clamp(0, right) as usize];
+        }
+    }
+}
+
+#[inline]
+fn tap(a: i32, b: i32, c: i32, d: i32, e: i32, f: i32) -> i32 {
+    a - 5 * b + 20 * c + 20 * d - 5 * e + f
+}
+
+/// Predicts luma at a quarter sample position. The result goes into rows of 16.
+pub fn luma(s: &Source, x: i32, y: i32, w: usize, h: usize, o: &mut [u8; 256]) {
+    let (fx, fy) = (x & 3, y & 3);
+    let mut t = [0u8; ROW * ROW];
+    if fx == 0 && fy == 0 {
+        fetch(s, x >> 2, y >> 2, w, h, &mut t);
+        for j in 0..h {
+            o[16 * j..16 * j + w].copy_from_slice(&t[ROW * j..ROW * j + w]);
+        }
+        return;
+    }
+    fetch(s, (x >> 2) - 2, (y >> 2) - 2, w + 5, h + 5, &mut t);
+    // The three kinds of half samples, as far as this position needs them.
+    let mut across = [0u8; 256];
+    let mut down = [0u8; 256];
+    let needs_across = fy != 2 && fx != 0;
+    let needs_down = fx != 2 && fy != 0;
+    if needs_across {
+        // Rows below the middle use the next row's.
+        let row = 2 + if fy == 3 { 1 } else { 0 };
+        for j in 0..h {
+            let r = &t[ROW * (row + j)..ROW * (row + j) + w + 5];
+            let d = &mut across[16 * j..16 * j + w];
+            for i in 0..w {
+                let v = tap(r[i] as i32, r[i + 1] as i32, r[i + 2] as i32, r[i + 3] as i32, r[i + 4] as i32, r[i + 5] as i32);
+                d[i] = clip((v + 16) >> 5);
+            }
+        }
+    }
+    if needs_down {
+        let col = 2 + if fx == 3 { 1 } else { 0 };
+        for j in 0..h {
+            let r = &t[ROW * j + col..ROW * (j + 5) + col + w];
+            let d = &mut down[16 * j..16 * j + w];
+            for i in 0..w {
+                let v = tap(
+                    r[i] as i32,
+                    r[ROW + i] as i32,
+                    r[2 * ROW + i] as i32,
+                    r[3 * ROW + i] as i32,
+                    r[4 * ROW + i] as i32,
+                    r[5 * ROW + i] as i32,
+                );
+                d[i] = clip((v + 16) >> 5);
+            }
+        }
+    }
+    if fx == 2 && fy != 0 || fy == 2 && fx != 0 {
+        let mut mid = [0i32; 16 * 21];
+        for j in 0..h + 5 {
+            let r = &t[ROW * j..ROW * j + w + 5];
+            let d = &mut mid[16 * j..16 * j + w];
+            for i in 0..w {
+                d[i] = tap(r[i] as i32, r[i + 1] as i32, r[i + 2] as i32, r[i + 3] as i32, r[i + 4] as i32, r[i + 5] as i32);
+            }
+        }
+        for j in 0..h {
+            let r = &mid[16 * j..16 * j + 80 + w];
+            let d = &mut o[16 * j..16 * j + w];
+            for i in 0..w {
+                let v = tap(r[i], r[16 + i], r[32 + i], r[48 + i], r[64 + i], r[80 + i]);
+                d[i] = clip((v + 512) >> 10);
+            }
+        }
+        if fx == 2 && fy == 2 {
+            return;
+        }
+        let other = if fx == 2 { &across } else { &down };
+        for j in 0..h {
+            for i in 16 * j..16 * j + w {
+                o[i] = ((o[i] as u32 + other[i] as u32 + 1) >> 1) as u8;
+            }
+        }
+        return;
+    }
+    if fx != 0 && fy != 0 {
+        for j in 0..h {
+            for i in 16 * j..16 * j + w {
+                o[i] = ((across[i] as u32 + down[i] as u32 + 1) >> 1) as u8;
+            }
+        }
+        return;
+    }
+    let half = if fy == 0 { &across } else { &down };
+    if fx == 2 || fy == 2 {
+        for j in 0..h {
+            o[16 * j..16 * j + w].copy_from_slice(&half[16 * j..16 * j + w]);
+        }
+        return;
+    }
+    let whole = ROW * (2 + if fy == 3 { 1 } else { 0 }) + 2 + if fx == 3 { 1 } else { 0 };
+    for j in 0..h {
+        for i in 0..w {
+            o[16 * j + i] = ((half[16 * j + i] as u32 + t[whole + ROW * j + i] as u32 + 1) >> 1) as u8;
+        }
+    }
+}
+
+/// Predicts chroma at an eighth sample position.
+pub fn chroma(s: &Source, x: i32, y: i32, w: usize, h: usize, o: &mut [u8; 256]) {
+    let mut t = [0u8; ROW * ROW];
+    fetch(s, x >> 3, y >> 3, w + 1, h + 1, &mut t);
+    let (fx, fy) = ((x & 7) as u32, (y & 7) as u32);
+    let (a, b, c, d) = ((8 - fx) * (8 - fy), fx * (8 - fy), (8 - fx) * fy, fx * fy);
+    for j in 0..h {
+        let r = &t[ROW * j..ROW * (j + 1) + w + 1];
+        let q = &mut o[16 * j..16 * j + w];
+        for i in 0..w {
+            let v = a * r[i] as u32 + b * r[i + 1] as u32 + c * r[ROW + i] as u32 + d * r[ROW + i + 1] as u32;
+            q[i] = ((v + 32) >> 6) as u8;
+        }
+    }
+}
+
+/// Filters across one edge of `n` samples. `across` leads over the edge and `along` follows it. `strength` holds one
+/// value for each fourth of the edge.
+pub fn filter_edge(
+    d: &mut [u8],
+    at: usize,
+    across: usize,
+    along: usize,
+    n: usize,
+    strength: &[u8; 4],
+    index_a: i32,
+    index_b: i32,
+    is_chroma: bool,
+) {
+    let a = index_a.clamp(0, 51) as usize;
+    let alpha = ALPHA[a] as i32;
+    let beta = BETA[index_b.clamp(0, 51) as usize] as i32;
+    if alpha == 0 || beta == 0 {
+        return;
+    }
+    let each = n / 4;
+    for i in 0..n {
+        let bs = strength[i / each] as usize;
+        if bs == 0 {
+            continue;
+        }
+        let q = at + i * along;
+        let p0 = d[q - across] as i32;
+        let p1 = d[q - 2 * across] as i32;
+        let q0 = d[q] as i32;
+        let q1 = d[q + across] as i32;
+        if (p0 - q0).abs() >= alpha || (p1 - p0).abs() >= beta || (q1 - q0).abs() >= beta {
+            continue;
+        }
+        if is_chroma {
+            if bs == 4 {
+                d[q - across] = ((2 * p1 + p0 + q1 + 2) >> 2) as u8;
+                d[q] = ((2 * q1 + q0 + p1 + 2) >> 2) as u8;
+            } else {
+                let tc = 1 + if a >= 17 { TC0[bs - 1][a - 17] as i32 } else { 0 };
+                let v = (((q0 - p0) * 4 + p1 - q1 + 4) >> 3).clamp(-tc, tc);
+                d[q - across] = clip(p0 + v);
+                d[q] = clip(q0 - v);
+            }
+            continue;
+        }
+        let p2 = d[q - 3 * across] as i32;
+        let q2 = d[q + 2 * across] as i32;
+        let near_p = (p2 - p0).abs() < beta;
+        let near_q = (q2 - q0).abs() < beta;
+        if bs == 4 {
+            let close = (p0 - q0).abs() < (alpha >> 2) + 2;
+            if near_p && close {
+                let p3 = d[q - 4 * across] as i32;
+                d[q - across] = ((p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3) as u8;
+                d[q - 2 * across] = ((p2 + p1 + p0 + q0 + 2) >> 2) as u8;
+                d[q - 3 * across] = ((2 * p3 + 3 * p2 + p1 + p0 + q0 + 4) >> 3) as u8;
+            } else {
+                d[q - across] = ((2 * p1 + p0 + q1 + 2) >> 2) as u8;
+            }
+            if near_q && close {
+                let q3 = d[q + 3 * across] as i32;
+                d[q] = ((p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + 4) >> 3) as u8;
+                d[q + across] = ((p0 + q0 + q1 + q2 + 2) >> 2) as u8;
+                d[q + 2 * across] = ((2 * q3 + 3 * q2 + q1 + q0 + p0 + 4) >> 3) as u8;
+            } else {
+                d[q] = ((2 * q1 + q0 + p1 + 2) >> 2) as u8;
+            }
+            continue;
+        }
+        let tc0 = if a >= 17 { TC0[bs - 1][a - 17] as i32 } else { 0 };
+        let tc = tc0 + near_p as i32 + near_q as i32;
+        if near_p && tc0 > 0 {
+            d[q - 2 * across] = (p1 + ((p2 + ((p0 + q0 + 1) >> 1) - 2 * p1) >> 1).clamp(-tc0, tc0)) as u8;
+        }
+        if near_q && tc0 > 0 {
+            d[q + across] = (q1 + ((q2 + ((p0 + q0 + 1) >> 1) - 2 * q1) >> 1).clamp(-tc0, tc0)) as u8;
+        }
+        let v = (((q0 - p0) * 4 + p1 - q1 + 4) >> 3).clamp(-tc, tc);
+        d[q - across] = clip(p0 + v);
+        d[q] = clip(q0 - v);
+    }
+}

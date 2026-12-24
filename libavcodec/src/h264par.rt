@@ -1,0 +1,410 @@
+//! H.264's picture parameter sets, slice headers and the order of reference pictures.
+
+use crate::nal::{self, Sps, DEFAULT4, DEFAULT8, FLAT4, FLAT8};
+use avutil::bits::BitReader;
+use avutil::error::{err, Result};
+
+#[derive(Clone)]
+pub struct Pps {
+    pub sps: usize,
+    pub cabac: bool,
+    pub order_present: bool,
+    pub counts: [usize; 2],
+    pub weighted: bool,
+    pub bi_weighted: u32,
+    pub qp: i32,
+    pub chroma_offset: [i32; 2],
+    pub deblock_control: bool,
+    pub constrained_intra: bool,
+    pub redundant: bool,
+    pub transform8: bool,
+    pub scaling4: [[u8; 16]; 6],
+    pub scaling8: [[u8; 64]; 6],
+}
+
+/// The number of a picture parameter set, and what it says.
+pub fn read_pps(unit: &[u8], sets: &[Option<Sps>]) -> Result<(usize, Pps)> {
+    if unit.len() < 2 {
+        return err("a picture parameter set is too short");
+    }
+    let b = nal::unescape(&unit[1..]);
+    let mut last = b.len() * 8;
+    while last > 0 && b[(last - 1) / 8] >> (7 - (last - 1) % 8) & 1 == 0 {
+        last -= 1;
+    }
+    let mut r = BitReader::new(&b);
+    let id = r.ue() as usize;
+    let sps = r.ue() as usize;
+    if id > 255 || sps > 31 {
+        return err("a picture parameter set has a bad number");
+    }
+    let mut p = Pps {
+        sps,
+        cabac: r.flag(),
+        order_present: r.flag(),
+        counts: [1, 1],
+        weighted: false,
+        bi_weighted: 0,
+        qp: 26,
+        chroma_offset: [0, 0],
+        deblock_control: false,
+        constrained_intra: false,
+        redundant: false,
+        transform8: false,
+        scaling4: [FLAT4; 6],
+        scaling8: [FLAT8; 6],
+    };
+    if r.ue() > 0 {
+        return err("slice groups aren't supported");
+    }
+    p.counts = [r.ue() as usize + 1, r.ue() as usize + 1];
+    p.weighted = r.flag();
+    p.bi_weighted = r.get(2);
+    p.qp = r.se().clamp(-26, 25) + 26;
+    r.se();
+    let o = r.se().clamp(-12, 12);
+    p.chroma_offset = [o, o];
+    p.deblock_control = r.flag();
+    p.constrained_intra = r.flag();
+    p.redundant = r.flag();
+    if p.counts[0] > 32 || p.counts[1] > 32 || r.overread() {
+        return err("a picture parameter set is damaged");
+    }
+    let s = match &sets[sps] {
+        Some(s) => s,
+        None => return err("a picture parameter set belongs to no sequence"),
+    };
+    p.scaling4 = s.scaling4;
+    p.scaling8 = s.scaling8;
+    if r.pos + 1 < last {
+        p.transform8 = r.flag();
+        if r.flag() {
+            let (back4, back8) = if s.has_matrix {
+                ([s.scaling4[0], s.scaling4[3]], [s.scaling8[0], s.scaling8[1]])
+            } else {
+                (DEFAULT4, DEFAULT8)
+            };
+            let count = if !p.transform8 {
+                0
+            } else if s.chroma_format == 3 {
+                6
+            } else {
+                2
+            };
+            nal::read_matrices(&mut r, count, back4, back8, &mut p.scaling4, &mut p.scaling8);
+        }
+        p.chroma_offset[1] = r.se().clamp(-12, 12);
+    }
+    Ok((id, p))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SliceKind {
+    P,
+    B,
+    I,
+}
+
+/// How a prediction is scaled, for luma and both chroma planes.
+#[derive(Clone, Copy)]
+pub struct Weight {
+    pub scale: [i32; 3],
+    pub offset: [i32; 3],
+    /// Whether luma and chroma have weights of their own.
+    pub set: [bool; 2],
+}
+
+#[derive(Clone)]
+pub struct SliceHeader {
+    pub idr: bool,
+    pub ref_idc: u32,
+    pub first: usize,
+    pub kind: SliceKind,
+    pub pps: usize,
+    pub frame_num: i32,
+    pub idr_id: u32,
+    pub poc_lsb: i32,
+    pub poc_delta_bottom: i32,
+    pub poc_delta: [i32; 2],
+    pub spatial: bool,
+    pub counts: [usize; 2],
+    /// Changes to the lists: the command and its number.
+    pub changes: [Vec<(u32, u32)>; 2],
+    pub weight_shift: [u32; 2],
+    pub weights: [Vec<Weight>; 2],
+    pub no_output: bool,
+    pub long_term: bool,
+    pub adaptive: bool,
+    pub marks: Vec<(u32, u32, u32)>,
+    pub cabac_set: usize,
+    pub qp: i32,
+    /// 0 to filter edges, 1 not to, and 2 to leave out edges between slices.
+    pub filter_off: u32,
+    pub offset_a: i32,
+    pub offset_b: i32,
+    /// The bit after the header.
+    pub data: usize,
+}
+
+fn read_weights(r: &mut BitReader, h: &mut SliceHeader, chroma: bool) {
+    h.weight_shift[0] = r.ue().min(7);
+    if chroma {
+        h.weight_shift[1] = r.ue().min(7);
+    }
+    let lists = if h.kind == SliceKind::B { 2 } else { 1 };
+    for l in 0..lists {
+        for _ in 0..h.counts[l] {
+            let (sl, sc) = (1 << h.weight_shift[0], 1 << h.weight_shift[1]);
+            let mut w = Weight { scale: [sl, sc, sc], offset: [0; 3], set: [false; 2] };
+            if r.flag() {
+                w.set[0] = true;
+                w.scale[0] = r.se().clamp(-128, 127);
+                w.offset[0] = r.se().clamp(-128, 127);
+            }
+            if chroma && r.flag() {
+                w.set[1] = true;
+                for p in 1..3 {
+                    w.scale[p] = r.se().clamp(-128, 127);
+                    w.offset[p] = r.se().clamp(-128, 127);
+                }
+            }
+            h.weights[l].push(w);
+        }
+    }
+}
+
+/// Reads a slice's header. `head` is the unit's first byte, and `b` the rest without escapes.
+pub fn read_slice(head: u8, b: &[u8], sets: &[Option<Sps>], pics: &[Option<Pps>]) -> Result<SliceHeader> {
+    let mut r = BitReader::new(b);
+    let first = r.ue() as usize;
+    let kind = match r.ue() % 5 {
+        0 => SliceKind::P,
+        1 => SliceKind::B,
+        2 => SliceKind::I,
+        _ => return err("switching slices aren't supported"),
+    };
+    let pps = r.ue() as usize;
+    let p = match pics.get(pps) {
+        Some(Some(p)) => p,
+        _ => return err("a slice names a picture parameter set that isn't there"),
+    };
+    let s = match &sets[p.sps] {
+        Some(s) => s,
+        None => return err("a slice belongs to no sequence"),
+    };
+    let mut h = SliceHeader {
+        idr: head & 31 == 5,
+        ref_idc: (head >> 5 & 3) as u32,
+        first,
+        kind,
+        pps,
+        frame_num: 0,
+        idr_id: 0,
+        poc_lsb: 0,
+        poc_delta_bottom: 0,
+        poc_delta: [0; 2],
+        spatial: true,
+        counts: [0, 0],
+        changes: [Vec::new(), Vec::new()],
+        weight_shift: [0; 2],
+        weights: [Vec::new(), Vec::new()],
+        no_output: false,
+        long_term: false,
+        adaptive: false,
+        marks: Vec::new(),
+        cabac_set: 0,
+        qp: p.qp,
+        filter_off: 0,
+        offset_a: 0,
+        offset_b: 0,
+        data: 0,
+    };
+    if s.separate_planes {
+        return err("separately coded colour planes aren't supported");
+    }
+    h.frame_num = r.get(s.log2_frame_num) as i32;
+    if !s.frame_only && r.flag() {
+        return err("interlaced H.264 isn't supported");
+    }
+    if h.idr {
+        h.idr_id = r.ue();
+    }
+    if s.poc_type == 0 {
+        h.poc_lsb = r.get(s.log2_poc_lsb) as i32;
+        if p.order_present {
+            h.poc_delta_bottom = r.se();
+        }
+    } else if s.poc_type == 1 && !s.delta_pic_order_always_zero {
+        h.poc_delta[0] = r.se();
+        if p.order_present {
+            h.poc_delta[1] = r.se();
+        }
+    }
+    if p.redundant && r.ue() > 0 {
+        return err("a redundant slice is left out");
+    }
+    if kind == SliceKind::B {
+        h.spatial = r.flag();
+    }
+    if kind != SliceKind::I {
+        h.counts = p.counts;
+        if r.flag() {
+            h.counts[0] = r.ue().saturating_add(1) as usize;
+            if kind == SliceKind::B {
+                h.counts[1] = r.ue().saturating_add(1) as usize;
+            }
+        }
+        if kind == SliceKind::P {
+            h.counts[1] = 0;
+        }
+        if h.counts[0] > 32 || h.counts[1] > 32 {
+            return err("a slice has too many reference pictures");
+        }
+        for l in 0..if kind == SliceKind::B { 2 } else { 1 } {
+            if r.flag() {
+                loop {
+                    let c = r.ue();
+                    if c > 2 {
+                        break;
+                    }
+                    h.changes[l].push((c, r.ue()));
+                    if h.changes[l].len() > 66 {
+                        return err("a slice changes its reference list too often");
+                    }
+                }
+            }
+        }
+        if p.weighted && kind == SliceKind::P || p.bi_weighted == 1 && kind == SliceKind::B {
+            read_weights(&mut r, &mut h, s.chroma_format != 0);
+        }
+    }
+    if h.ref_idc != 0 {
+        if h.idr {
+            h.no_output = r.flag();
+            h.long_term = r.flag();
+        } else {
+            h.adaptive = r.flag();
+            while h.adaptive {
+                let c = r.ue();
+                if c == 0 || c > 6 || h.marks.len() > 66 {
+                    break;
+                }
+                let a = if c != 5 { r.ue() } else { 0 };
+                let b = if c == 3 { r.ue() } else { 0 };
+                h.marks.push((c, a, b));
+            }
+        }
+    }
+    if p.cabac && kind != SliceKind::I {
+        h.cabac_set = r.ue().min(2) as usize + 1;
+    }
+    h.qp = (p.qp + r.se().clamp(-52, 52)).clamp(0, 51);
+    if p.deblock_control {
+        h.filter_off = r.ue();
+        if h.filter_off != 1 {
+            h.offset_a = r.se().clamp(-6, 6) * 2;
+            h.offset_b = r.se().clamp(-6, 6) * 2;
+        }
+    }
+    if r.overread() {
+        return err("a slice's header is cut off");
+    }
+    h.data = r.pos;
+    Ok(h)
+}
+
+/// What the order of reference pictures depends on.
+#[derive(Clone, Copy)]
+pub struct RefInfo {
+    /// The picture's place in the pool.
+    pub at: usize,
+    pub poc: i32,
+    /// The frame number, less one turn if it's from before the counter started over.
+    pub num: i32,
+    /// The long-term number, or -1.
+    pub long: i32,
+}
+
+/// Makes the lists of reference pictures for a slice. Gaps are left as `usize::MAX`.
+pub fn make_lists(h: &SliceHeader, poc: i32, frame_num: i32, max_num: i32, all: &[RefInfo]) -> [Vec<usize>; 2] {
+    let mut short: Vec<RefInfo> = Vec::new();
+    let mut long: Vec<RefInfo> = Vec::new();
+    for r in all {
+        if r.long >= 0 {
+            long.push(*r);
+        } else {
+            short.push(*r);
+        }
+    }
+    long.sort_by_key(|r| r.long);
+    let mut lists: [Vec<usize>; 2] = [Vec::new(), Vec::new()];
+    if h.kind == SliceKind::I {
+        return lists;
+    }
+    if h.kind == SliceKind::P {
+        short.sort_by_key(|r| -(r.num as i64));
+        for r in short.iter().chain(long.iter()) {
+            lists[0].push(r.at);
+        }
+    } else {
+        let mut before: Vec<RefInfo> = Vec::new();
+        let mut after: Vec<RefInfo> = Vec::new();
+        for r in &short {
+            if r.poc < poc {
+                before.push(*r);
+            } else {
+                after.push(*r);
+            }
+        }
+        before.sort_by_key(|r| -(r.poc as i64));
+        after.sort_by_key(|r| r.poc);
+        for r in before.iter().chain(after.iter()).chain(long.iter()) {
+            lists[0].push(r.at);
+        }
+        for r in after.iter().chain(before.iter()).chain(long.iter()) {
+            lists[1].push(r.at);
+        }
+        if lists[1].len() > 1 && lists[0] == lists[1] {
+            lists[1].swap(0, 1);
+        }
+    }
+    for l in 0..2 {
+        lists[l].resize(h.counts[l], usize::MAX);
+        let mut pred = frame_num;
+        for (i, &(command, value)) in h.changes[l].iter().enumerate() {
+            if i >= h.counts[l] {
+                break;
+            }
+            let mut found = usize::MAX;
+            if command < 2 {
+                let d = (value as i64 + 1).rem_euclid(max_num as i64) as i32;
+                pred = (pred + if command == 0 { -d } else { d }).rem_euclid(max_num);
+                let wanted = if pred > frame_num { pred - max_num } else { pred };
+                for r in &short {
+                    if r.num == wanted {
+                        found = r.at;
+                    }
+                }
+            } else {
+                for r in &long {
+                    if r.long as i64 == value as i64 {
+                        found = r.at;
+                    }
+                }
+            }
+            // It goes in here, and its old place closes up.
+            let list = &mut lists[l];
+            list.insert(i, found);
+            let mut k = i + 1;
+            while k < list.len() {
+                if list[k] == found && found != usize::MAX {
+                    list.remove(k);
+                    break;
+                }
+                k += 1;
+            }
+            list.truncate(h.counts[l]);
+        }
+    }
+    lists
+}

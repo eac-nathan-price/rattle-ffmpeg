@@ -4,11 +4,18 @@
 
 pub mod aacconf;
 pub mod adpcm;
+pub mod cabac;
 pub mod codec;
 pub mod dct;
 pub mod deflate;
 pub mod flac;
 pub mod gif;
+pub mod h264dec;
+pub mod h264filter;
+pub mod h264mb;
+pub mod h264par;
+pub mod h264pix;
+pub mod h264tab;
 pub mod huffman;
 pub mod image;
 pub mod jpeg;

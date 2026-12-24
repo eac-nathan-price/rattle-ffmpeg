@@ -1,0 +1,126 @@
+//! H.264's loop filter, which smooths the edges of blocks once a picture is decoded.
+
+use crate::h264mb::{Mb, Picture, Shape, INTRA, WHOLE};
+use crate::h264pix::filter_edge;
+
+/// What a slice says about the filter.
+#[derive(Clone, Copy)]
+pub struct FilterRule {
+    pub off: u32,
+    pub offset_a: i32,
+    pub offset_b: i32,
+}
+
+#[inline]
+fn apart(a: [i16; 2], b: [i16; 2]) -> bool {
+    (a[0] as i32 - b[0] as i32).abs() >= 4 || (a[1] as i32 - b[1] as i32).abs() >= 4
+}
+
+/// Whether two 4x4 blocks move differently. Each is given by its macroblock and its place in it.
+fn moves_apart(pic: &Picture, a: usize, i: usize, b: usize, j: usize) -> bool {
+    let (qa, qb) = (a * 4 + (i >> 3) * 2 + (i >> 1 & 1), b * 4 + (j >> 3) * 2 + (j >> 1 & 1));
+    let (a0, a1) = (pic.ids[0][qa], pic.ids[1][qa]);
+    let (b0, b1) = (pic.ids[0][qb], pic.ids[1][qb]);
+    let (ma, mb) = (a * 16 + i, b * 16 + j);
+    let mv = &pic.mv;
+    let straight = |_: ()| apart(mv[0][ma], mv[0][mb]) || apart(mv[1][ma], mv[1][mb]);
+    let crossed = |_: ()| apart(mv[0][ma], mv[1][mb]) || apart(mv[1][ma], mv[0][mb]);
+    if a0 == b0 && a1 == b1 {
+        if a0 == a1 {
+            straight(()) && crossed(())
+        } else {
+            straight(())
+        }
+    } else if a0 == b1 && a1 == b0 {
+        crossed(())
+    } else {
+        true
+    }
+}
+
+/// Filters all the edges of a picture.
+pub fn filter_picture(pic: &mut Picture, grid: &[Mb], rules: &[FilterRule], shape: Shape) {
+    let w = shape.mb_width;
+    for at in 0..w * shape.mb_height {
+        let q = &grid[at];
+        if q.slice < 0 {
+            continue;
+        }
+        let rule = rules[q.slice as usize];
+        if rule.off == 1 {
+            continue;
+        }
+        let (x, y) = (at % w, at / w);
+        for way in 0..2 {
+            let there = if way == 0 { x > 0 } else { y > 0 };
+            for edge in 0..4 {
+                let mut other = at;
+                if edge == 0 {
+                    if !there {
+                        continue;
+                    }
+                    other = if way == 0 { at - 1 } else { at - w };
+                    let s = grid[other].slice;
+                    if s < 0 || rule.off == 2 && s != q.slice {
+                        continue;
+                    }
+                }
+                let p = &grid[other];
+                let odd = edge & 1 == 1;
+                let luma = !(odd && q.transform8);
+                let chroma = match (shape.chroma, way) {
+                    (0, _) | (3, _) => false,
+                    (2, 1) => true,
+                    _ => !odd,
+                };
+                if !luma && !chroma {
+                    continue;
+                }
+                let mut bs = [0u8; 4];
+                if (p.flags | q.flags) & INTRA != 0 {
+                    bs = [if edge == 0 { 4 } else { 3 }; 4];
+                } else if edge != 0 && q.coded == 0 && q.flags & WHOLE != 0 {
+                    continue;
+                } else {
+                    let mut any = false;
+                    for k in 0..4 {
+                        let (i, j) = if way == 0 {
+                            (4 * k + edge, if edge == 0 { 4 * k + 3 } else { 4 * k + edge - 1 })
+                        } else {
+                            (4 * edge + k, if edge == 0 { 12 + k } else { 4 * edge - 4 + k })
+                        };
+                        bs[k] = if q.coded >> i & 1 != 0 || p.coded >> j & 1 != 0 {
+                            2
+                        } else {
+                            moves_apart(pic, at, i, other, j) as u8
+                        };
+                        any |= bs[k] != 0;
+                    }
+                    if !any {
+                        continue;
+                    }
+                }
+                let planes = if shape.chroma == 0 { 1 } else { 3 };
+                for n in 0..planes {
+                    let like_luma = n == 0 || shape.chroma == 3;
+                    if like_luma && !luma || !like_luma && !chroma {
+                        continue;
+                    }
+                    let (qp, qq) = if n == 0 { (p.qp, q.qp) } else { (p.chroma_qp[n - 1], q.chroma_qp[n - 1]) };
+                    let mean = (qp as i32 + qq as i32 + 1) >> 1;
+                    let (bw, bh) = shape.block(n);
+                    let stride = shape.stride(n);
+                    let from = y * bh * stride + x * bw;
+                    let (a, b) = (mean + rule.offset_a, mean + rule.offset_b);
+                    let out = &mut pic.planes[n];
+                    if way == 0 {
+                        filter_edge(out, from + edge * bw / 4, 1, stride, bh, &bs, a, b, !like_luma);
+                    } else {
+                        // In 4:2:2, chroma has as many rows as luma, and so as many edges.
+                        filter_edge(out, from + edge * bh / 4 * stride, stride, 1, bw, &bs, a, b, !like_luma);
+                    }
+                }
+            }
+        }
+    }
+}

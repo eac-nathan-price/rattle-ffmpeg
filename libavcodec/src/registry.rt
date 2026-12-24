@@ -3,6 +3,7 @@
 use crate::adpcm::{AdpcmDecoder, AdpcmEncoder};
 use crate::codec::{Decoder, Encoder, EncoderConfig};
 use crate::flac::{FlacDecoder, FlacEncoder};
+use crate::h264dec::H264Decoder;
 use crate::gif::{GifDecoder, GifEncoder};
 use crate::image::{ImageDecoder, ImageEncoder};
 use crate::jpeg::{JpegDecoder, JpegEncoder};
@@ -27,13 +28,14 @@ pub fn has_decoder(id: CodecId) -> bool {
         | CodecId::Qoi
         | CodecId::AdpcmImaWav
         | CodecId::AdpcmMs
-        | CodecId::Flac => true,
+        | CodecId::Flac
+        | CodecId::H264 => true,
         other => other.is_pcm(),
     }
 }
 
 pub fn has_encoder(id: CodecId) -> bool {
-    has_decoder(id)
+    has_decoder(id) && id != CodecId::H264
 }
 
 pub fn open_decoder(info: &StreamInfo) -> Result<Box<dyn Decoder>> {
@@ -46,6 +48,7 @@ pub fn open_decoder(info: &StreamInfo) -> Result<Box<dyn Decoder>> {
             Box::new(ImageDecoder { codec: info.codec })
         }
         CodecId::AdpcmImaWav | CodecId::AdpcmMs => Box::new(AdpcmDecoder::new(info)?),
+        CodecId::H264 => Box::new(H264Decoder::new(info)?),
         CodecId::Flac => Box::new(FlacDecoder::new(info)?),
         id if id.is_pcm() => Box::new(PcmDecoder::new(info)?),
         id => return fail(format!("there is no decoder for {}", id.name())),

@@ -1,0 +1,2157 @@
+//! The slices of H.264: reading macroblocks, and putting them together.
+
+use crate::cabac::{first_state, Cabac, COUNT};
+use crate::h264par::{Pps, SliceHeader, SliceKind};
+use crate::h264pix::{self as pix, Source};
+use crate::h264tab::*;
+use crate::nal::Sps;
+use avutil::bits::BitReader;
+use avutil::error::{err, Result};
+
+pub const INTRA: u8 = 1;
+/// Intra with a mode for each 4x4 or 8x8 block.
+pub const SMALL: u8 = 2;
+pub const PCM: u8 = 4;
+pub const SKIP: u8 = 8;
+/// All of it was predicted with vectors that weren't sent.
+pub const DIRECT: u8 = 16;
+/// It has the same motion everywhere.
+pub const WHOLE: u8 = 32;
+
+/// What's remembered of each macroblock while its picture is decoded.
+#[derive(Clone, Copy)]
+pub struct Mb {
+    /// The slice's number, or -1 before it's decoded.
+    pub slice: i32,
+    pub flags: u8,
+    pub transform8: bool,
+    pub qp: u8,
+    pub chroma_qp: [u8; 2],
+    /// Which 8x8 blocks have levels. Bits 4 and 5 are for chroma, and from bit 8 on for DC levels.
+    pub cbp: u16,
+    pub chroma_mode: u8,
+    /// Which 8x8 blocks were predicted as direct.
+    pub direct: u8,
+    /// Which 4x4 blocks have levels, for the loop filter.
+    pub coded: u16,
+    pub nz: [[u8; 16]; 3],
+    pub modes: [i8; 16],
+    pub mvd: [[[u8; 2]; 16]; 2],
+}
+
+pub const EMPTY: Mb = Mb {
+    slice: -1,
+    flags: 0,
+    transform8: false,
+    qp: 0,
+    chroma_qp: [0; 2],
+    cbp: 0,
+    chroma_mode: 0,
+    direct: 0,
+    coded: 0,
+    nz: [[0; 16]; 3],
+    modes: [2; 16],
+    mvd: [[[0; 2]; 16]; 2],
+};
+
+/// A decoded picture, with the motion that later pictures may borrow.
+pub struct Picture {
+    /// Different for every picture.
+    pub id: i32,
+    pub planes: [Vec<u8>; 3],
+    pub poc: i32,
+    pub frame_num: i32,
+    /// 0 if it's no longer referred to, 1 for a short-term reference and 2 for a long-term one.
+    pub mark: u8,
+    pub long: i32,
+    pub waiting: bool,
+    pub epoch: i64,
+    pub pts: i64,
+    pub duration: i64,
+    pub key: bool,
+    pub kind: SliceKind,
+    /// By macroblock and then by 4x4 block in rows.
+    pub mv: [Vec<[i16; 2]>; 2],
+    /// By macroblock and then by 8x8 block.
+    pub refs: [Vec<i8>; 2],
+    /// The same as picture numbers.
+    pub ids: [Vec<i32>; 2],
+}
+
+/// Which samples each size of plane has.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Shape {
+    pub mb_width: usize,
+    pub mb_height: usize,
+    /// 0 to 3, for none, 4:2:0, 4:2:2 and 4:4:4.
+    pub chroma: u32,
+}
+
+impl Shape {
+    /// The width and height of a macroblock in a plane.
+    pub fn block(&self, plane: usize) -> (usize, usize) {
+        if plane == 0 {
+            return (16, 16);
+        }
+        match self.chroma {
+            0 => (0, 0),
+            1 => (8, 8),
+            2 => (8, 16),
+            _ => (16, 16),
+        }
+    }
+
+    pub fn stride(&self, plane: usize) -> usize {
+        self.mb_width * self.block(plane).0
+    }
+}
+
+/// Codes of at most four digits after their zeros, found by the zeros and the next three bits.
+#[derive(Clone)]
+pub struct Vlc {
+    table: [u16; 128],
+}
+
+impl Vlc {
+    fn new(len: &[u8], bits: &[u8]) -> Vlc {
+        let mut table = [0u16; 128];
+        for zeros in 0..16u32 {
+            for next in 0..8u32 {
+                // The first 19 bits of data that looks up this entry.
+                let data = 1u32 << (18 - zeros) | (next << (18 - zeros)) >> 3;
+                for i in 0..len.len() {
+                    let n = len[i] as u32;
+                    if n > 0 && data >> (19 - n) == bits[i] as u32 {
+                        table[(zeros * 8 + next) as usize] = (i as u16) << 8 | n as u16;
+                    }
+                }
+            }
+        }
+        Vlc { table }
+    }
+
+    #[inline]
+    fn read(&self, r: &mut BitReader) -> usize {
+        let v = r.peek(19);
+        let zeros = if v < 8 { 15 } else { v.leading_zeros() - 13 };
+        let next = (v << zeros >> 15) & 7;
+        let e = self.table[(zeros * 8 + next) as usize];
+        r.skip((e & 255) as usize);
+        (e >> 8) as usize
+    }
+}
+
+pub struct Codes {
+    token: Vec<Vlc>,
+    dc_token: [Vlc; 2],
+    zeros: Vec<Vlc>,
+    dc_zeros: Vec<Vlc>,
+    dc422_zeros: Vec<Vlc>,
+    runs: Vec<Vlc>,
+}
+
+impl Codes {
+    pub fn new() -> Codes {
+        let mut c = Codes {
+            token: Vec::new(),
+            dc_token: [Vlc::new(&DC_TOKEN_LEN, &DC_TOKEN_BITS), Vlc::new(&DC422_TOKEN_LEN, &DC422_TOKEN_BITS)],
+            zeros: Vec::new(),
+            dc_zeros: Vec::new(),
+            dc422_zeros: Vec::new(),
+            runs: Vec::new(),
+        };
+        for i in 0..3 {
+            c.token.push(Vlc::new(&TOKEN_LEN[i], &TOKEN_BITS[i]));
+        }
+        for i in 0..15 {
+            c.zeros.push(Vlc::new(&ZEROS_LEN[i], &ZEROS_BITS[i]));
+        }
+        for i in 0..3 {
+            c.dc_zeros.push(Vlc::new(&DC_ZEROS_LEN[i], &DC_ZEROS_BITS[i]));
+        }
+        for i in 0..7 {
+            c.dc422_zeros.push(Vlc::new(&DC422_ZEROS_LEN[i], &DC422_ZEROS_BITS[i]));
+            c.runs.push(Vlc::new(&RUN_LEN[i], &RUN_BITS[i]));
+        }
+        c
+    }
+}
+
+/// The factors that levels are multiplied by, for each list, QP and place.
+pub struct Scales {
+    small: Vec<[i32; 16]>,
+    large: Vec<[i32; 64]>,
+}
+
+/// QPs go up to 51, and 3 more for the DC levels of 4:2:2.
+const QPS: usize = 55;
+
+impl Scales {
+    pub fn new(p: &Pps) -> Scales {
+        let mut s = Scales { small: Vec::new(), large: Vec::new() };
+        for l in 0..6 {
+            for qp in 0..QPS {
+                let mut t = [0i32; 16];
+                for i in 0..16 {
+                    let at = ZIGZAG4[i] as usize;
+                    let class = (at & 1) + (at >> 2 & 1);
+                    t[at] = (p.scaling4[l][i] as i32 * NORM4[qp % 6][class] as i32) << (qp / 6);
+                }
+                s.small.push(t);
+            }
+        }
+        for l in 0..6 {
+            for qp in 0..QPS {
+                let mut t = [0i32; 64];
+                for i in 0..64 {
+                    let at = ZIGZAG8[i] as usize;
+                    let (x, y) = (at & 7, at >> 3);
+                    let class = if x & 3 == 0 && y & 3 == 0 {
+                        0
+                    } else if x & 1 == 1 && y & 1 == 1 {
+                        1
+                    } else if x & 3 == 2 && y & 3 == 2 {
+                        2
+                    } else if x & 1 == 1 && y & 3 == 0 || x & 3 == 0 && y & 1 == 1 {
+                        3
+                    } else if x & 1 == 0 && y & 1 == 0 {
+                        4
+                    } else {
+                        5
+                    };
+                    t[at] = (p.scaling8[l][i] as i32 * NORM8[qp % 6][class] as i32) << (qp / 6);
+                }
+                s.large.push(t);
+            }
+        }
+        s
+    }
+}
+
+pub fn chroma_qp(qp: i32, offset: i32) -> i32 {
+    let v = (qp + offset).clamp(0, 51);
+    if v < 30 {
+        v
+    } else {
+        CHROMA_QP[v as usize - 30] as i32
+    }
+}
+
+const NONE: usize = usize::MAX;
+/// Where the first block lies in the small maps that have the neighbours around them. They are eight wide.
+const FIRST: usize = 12;
+/// References that aren't there, and those that aren't used.
+const AWAY: i8 = -2;
+const UNUSED: i8 = -1;
+
+/// Decodes the macroblocks of one slice.
+pub struct SliceDecoder<'a> {
+    sps: &'a Sps,
+    pps: &'a Pps,
+    h: &'a SliceHeader,
+    codes: &'a Codes,
+    scales: &'a Scales,
+    shape: Shape,
+    number: i32,
+    r: BitReader<'a>,
+    c: Cabac<'a>,
+    states: Vec<u8>,
+    end: usize,
+    grid: &'a mut [Mb],
+    pic: &'a mut Picture,
+    lists: [Vec<&'a Picture>; 2],
+    /// The second list's weights when they follow from the times.
+    implied: Vec<[i32; 32]>,
+    /// How vectors are scaled for temporal prediction, by the first list's index. `None` is for long-term references.
+    spans: Vec<Option<i32>>,
+
+    x: usize,
+    y: usize,
+    at: usize,
+    /// The neighbours in the same slice: left, above, above to the right, and above to the left.
+    near: [usize; 4],
+    /// Which of them intra prediction may use.
+    open: [bool; 4],
+    qp: i32,
+    chroma_qp: [i32; 2],
+    last_delta: i32,
+    nz: [[u8; 40]; 3],
+    modes: [i8; 40],
+    refs: [[i8; 40]; 2],
+    mv: [[[i16; 2]; 40]; 2],
+    mvd: [[[u8; 2]; 40]; 2],
+    direct: [bool; 40],
+    coef: Vec<i32>,
+    luma_dc: [[i32; 16]; 3],
+    chroma_dc: [[i32; 8]; 2],
+    levels: [i32; 64],
+    places: [u8; 64],
+    pub old_flags: bool,
+}
+
+fn differs(a: i32, limit: i32) -> bool {
+    a < -limit || a > limit
+}
+
+fn median(a: i16, b: i16, c: i16) -> i16 {
+    a.max(b).min(a.min(b).max(c))
+}
+
+/// How far between two references a picture lies, in 256ths. `None` is for no useful answer.
+fn span(poc: i32, p0: &Picture, p1: &Picture) -> Option<i32> {
+    let td = (p1.poc as i64 - p0.poc as i64).clamp(-128, 127) as i32;
+    if td == 0 || p0.mark == 2 {
+        return None;
+    }
+    let tb = (poc as i64 - p0.poc as i64).clamp(-128, 127) as i32;
+    let tx = (16384 + (td / 2).abs()) / td;
+    Some(((tb * tx + 32) >> 6).clamp(-1024, 1023))
+}
+
+impl<'a> SliceDecoder<'a> {
+    pub fn new(
+        sps: &'a Sps,
+        pps: &'a Pps,
+        h: &'a SliceHeader,
+        codes: &'a Codes,
+        scales: &'a Scales,
+        shape: Shape,
+        number: i32,
+        bytes: &'a [u8],
+        grid: &'a mut [Mb],
+        pic: &'a mut Picture,
+        lists: [Vec<&'a Picture>; 2],
+    ) -> SliceDecoder<'a> {
+        let mut r = BitReader::new(bytes);
+        r.pos = h.data;
+        // The last bit that is set marks the end.
+        let mut end = bytes.len() * 8;
+        while end > 0 && bytes[(end - 1) / 8] >> (7 - (end - 1) % 8) & 1 == 0 {
+            end -= 1;
+        }
+        let mut states = Vec::new();
+        if pps.cabac {
+            r.align();
+            for _ in 0..3 {
+                for i in 0..COUNT {
+                    // The block flags of 8x8 blocks start out like those of 4x4 blocks.
+                    let k = if i >= 460 {
+                        i - 460 + 93
+                    } else if i >= 436 {
+                        0
+                    } else {
+                        i
+                    };
+                    let [m, n] = CONTEXTS[h.cabac_set][k];
+                    states.push(first_state(m, n, h.qp));
+                }
+            }
+        }
+        let c = Cabac::new(bytes, r.pos / 8);
+        let mut implied = Vec::new();
+        let mut spans = Vec::new();
+        if h.kind == SliceKind::B {
+            let first = lists[1][0];
+            for a in &lists[0] {
+                spans.push(span(pic.poc, a, first));
+                let mut row = [32i32; 32];
+                if pps.bi_weighted == 2 {
+                    for (i, b) in lists[1].iter().enumerate() {
+                        if a.mark == 2 || b.mark == 2 {
+                            continue;
+                        }
+                        if let Some(s) = span(pic.poc, a, b) {
+                            let w = s >> 2;
+                            if w >= -64 && w <= 128 {
+                                row[i] = w;
+                            }
+                        }
+                    }
+                }
+                implied.push(row);
+            }
+        }
+        SliceDecoder {
+            sps,
+            pps,
+            h,
+            codes,
+            scales,
+            shape,
+            number,
+            r,
+            c,
+            states,
+            end,
+            grid,
+            pic,
+            lists,
+            implied,
+            spans,
+            x: 0,
+            y: 0,
+            at: 0,
+            near: [NONE; 4],
+            open: [false; 4],
+            qp: h.qp,
+            chroma_qp: [0; 2],
+            last_delta: 0,
+            nz: [[0; 40]; 3],
+            modes: [2; 40],
+            refs: [[AWAY; 40]; 2],
+            mv: [[[0; 2]; 40]; 2],
+            mvd: [[[0; 2]; 40]; 2],
+            direct: [false; 40],
+            coef: vec![0; 768],
+            luma_dc: [[0; 16]; 3],
+            chroma_dc: [[0; 8]; 2],
+            levels: [0; 64],
+            places: [0; 64],
+            old_flags: false,
+        }
+    }
+
+    fn list_count(&self) -> usize {
+        match self.h.kind {
+            SliceKind::I => 0,
+            SliceKind::P => 1,
+            SliceKind::B => 2,
+        }
+    }
+
+    /// Decodes until the slice ends. It gives how many macroblocks it had.
+    pub fn run(&mut self) -> Result<usize> {
+        let total = self.shape.mb_width * self.shape.mb_height;
+        let mut at = self.h.first;
+        self.set_qp(self.h.qp);
+        let mut done = 0;
+        let cabac = self.pps.cabac;
+        loop {
+            if at >= total {
+                return if done > 0 { Ok(done) } else { err("a slice starts beyond the picture") };
+            }
+            if self.h.kind != SliceKind::I && !cabac {
+                let mut run = self.r.ue() as usize;
+                if run > total - at {
+                    return err("a slice skips too many macroblocks");
+                }
+                while run > 0 {
+                    self.begin(at);
+                    self.skip();
+                    at += 1;
+                    done += 1;
+                    run -= 1;
+                }
+                if self.r.pos >= self.end || at >= total {
+                    return Ok(done);
+                }
+            }
+            self.begin(at);
+            let mut skipped = false;
+            if self.h.kind != SliceKind::I && cabac {
+                skipped = self.read_skip();
+            }
+            if skipped {
+                self.skip();
+                self.last_delta = 0;
+            } else {
+                self.macroblock()?;
+            }
+            at += 1;
+            done += 1;
+            if cabac {
+                if self.c.terminate() {
+                    return Ok(done);
+                }
+                if self.c.overread() {
+                    return err("a slice ends too early");
+                }
+            } else {
+                if self.r.pos > self.end {
+                    return err("a slice ends too early");
+                }
+                if self.r.pos >= self.end {
+                    return Ok(done);
+                }
+            }
+        }
+    }
+
+    fn set_qp(&mut self, qp: i32) {
+        self.qp = qp;
+        for i in 0..2 {
+            self.chroma_qp[i] = chroma_qp(qp, self.pps.chroma_offset[i]);
+        }
+    }
+
+    /// Goes to a macroblock and looks up its neighbours.
+    fn begin(&mut self, at: usize) {
+        let w = self.shape.mb_width;
+        self.at = at;
+        self.x = at % w;
+        self.y = at / w;
+        self.near = [NONE; 4];
+        if self.x > 0 {
+            self.near[0] = at - 1;
+        }
+        if self.y > 0 {
+            self.near[1] = at - w;
+            if self.x + 1 < w {
+                self.near[2] = at - w + 1;
+            }
+            if self.x > 0 {
+                self.near[3] = at - w - 1;
+            }
+        }
+        for i in 0..4 {
+            self.open[i] = false;
+            if self.near[i] != NONE {
+                let m = &self.grid[self.near[i]];
+                if m.slice != self.number {
+                    self.near[i] = NONE;
+                } else {
+                    self.open[i] = !self.pps.constrained_intra || m.flags & INTRA != 0;
+                }
+            }
+        }
+        self.grid[at] = Mb {
+            slice: self.number,
+            qp: self.qp as u8,
+            chroma_qp: [self.chroma_qp[0] as u8, self.chroma_qp[1] as u8],
+            ..EMPTY
+        };
+    }
+
+    #[inline]
+    fn bin(&mut self, context: usize) -> u32 {
+        self.c.bin(&mut self.states[context])
+    }
+
+    fn near_has(&self, i: usize, flags: u8) -> bool {
+        self.near[i] != NONE && self.grid[self.near[i]].flags & flags != 0
+    }
+
+    fn read_skip(&mut self) -> bool {
+        let mut k = 0;
+        for i in 0..2 {
+            if self.near[i] != NONE && !self.near_has(i, SKIP) {
+                k += 1;
+            }
+        }
+        let base = if self.h.kind == SliceKind::P { 11 } else { 24 };
+        self.bin(base + k) != 0
+    }
+
+    /// Fills the borders of the maps of vectors and references from the neighbours.
+    fn load_motion(&mut self) {
+        for l in 0..self.list_count() {
+            self.refs[l] = [AWAY; 40];
+            self.mv[l] = [[0; 2]; 40];
+            self.mvd[l] = [[0; 2]; 40];
+            if self.near[0] != NONE {
+                let n = self.near[0];
+                for y in 0..4 {
+                    let to = FIRST - 1 + 8 * y;
+                    self.refs[l][to] = self.pic.refs[l][n * 4 + (y >> 1) * 2 + 1];
+                    self.mv[l][to] = self.pic.mv[l][n * 16 + 4 * y + 3];
+                    self.mvd[l][to] = self.grid[n].mvd[l][4 * y + 3];
+                }
+            }
+            if self.near[1] != NONE {
+                let n = self.near[1];
+                for x in 0..4 {
+                    let to = FIRST - 8 + x;
+                    self.refs[l][to] = self.pic.refs[l][n * 4 + 2 + (x >> 1)];
+                    self.mv[l][to] = self.pic.mv[l][n * 16 + 12 + x];
+                    self.mvd[l][to] = self.grid[n].mvd[l][12 + x];
+                }
+            }
+            if self.near[2] != NONE {
+                let n = self.near[2];
+                self.refs[l][FIRST - 4] = self.pic.refs[l][n * 4 + 2];
+                self.mv[l][FIRST - 4] = self.pic.mv[l][n * 16 + 12];
+            }
+            if self.near[3] != NONE {
+                let n = self.near[3];
+                self.refs[l][FIRST - 9] = self.pic.refs[l][n * 4 + 3];
+                self.mv[l][FIRST - 9] = self.pic.mv[l][n * 16 + 15];
+            }
+        }
+        if self.h.kind == SliceKind::B {
+            self.direct = [false; 40];
+            if self.near[0] != NONE {
+                let d = self.grid[self.near[0]].direct;
+                for y in 0..4 {
+                    self.direct[FIRST - 1 + 8 * y] = d >> ((y >> 1) * 2 + 1) & 1 != 0;
+                }
+            }
+            if self.near[1] != NONE {
+                let d = self.grid[self.near[1]].direct;
+                for x in 0..4 {
+                    self.direct[FIRST - 8 + x] = d >> (2 + (x >> 1)) & 1 != 0;
+                }
+            }
+        }
+    }
+
+    /// Keeps the macroblock's motion for its neighbours and for later pictures.
+    fn store_motion(&mut self) {
+        for l in 0..self.list_count() {
+            for y in 0..4 {
+                for x in 0..4 {
+                    self.pic.mv[l][self.at * 16 + 4 * y + x] = self.mv[l][FIRST + 8 * y + x];
+                }
+            }
+            for b in 0..4 {
+                let r = self.refs[l][FIRST + 16 * (b >> 1) + 2 * (b & 1)];
+                self.pic.refs[l][self.at * 4 + b] = r;
+                self.pic.ids[l][self.at * 4 + b] = if r >= 0 { self.lists[l][r as usize].id } else { -1 };
+            }
+            if self.pps.cabac {
+                let m = &mut self.grid[self.at];
+                for y in 0..4 {
+                    for x in 0..4 {
+                        m.mvd[l][4 * y + x] = self.mvd[l][FIRST + 8 * y + x];
+                    }
+                }
+            }
+        }
+    }
+
+    fn fill_refs(&mut self, l: usize, x: usize, y: usize, w: usize, h: usize, v: i8) {
+        for j in y..y + h {
+            self.refs[l][FIRST + 8 * j + x..FIRST + 8 * j + x + w].fill(v);
+        }
+    }
+
+    fn fill_mv(&mut self, l: usize, x: usize, y: usize, w: usize, h: usize, v: [i16; 2]) {
+        for j in y..y + h {
+            self.mv[l][FIRST + 8 * j + x..FIRST + 8 * j + x + w].fill(v);
+        }
+    }
+
+    /// The neighbour above to the right of a block, or else the one above to the left.
+    fn corner(&self, l: usize, x: usize, y: usize, w: usize) -> usize {
+        let at = FIRST + 8 * y + x;
+        let is_there = if y == 0 {
+            self.refs[l][at - 8 + w] != AWAY
+        } else {
+            x + w < 4 && ORDER[4 * (y - 1) + x + w] < ORDER[4 * y + x]
+        };
+        if is_there {
+            at - 8 + w
+        } else {
+            at - 9
+        }
+    }
+
+    fn predict_mv(&self, l: usize, x: usize, y: usize, w: usize, r: i8) -> [i16; 2] {
+        let at = FIRST + 8 * y + x;
+        let c = self.corner(l, x, y, w);
+        let (ra, rb, rc) = (self.refs[l][at - 1], self.refs[l][at - 8], self.refs[l][c]);
+        let (a, b, c) = (self.mv[l][at - 1], self.mv[l][at - 8], self.mv[l][c]);
+        let same = (ra == r) as u32 + (rb == r) as u32 + (rc == r) as u32;
+        if same == 1 {
+            return if ra == r {
+                a
+            } else if rb == r {
+                b
+            } else {
+                c
+            };
+        }
+        if same == 0 && rb == AWAY && rc == AWAY && ra != AWAY {
+            return a;
+        }
+        [median(a[0], b[0], c[0]), median(a[1], b[1], c[1])]
+    }
+
+    fn skip(&mut self) {
+        self.load_motion();
+        if self.h.kind == SliceKind::P {
+            self.grid[self.at].flags = SKIP | WHOLE;
+            let (a, b) = (FIRST - 1, FIRST - 8);
+            let still = |s: &SliceDecoder, i: usize| s.refs[0][i] == AWAY || s.refs[0][i] == 0 && s.mv[0][i] == [0, 0];
+            let mv = if still(self, a) || still(self, b) { [0, 0] } else { self.predict_mv(0, 0, 0, 4, 0) };
+            self.fill_refs(0, 0, 0, 4, 4, 0);
+            self.fill_mv(0, 0, 0, 4, 4, mv);
+            self.store_motion();
+            self.predict_part(0, 0, 4, 4);
+            return;
+        }
+        self.grid[self.at].flags = SKIP | DIRECT;
+        self.grid[self.at].direct = 15;
+        self.predict_direct(15);
+        self.store_motion();
+        self.predict_direct_parts(15);
+    }
+
+    /// Works out the motion of the 8x8 blocks in a mask from their surroundings, or from the next picture's motion.
+    fn predict_direct(&mut self, mask: u32) {
+        let col = self.lists[1][0];
+        let at = self.at;
+        let large = self.sps.direct_8x8;
+        if self.h.spatial {
+            let mut r = [UNUSED; 2];
+            let mut mv = [[0i16; 2]; 2];
+            for l in 0..2 {
+                let c = self.corner(l, 0, 0, 4);
+                for v in [self.refs[l][FIRST - 1], self.refs[l][FIRST - 8], self.refs[l][c]] {
+                    if v >= 0 && (r[l] < 0 || v < r[l]) {
+                        r[l] = v;
+                    }
+                }
+                if r[l] >= 0 {
+                    mv[l] = self.predict_mv(l, 0, 0, 4, r[l]);
+                }
+            }
+            let nothing = r[0] < 0 && r[1] < 0;
+            if nothing {
+                r = [0, 0];
+            }
+            for b in 0..4 {
+                if mask >> b & 1 == 0 {
+                    continue;
+                }
+                let (bx, by) = (2 * (b & 1), 2 * (b >> 1));
+                for l in 0..2 {
+                    self.fill_refs(l, bx, by, 2, 2, r[l]);
+                    self.fill_mv(l, bx, by, 2, 2, mv[l]);
+                }
+                if nothing || col.mark == 2 {
+                    continue;
+                }
+                let k = if col.refs[0][at * 4 + b] >= 0 { 0 } else { 1 };
+                if col.refs[k][at * 4 + b] != 0 {
+                    continue;
+                }
+                // What stands still in the next picture stands still here.
+                if large {
+                    let m = col.mv[k][at * 16 + 12 * (b >> 1) + 3 * (b & 1)];
+                    if !differs(m[0] as i32, 1) && !differs(m[1] as i32, 1) {
+                        for l in 0..2 {
+                            if r[l] == 0 {
+                                self.fill_mv(l, bx, by, 2, 2, [0, 0]);
+                            }
+                        }
+                    }
+                } else {
+                    for i in 0..4 {
+                        let (x, y) = (bx + (i & 1), by + (i >> 1));
+                        let m = col.mv[k][at * 16 + 4 * y + x];
+                        if !differs(m[0] as i32, 1) && !differs(m[1] as i32, 1) {
+                            for l in 0..2 {
+                                if r[l] == 0 {
+                                    self.fill_mv(l, x, y, 1, 1, [0, 0]);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        for b in 0..4 {
+            if mask >> b & 1 == 0 {
+                continue;
+            }
+            let (bx, by) = (2 * (b & 1), 2 * (b >> 1));
+            let k = if col.refs[0][at * 4 + b] >= 0 { 0 } else { 1 };
+            let moved = col.refs[k][at * 4 + b] >= 0;
+            let mut r = 0;
+            if moved {
+                let id = col.ids[k][at * 4 + b];
+                for (i, p) in self.lists[0].iter().enumerate() {
+                    if p.id == id {
+                        r = i;
+                        break;
+                    }
+                }
+            }
+            self.fill_refs(0, bx, by, 2, 2, r as i8);
+            self.fill_refs(1, bx, by, 2, 2, 0);
+            for i in 0..4 {
+                let (x, y) = (bx + (i & 1), by + (i >> 1));
+                let (cx, cy) = if large { (3 * (b & 1), 3 * (b >> 1)) } else { (x, y) };
+                let m = if moved { col.mv[k][at * 16 + 4 * cy + cx] } else { [0, 0] };
+                let mut a = m;
+                let mut c = [0i16; 2];
+                if let Some(s) = self.spans[r] {
+                    for j in 0..2 {
+                        let v = (s * m[j] as i32 + 128) >> 8;
+                        a[j] = v as i16;
+                        c[j] = (v - m[j] as i32) as i16;
+                    }
+                }
+                self.fill_mv(0, x, y, 1, 1, a);
+                self.fill_mv(1, x, y, 1, 1, c);
+            }
+        }
+    }
+
+    /// Predicts the samples of direct 8x8 blocks.
+    fn predict_direct_parts(&mut self, mask: u32) {
+        let mut same = mask == 15;
+        for l in 0..2 {
+            for y in 0..4 {
+                for x in 0..4 {
+                    let i = FIRST + 8 * y + x;
+                    same &= self.mv[l][i] == self.mv[l][FIRST] && self.refs[l][i] == self.refs[l][FIRST];
+                }
+            }
+        }
+        if same {
+            self.grid[self.at].flags |= WHOLE;
+            self.predict_part(0, 0, 4, 4);
+            return;
+        }
+        for b in 0..4 {
+            if mask >> b & 1 == 0 {
+                continue;
+            }
+            let (x, y) = (2 * (b & 1), 2 * (b >> 1));
+            if self.sps.direct_8x8 {
+                self.predict_part(x, y, 2, 2);
+            } else {
+                for i in 0..4 {
+                    self.predict_part(x + (i & 1), y + (i >> 1), 1, 1);
+                }
+            }
+        }
+    }
+
+    /// Predicts the samples of a block from one or two pictures. Places and sizes count 4x4 blocks.
+    fn predict_part(&mut self, x: usize, y: usize, w: usize, h: usize) {
+        let i = FIRST + 8 * y + x;
+        let r = [self.refs[0][i], if self.h.kind == SliceKind::B { self.refs[1][i] } else { UNUSED }];
+        let planes = if self.shape.chroma == 0 { 1 } else { 3 };
+        let mut made = [[0u8; 256]; 2];
+        for p in 0..planes {
+            let (bw, bh) = self.shape.block(p);
+            let stride = self.shape.stride(p);
+            let (pw, ph) = (w * bw / 4, h * bh / 4);
+            let (px, py) = (self.x * bw + x * bw / 4, self.y * bh + y * bh / 4);
+            for l in 0..2 {
+                if r[l] < 0 {
+                    continue;
+                }
+                let mv = self.mv[l][i];
+                let from = self.lists[l][r[l] as usize];
+                let s = Source { bytes: &from.planes[p], stride, w: stride, h: self.shape.mb_height * bh };
+                if bw == 16 {
+                    pix::luma(&s, px as i32 * 4 + mv[0] as i32, py as i32 * 4 + mv[1] as i32, pw, ph, &mut made[l]);
+                } else {
+                    let dy = if bh == 16 { mv[1] as i32 * 2 } else { mv[1] as i32 };
+                    pix::chroma(&s, px as i32 * 8 + mv[0] as i32, py as i32 * 8 + dy, pw, ph, &mut made[l]);
+                }
+            }
+            let out = &mut self.pic.planes[p];
+            let at = py * stride + px;
+            let mode = if self.h.kind == SliceKind::P { self.pps.weighted as u32 } else { self.pps.bi_weighted };
+            if r[0] >= 0 && r[1] >= 0 {
+                let (a, b) = (r[0] as usize, r[1] as usize);
+                let (mut w0, mut w1, mut o, mut shift) = (32, 32, 0, 5);
+                if mode == 1 {
+                    let (v0, v1) = (&self.h.weights[0][a], &self.h.weights[1][b]);
+                    w0 = v0.scale[p];
+                    w1 = v1.scale[p];
+                    o = (v0.offset[p] + v1.offset[p] + 1) >> 1;
+                    shift = self.h.weight_shift[(p > 0) as usize];
+                } else if mode == 2 {
+                    w1 = self.implied[a][b];
+                    w0 = 64 - w1;
+                }
+                let plain = w0 == w1 && o == 0 && w0 == 1 << shift;
+                for j in 0..ph {
+                    let row = &mut out[at + j * stride..at + j * stride + pw];
+                    let q0 = &made[0][16 * j..16 * j + pw];
+                    let q1 = &made[1][16 * j..16 * j + pw];
+                    if plain {
+                        for k in 0..pw {
+                            row[k] = ((q0[k] as u32 + q1[k] as u32 + 1) >> 1) as u8;
+                        }
+                    } else {
+                        for k in 0..pw {
+                            let v = (q0[k] as i32 * w0 + q1[k] as i32 * w1 + (1 << shift)) >> (shift + 1);
+                            row[k] = pix::clip(v + o);
+                        }
+                    }
+                }
+                continue;
+            }
+            let l = if r[0] >= 0 { 0 } else { 1 };
+            if r[l] < 0 {
+                continue;
+            }
+            let mut weight = None;
+            if mode == 1 {
+                let v = &self.h.weights[l][r[l] as usize];
+                if v.set[(p > 0) as usize] {
+                    weight = Some((v.scale[p], v.offset[p], self.h.weight_shift[(p > 0) as usize]));
+                }
+            }
+            for j in 0..ph {
+                let row = &mut out[at + j * stride..at + j * stride + pw];
+                let q = &made[l][16 * j..16 * j + pw];
+                match weight {
+                    None => row.copy_from_slice(q),
+                    Some((s, o, shift)) => {
+                        let round = if shift > 0 { 1 << (shift - 1) } else { 0 };
+                        for k in 0..pw {
+                            row[k] = pix::clip(((q[k] as i32 * s + round) >> shift) + o);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Reads an intra type, once it's known not to be a small one: the DC mode and block pattern, or 25 for plain samples.
+    fn read_intra_type(&mut self, base: usize, in_intra: bool) -> u32 {
+        let mut s = base;
+        let k = in_intra as usize;
+        if in_intra {
+            let mut n = 0;
+            for i in 0..2 {
+                if self.near[i] != NONE && !self.near_has(i, SMALL) {
+                    n += 1;
+                }
+            }
+            if self.bin(s + n) == 0 {
+                return 0;
+            }
+            s += 2;
+        } else if self.bin(s) == 0 {
+            return 0;
+        }
+        if self.c.terminate() {
+            return 25;
+        }
+        let mut t = 1 + 12 * self.bin(s + 1);
+        if self.bin(s + 2) != 0 {
+            t += 4 + 4 * self.bin(s + 2 + k);
+        }
+        t += 2 * self.bin(s + 3 + k);
+        t + self.bin(s + 3 + 2 * k)
+    }
+
+    /// Reads a macroblock's type. For intra types it's 100 more.
+    fn read_type(&mut self) -> Result<u32> {
+        let kind = self.h.kind;
+        if !self.pps.cabac {
+            let t = self.r.ue();
+            let first = match kind {
+                SliceKind::I => 0,
+                SliceKind::P => 5,
+                SliceKind::B => 23,
+            };
+            if t < first {
+                return Ok(t);
+            }
+            return if t - first <= 25 { Ok(100 + t - first) } else { err("a macroblock has a bad type") };
+        }
+        match kind {
+            SliceKind::I => Ok(100 + self.read_intra_type(3, true)),
+            SliceKind::P => {
+                if self.bin(14) != 0 {
+                    return Ok(100 + self.read_intra_type(17, false));
+                }
+                Ok(if self.bin(15) == 0 { 3 * self.bin(16) } else { 2 - self.bin(17) })
+            }
+            SliceKind::B => {
+                let mut n = 0;
+                for i in 0..2 {
+                    if self.near[i] != NONE && !self.near_has(i, DIRECT) {
+                        n += 1;
+                    }
+                }
+                if self.bin(27 + n) == 0 {
+                    return Ok(0);
+                }
+                if self.bin(30) == 0 {
+                    return Ok(1 + self.bin(32));
+                }
+                let mut b = self.bin(31);
+                for _ in 0..3 {
+                    b = b << 1 | self.bin(32);
+                }
+                Ok(match b {
+                    0..=7 => b + 3,
+                    13 => 100 + self.read_intra_type(32, false),
+                    14 => 11,
+                    15 => 22,
+                    _ => (b << 1 | self.bin(32)) - 4,
+                })
+            }
+        }
+    }
+
+    fn macroblock(&mut self) -> Result<()> {
+        let t = self.read_type()?;
+        if t == 125 {
+            return self.plain_samples();
+        }
+        let intra = t >= 100;
+        self.load_counts(intra);
+        let mut cbp = 0;
+        let mut large = false;
+        let mut may_be_large = self.pps.transform8;
+        if intra {
+            let t = t - 100;
+            self.grid[self.at].flags = INTRA;
+            if t == 0 {
+                self.grid[self.at].flags = INTRA | SMALL;
+                large = self.pps.transform8 && self.read_transform_flag();
+                may_be_large = false;
+                self.read_modes(large);
+            } else {
+                cbp = if t >= 13 { 15 } else { 0 } | ((t - 1) / 4 % 3) << 4;
+            }
+            if self.shape.chroma == 1 || self.shape.chroma == 2 {
+                let m = self.read_chroma_mode();
+                if m > 3 {
+                    return err("a macroblock has a bad chroma mode");
+                }
+                self.grid[self.at].chroma_mode = m as u8;
+            }
+        } else {
+            self.load_motion();
+            may_be_large &= self.inter(t)?;
+        }
+        let big = intra && t > 100;
+        if !big {
+            cbp = self.read_cbp(intra)?;
+            if may_be_large && cbp & 15 != 0 {
+                large = self.read_transform_flag();
+            }
+        }
+        self.grid[self.at].cbp = cbp as u16;
+        self.grid[self.at].transform8 = large;
+        if cbp != 0 || big {
+            let d = self.read_qp_delta();
+            if d < -26 || d > 25 {
+                return err("a macroblock has a bad QP");
+            }
+            self.last_delta = d;
+            self.set_qp((self.qp + d + 52) % 52);
+            let m = &mut self.grid[self.at];
+            m.qp = self.qp as u8;
+            m.chroma_qp = [self.chroma_qp[0] as u8, self.chroma_qp[1] as u8];
+            if large && self.pps.cabac && self.shape.chroma == 3 {
+                self.forget_small_neighbours(intra);
+            }
+            self.residual(cbp, big, large, intra)?;
+        } else {
+            self.last_delta = 0;
+        }
+        self.rebuild(t, cbp, big, large, intra)?;
+        let m = &mut self.grid[self.at];
+        for p in 0..3 {
+            for y in 0..4 {
+                for x in 0..4 {
+                    m.nz[p][4 * y + x] = self.nz[p][FIRST + 8 * y + x];
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads a macroblock that has its samples as they are.
+    fn plain_samples(&mut self) -> Result<()> {
+        let mut at = if self.pps.cabac {
+            self.c.end()
+        } else {
+            self.r.align();
+            self.r.pos / 8
+        };
+        let bytes = self.r.bytes;
+        for p in 0..3 {
+            let (w, h) = self.shape.block(p);
+            let stride = self.shape.stride(p);
+            if at + w * h > bytes.len() {
+                return err("plain samples are cut off");
+            }
+            for y in 0..h {
+                let to = (self.y * h + y) * stride + self.x * w;
+                self.pic.planes[p][to..to + w].copy_from_slice(&bytes[at..at + w]);
+                at += w;
+            }
+        }
+        if self.pps.cabac {
+            self.c.restart(at);
+        } else {
+            self.r.pos = at * 8;
+        }
+        self.last_delta = 0;
+        let m = &mut self.grid[self.at];
+        m.flags = INTRA | PCM;
+        m.qp = 0;
+        for i in 0..2 {
+            m.chroma_qp[i] = chroma_qp(0, self.pps.chroma_offset[i]) as u8;
+        }
+        m.cbp = 0xffff;
+        m.nz = [[16; 16]; 3];
+        m.coded = 0xffff;
+        Ok(())
+    }
+
+    /// Fills the borders of the maps that count levels.
+    fn load_counts(&mut self, intra: bool) {
+        let away = if !self.pps.cabac || intra { 64 } else { 0 };
+        let planes = if self.shape.chroma == 0 { 1 } else { 3 };
+        for p in 0..planes {
+            let (w, h) = self.shape.block(p);
+            self.nz[p] = [0; 40];
+            for i in 0..4 {
+                self.nz[p][FIRST - 1 + 8 * i] = away;
+                self.nz[p][FIRST - 8 + i] = away;
+            }
+            if self.near[0] != NONE {
+                for y in 0..h / 4 {
+                    self.nz[p][FIRST - 1 + 8 * y] = self.grid[self.near[0]].nz[p][4 * y + w / 4 - 1];
+                }
+            }
+            if self.near[1] != NONE {
+                for x in 0..w / 4 {
+                    self.nz[p][FIRST - 8 + x] = self.grid[self.near[1]].nz[p][h - 4 + x];
+                }
+            }
+        }
+    }
+
+    /// The flags of 8x8 blocks don't look at neighbours with 4x4 transforms.
+    fn forget_small_neighbours(&mut self, intra: bool) {
+        for i in 0..2 {
+            if self.near[i] == NONE || self.grid[self.near[i]].transform8 {
+                continue;
+            }
+            let full = if self.old_flags { intra } else { self.near_has(i, PCM) };
+            for p in 0..3 {
+                for k in 0..4 {
+                    let to = if i == 0 { FIRST - 1 + 8 * k } else { FIRST - 8 + k };
+                    self.nz[p][to] = if full { 64 } else { 0 };
+                }
+            }
+        }
+    }
+
+    fn read_transform_flag(&mut self) -> bool {
+        if !self.pps.cabac {
+            return self.r.flag();
+        }
+        let mut k = 399;
+        for i in 0..2 {
+            if self.near[i] != NONE && self.grid[self.near[i]].transform8 {
+                k += 1;
+            }
+        }
+        self.bin(k) != 0
+    }
+
+    fn read_modes(&mut self, large: bool) {
+        self.modes = [2; 40];
+        for i in 0..4 {
+            for (n, to, from) in [(0, FIRST - 1 + 8 * i, 4 * i + 3), (1, FIRST - 8 + i, 12 + i)] {
+                self.modes[to] = if self.near[n] == NONE || !self.open[n] {
+                    -1
+                } else if self.near_has(n, SMALL) {
+                    self.grid[self.near[n]].modes[from]
+                } else {
+                    2
+                };
+            }
+        }
+        let step = if large { 4 } else { 1 };
+        let size = if large { 2 } else { 1 };
+        let mut b = 0;
+        while b < 16 {
+            let (x, y) = (BLOCK_X[b] as usize, BLOCK_Y[b] as usize);
+            let i = FIRST + 8 * y + x;
+            let least = self.modes[i - 1].min(self.modes[i - 8]);
+            let mut mode = if least < 0 { 2 } else { least };
+            let rem = if self.pps.cabac {
+                if self.bin(68) != 0 {
+                    -1
+                } else {
+                    let mut v = self.bin(69);
+                    v |= self.bin(69) << 1;
+                    (v | self.bin(69) << 2) as i8
+                }
+            } else if self.r.flag() {
+                -1
+            } else {
+                self.r.get(3) as i8
+            };
+            if rem >= 0 {
+                mode = if rem < mode { rem } else { rem + 1 };
+            }
+            for j in 0..size {
+                self.modes[i + 8 * j..i + 8 * j + size].fill(mode);
+            }
+            b += step;
+        }
+        let m = &mut self.grid[self.at];
+        for y in 0..4 {
+            for x in 0..4 {
+                m.modes[4 * y + x] = self.modes[FIRST + 8 * y + x];
+            }
+        }
+    }
+
+    fn read_chroma_mode(&mut self) -> u32 {
+        if !self.pps.cabac {
+            return self.r.ue();
+        }
+        let mut k = 64;
+        for i in 0..2 {
+            if self.near[i] != NONE && self.grid[self.near[i]].chroma_mode != 0 {
+                k += 1;
+            }
+        }
+        if self.bin(k) == 0 {
+            0
+        } else if self.bin(67) == 0 {
+            1
+        } else {
+            2 + self.bin(67)
+        }
+    }
+
+    fn read_cbp(&mut self, intra: bool) -> Result<u32> {
+        let has_chroma = self.shape.chroma == 1 || self.shape.chroma == 2;
+        if !self.pps.cabac {
+            let v = self.r.ue() as usize;
+            if v >= if has_chroma { 48 } else { 16 } {
+                return err("a macroblock has a bad block pattern");
+            }
+            return Ok(match (has_chroma, intra) {
+                (true, true) => CBP_INTRA[v],
+                (true, false) => CBP_INTER[v],
+                (false, true) => CBP_INTRA_LUMA[v],
+                _ => CBP_INTER_LUMA[v],
+            } as u32);
+        }
+        // An absent neighbour counts as having levels.
+        let near = |s: &SliceDecoder, i: usize| if s.near[i] == NONE { 0x0f } else { s.grid[s.near[i]].cbp as u32 };
+        let (a, b) = (near(self, 0), near(self, 1));
+        let mut cbp = 0;
+        for i in 0..4 {
+            let left = if i & 1 == 0 { a >> (i + 1) } else { cbp >> (i - 1) };
+            let top = if i < 2 { b >> (i + 2) } else { cbp >> (i - 2) };
+            let k = 73 + (left & 1 == 0) as usize + 2 * (top & 1 == 0) as usize;
+            cbp |= self.bin(k) << i;
+        }
+        if has_chroma {
+            let (a, b) = (a >> 4 & 3, b >> 4 & 3);
+            let k = 77 + (a != 0) as usize + 2 * (b != 0) as usize;
+            if self.bin(k) != 0 {
+                let k = 81 + (a & 2 != 0) as usize + 2 * (b & 2 != 0) as usize;
+                cbp |= (1 + self.bin(k)) << 4;
+            }
+        }
+        Ok(cbp)
+    }
+
+    fn read_qp_delta(&mut self) -> i32 {
+        if !self.pps.cabac {
+            return self.r.se();
+        }
+        let mut k = 60 + (self.last_delta != 0) as usize;
+        let mut v = 0;
+        while self.bin(k) != 0 {
+            k = if k < 62 { 62 } else { 63 };
+            v += 1;
+            if v > 104 {
+                break;
+            }
+        }
+        if v & 1 == 1 {
+            (v + 1) / 2
+        } else {
+            -(v / 2)
+        }
+    }
+
+    fn read_ref(&mut self, l: usize, x: usize, y: usize) -> Result<i8> {
+        let count = self.h.counts[l] as u32;
+        if count == 1 {
+            return Ok(0);
+        }
+        let v = if self.pps.cabac {
+            let i = FIRST + 8 * y + x;
+            let mut k = 0;
+            for (n, add) in [(i - 1, 1), (i - 8, 2)] {
+                if self.refs[l][n] > 0 && !(self.h.kind == SliceKind::B && self.direct[n]) {
+                    k += add;
+                }
+            }
+            let mut v = 0;
+            while self.bin(54 + k) != 0 {
+                v += 1;
+                k = (k >> 2) + 4;
+                if v >= 32 {
+                    break;
+                }
+            }
+            v
+        } else if count == 2 {
+            self.r.bit() ^ 1
+        } else {
+            self.r.ue()
+        };
+        if v >= count {
+            return err("a macroblock names a reference that isn't there");
+        }
+        Ok(v as i8)
+    }
+
+    fn read_mvd(&mut self, l: usize, x: usize, y: usize, w: usize, h: usize) -> [i16; 2] {
+        if !self.pps.cabac {
+            let a = self.r.se() as i16;
+            return [a, self.r.se() as i16];
+        }
+        let i = FIRST + 8 * y + x;
+        let mut o = [0i16; 2];
+        let mut sizes = [0u8; 2];
+        for c in 0..2 {
+            let base = if c == 0 { 40 } else { 47 };
+            let sum = self.mvd[l][i - 1][c] as u32 + self.mvd[l][i - 8][c] as u32;
+            let mut k = (sum > 2) as usize + (sum > 32) as usize;
+            if self.bin(base + k) == 0 {
+                continue;
+            }
+            k = 3;
+            let mut v = 1i32;
+            while v < 9 && self.bin(base + k) != 0 {
+                if k < 6 {
+                    k += 1;
+                }
+                v += 1;
+            }
+            if v == 9 {
+                let mut n = 3;
+                while n < 20 && self.c.bypass() != 0 {
+                    v += 1 << n;
+                    n += 1;
+                }
+                while n > 0 {
+                    n -= 1;
+                    v += (self.c.bypass() << n) as i32;
+                }
+            }
+            sizes[c] = v.min(70) as u8;
+            o[c] = if self.c.bypass() != 0 { -v } else { v } as i16;
+        }
+        for j in 0..h {
+            self.mvd[l][i + 8 * j..i + 8 * j + w].fill(sizes);
+        }
+        o
+    }
+
+    /// Reads and predicts an inter macroblock. It tells whether every block is at least 8x8.
+    fn inter(&mut self, t: u32) -> Result<bool> {
+        let is_b = self.h.kind == SliceKind::B;
+        if is_b && t == 0 {
+            self.grid[self.at].flags = DIRECT;
+            self.grid[self.at].direct = 15;
+            self.predict_direct(15);
+            self.store_motion();
+            self.predict_direct_parts(15);
+            return Ok(self.sps.direct_8x8);
+        }
+        if is_b && t == 22 || !is_b && t >= 3 {
+            return self.quarters(!is_b && t == 4);
+        }
+        // Which lists each half uses, as bits.
+        let (shape, uses) = if is_b {
+            if t < 4 {
+                (0, [t, 0])
+            } else {
+                const PAIRS: [[u32; 2]; 9] = [[1, 1], [2, 2], [1, 2], [2, 1], [1, 3], [2, 3], [3, 1], [3, 2], [3, 3]];
+                (1 + (t & 1), PAIRS[(t as usize - 4) / 2])
+            }
+        } else {
+            (t, [1, 1])
+        };
+        let parts: &[(usize, usize, usize, usize)] = match shape {
+            0 => &[(0, 0, 4, 4)],
+            1 => &[(0, 0, 4, 2), (0, 2, 4, 2)],
+            _ => &[(0, 0, 2, 4), (2, 0, 2, 4)],
+        };
+        if shape == 0 {
+            self.grid[self.at].flags = WHOLE;
+        }
+        for l in 0..self.list_count() {
+            for (i, &(x, y, w, h)) in parts.iter().enumerate() {
+                let r = if uses[i] >> l & 1 != 0 { self.read_ref(l, x, y)? } else { UNUSED };
+                self.fill_refs(l, x, y, w, h, r);
+            }
+        }
+        for l in 0..self.list_count() {
+            for (i, &(x, y, w, h)) in parts.iter().enumerate() {
+                if uses[i] >> l & 1 == 0 {
+                    continue;
+                }
+                let at = FIRST + 8 * y + x;
+                let r = self.refs[l][at];
+                let corner = self.corner(l, x, y, w);
+                let mut p = if shape == 1 && i == 0 && self.refs[l][at - 8] == r {
+                    self.mv[l][at - 8]
+                } else if (shape == 1 && i == 1 || shape == 2 && i == 0) && self.refs[l][at - 1] == r {
+                    self.mv[l][at - 1]
+                } else if shape == 2 && i == 1 && self.refs[l][corner] == r {
+                    self.mv[l][corner]
+                } else {
+                    self.predict_mv(l, x, y, w, r)
+                };
+                let d = self.read_mvd(l, x, y, w, h);
+                p[0] = p[0].wrapping_add(d[0]);
+                p[1] = p[1].wrapping_add(d[1]);
+                self.fill_mv(l, x, y, w, h, p);
+            }
+        }
+        self.store_motion();
+        for &(x, y, w, h) in parts {
+            self.predict_part(x, y, w, h);
+        }
+        Ok(true)
+    }
+
+    fn read_sub_type(&mut self) -> Result<u32> {
+        let is_b = self.h.kind == SliceKind::B;
+        if !self.pps.cabac {
+            let v = self.r.ue();
+            return if v < if is_b { 13 } else { 4 } { Ok(v) } else { err("a block has a bad type") };
+        }
+        if !is_b {
+            return Ok(if self.bin(21) != 0 {
+                0
+            } else if self.bin(22) == 0 {
+                1
+            } else {
+                3 - self.bin(23)
+            });
+        }
+        if self.bin(36) == 0 {
+            return Ok(0);
+        }
+        if self.bin(37) == 0 {
+            return Ok(1 + self.bin(39));
+        }
+        let mut t = 3;
+        if self.bin(38) != 0 {
+            if self.bin(39) != 0 {
+                return Ok(11 + self.bin(39));
+            }
+            t += 4;
+        }
+        t += 2 * self.bin(39);
+        Ok(t + self.bin(39))
+    }
+
+    /// Reads and predicts a macroblock whose 8x8 blocks each have their own kind of motion.
+    fn quarters(&mut self, first_only: bool) -> Result<bool> {
+        let is_b = self.h.kind == SliceKind::B;
+        let mut shapes = [0u32; 4];
+        let mut uses = [1u32; 4];
+        let mut mask = 0;
+        let mut large = true;
+        for b in 0..4 {
+            let t = self.read_sub_type()?;
+            if !is_b {
+                shapes[b] = t;
+            } else if t == 0 {
+                mask |= 1 << b;
+                uses[b] = 0;
+                large &= self.sps.direct_8x8;
+                continue;
+            } else {
+                const SHAPES: [u32; 12] = [0, 0, 0, 1, 2, 1, 2, 1, 2, 3, 3, 3];
+                const USES: [u32; 12] = [1, 2, 3, 1, 1, 2, 2, 3, 3, 1, 2, 3];
+                shapes[b] = SHAPES[t as usize - 1];
+                uses[b] = USES[t as usize - 1];
+            }
+            large &= shapes[b] == 0;
+        }
+        if mask != 0 {
+            self.predict_direct(mask);
+            self.grid[self.at].direct = mask as u8;
+            for b in 0..4 {
+                if mask >> b & 1 != 0 {
+                    let i = FIRST + 16 * (b >> 1) + 2 * (b & 1);
+                    for k in [i, i + 1, i + 8, i + 9] {
+                        self.direct[k] = true;
+                    }
+                }
+            }
+        }
+        for l in 0..self.list_count() {
+            for b in 0..4 {
+                if mask >> b & 1 != 0 {
+                    continue;
+                }
+                let (x, y) = (2 * (b & 1), 2 * (b >> 1));
+                let r = if uses[b] >> l & 1 == 0 {
+                    UNUSED
+                } else if first_only {
+                    0
+                } else {
+                    self.read_ref(l, x, y)?
+                };
+                self.fill_refs(l, x, y, 2, 2, r);
+            }
+        }
+        const PARTS: [&[(usize, usize, usize, usize)]; 4] = [
+            &[(0, 0, 2, 2)],
+            &[(0, 0, 2, 1), (0, 1, 2, 1)],
+            &[(0, 0, 1, 2), (1, 0, 1, 2)],
+            &[(0, 0, 1, 1), (1, 0, 1, 1), (0, 1, 1, 1), (1, 1, 1, 1)],
+        ];
+        for l in 0..self.list_count() {
+            for b in 0..4 {
+                if uses[b] >> l & 1 == 0 {
+                    continue;
+                }
+                let (bx, by) = (2 * (b & 1), 2 * (b >> 1));
+                for &(px, py, w, h) in PARTS[shapes[b] as usize] {
+                    let (x, y) = (bx + px, by + py);
+                    let r = self.refs[l][FIRST + 8 * y + x];
+                    let p = self.predict_mv(l, x, y, w, r);
+                    let d = self.read_mvd(l, x, y, w, h);
+                    self.fill_mv(l, x, y, w, h, [p[0].wrapping_add(d[0]), p[1].wrapping_add(d[1])]);
+                }
+            }
+        }
+        self.store_motion();
+        if mask != 0 {
+            self.predict_direct_parts(mask);
+        }
+        for b in 0..4 {
+            if mask >> b & 1 != 0 {
+                continue;
+            }
+            for &(px, py, w, h) in PARTS[shapes[b] as usize] {
+                self.predict_part(2 * (b & 1) + px, 2 * (b >> 1) + py, w, h);
+            }
+        }
+        Ok(large)
+    }
+
+    /// Reads levels coded with variable lengths. It leaves them and their places in the scan, and gives their number.
+    fn read_run_levels(&mut self, near: i32, max: usize) -> Result<usize> {
+        let codes = self.codes;
+        let token = if near < 0 {
+            codes.dc_token[(max == 8) as usize].read(&mut self.r)
+        } else if near < 2 {
+            codes.token[0].read(&mut self.r)
+        } else if near < 4 {
+            codes.token[1].read(&mut self.r)
+        } else if near < 8 {
+            codes.token[2].read(&mut self.r)
+        } else {
+            match self.r.get(6) as usize {
+                3 => 0,
+                v => v + 4,
+            }
+        };
+        let total = token >> 2;
+        let ones = token & 3;
+        if total == 0 {
+            return Ok(0);
+        }
+        if total > max || ones > total {
+            return err("a block has too many levels");
+        }
+        for i in 0..ones {
+            self.levels[i] = 1 - 2 * self.r.bit() as i32;
+        }
+        let mut size = if total > 10 && ones < 3 { 1 } else { 0 };
+        for i in ones..total {
+            let prefix = self.r.unary()?;
+            if prefix > 24 {
+                return err("a level is too large");
+            }
+            let mut v = (prefix.min(15) << size) as i32;
+            let n = if prefix == 14 && size == 0 {
+                4
+            } else if prefix >= 15 {
+                prefix - 3
+            } else {
+                size
+            };
+            v += self.r.get(n) as i32;
+            if prefix >= 15 && size == 0 {
+                v += 15;
+            }
+            if prefix >= 16 {
+                v += (1 << (prefix - 3)) - 4096;
+            }
+            if i == ones && ones < 3 {
+                v += 2;
+            }
+            let level = if v & 1 == 0 { (v + 2) >> 1 } else { (-v - 1) >> 1 };
+            self.levels[i] = level;
+            if size == 0 {
+                size = 1;
+            }
+            if level.abs() > 3 << (size - 1) && size < 6 {
+                size += 1;
+            }
+        }
+        let mut zeros = 0;
+        if total < max {
+            zeros = match max {
+                4 => codes.dc_zeros[total - 1].read(&mut self.r),
+                8 => codes.dc422_zeros[total - 1].read(&mut self.r),
+                _ => codes.zeros[total - 1].read(&mut self.r),
+            };
+        }
+        if zeros + total > max {
+            return err("a block has too many zeros");
+        }
+        let mut place = zeros + total - 1;
+        self.places[0] = place as u8;
+        for i in 1..total {
+            if zeros > 0 {
+                let run = codes.runs[zeros.min(7) - 1].read(&mut self.r);
+                if run > zeros {
+                    return err("a block has too many zeros");
+                }
+                zeros -= run;
+                place -= run;
+            }
+            place -= 1;
+            self.places[i] = place as u8;
+        }
+        Ok(total)
+    }
+
+    /// Reads levels coded with arithmetic coding. `kind` is the standard's number for the kind of block.
+    fn read_map_levels(&mut self, plane: usize, kind: usize, max: usize) -> usize {
+        const PLACE: [usize; 6] = [0, 15, 29, 44, 47, 0];
+        const SIZE: [usize; 6] = [0, 10, 20, 30, 39, 0];
+        let base = plane * COUNT;
+        let (sig, last, abs) = if kind == 5 {
+            (base + 402, base + 417, base + 426)
+        } else {
+            (base + 105 + PLACE[kind], base + 166 + PLACE[kind], base + 227 + SIZE[kind])
+        };
+        let mut n = 0;
+        let mut i = 0;
+        let mut ended = false;
+        while i < max - 1 {
+            let (s, l) = match kind {
+                5 => (SIG8[i] as usize, LAST8[i] as usize),
+                3 => {
+                    let k = (i / (max / 4)).min(2);
+                    (k, k)
+                }
+                _ => (i, i),
+            };
+            if self.c.bin(&mut self.states[sig + s]) != 0 {
+                self.places[n] = i as u8;
+                n += 1;
+                if self.c.bin(&mut self.states[last + l]) != 0 {
+                    ended = true;
+                    break;
+                }
+            }
+            i += 1;
+        }
+        if !ended {
+            self.places[n] = max as u8 - 1;
+            n += 1;
+        }
+        let mut ones = 0;
+        let mut more = 0;
+        let most = if kind == 3 { 3 } else { 4 };
+        for k in (0..n).rev() {
+            let first = if more > 0 { 0 } else { (1 + ones).min(4) };
+            let mut v = 1i32;
+            if self.c.bin(&mut self.states[abs + first]) == 0 {
+                ones += 1;
+            } else {
+                let at = abs + 5 + more.min(most);
+                v = 2;
+                while v < 15 && self.c.bin(&mut self.states[at]) != 0 {
+                    v += 1;
+                }
+                if v == 15 {
+                    let mut e = 0;
+                    while e < 20 && self.c.bypass() != 0 {
+                        v += 1 << e;
+                        e += 1;
+                    }
+                    while e > 0 {
+                        e -= 1;
+                        v += (self.c.bypass() << e) as i32;
+                    }
+                }
+                more += 1;
+            }
+            self.levels[k] = if self.c.bypass() != 0 { -v } else { v };
+        }
+        n
+    }
+
+    /// Whether a block of DC levels has any, by the arithmetic decoder.
+    fn read_dc_flag(&mut self, plane: usize, kind: usize, bit: u32, intra: bool) -> bool {
+        let mut k = plane * COUNT + 85 + 4 * kind;
+        for i in 0..2 {
+            let set = if self.near[i] == NONE { intra } else { self.grid[self.near[i]].cbp >> bit & 1 != 0 };
+            if set {
+                k += 1 + i;
+            }
+        }
+        let v = self.bin(k) != 0;
+        if v {
+            self.grid[self.at].cbp |= 1 << bit;
+        }
+        v
+    }
+
+    fn near_count(&self, p: usize, at: usize) -> i32 {
+        let n = self.nz[p][at - 1] as i32 + self.nz[p][at - 8] as i32;
+        if n < 64 {
+            (n + 1) >> 1
+        } else {
+            n & 31
+        }
+    }
+
+    /// Reads a 4x4 block, or the rest of one whose DC level comes apart.
+    fn read_small(&mut self, p: usize, block: usize, at: usize, kind: usize, list: usize, qp: usize, exact: bool) -> Result<()> {
+        let skip = if kind == 2 { 0 } else { 1 };
+        let states = if kind == 4 { 0 } else { p };
+        let n = if self.pps.cabac {
+            let k = states * COUNT + 85 + 4 * kind + (self.nz[p][at - 1] != 0) as usize + 2 * (self.nz[p][at - 8] != 0) as usize;
+            if self.bin(k) == 0 {
+                return Ok(());
+            }
+            self.read_map_levels(states, kind, 16 - skip)
+        } else {
+            let near = self.near_count(p, at);
+            self.read_run_levels(near, 16 - skip)?
+        };
+        self.nz[p][at] = n as u8;
+        let scale = &self.scales.small[list * QPS + qp];
+        let c = &mut self.coef[p * 256 + block * 16..p * 256 + block * 16 + 16];
+        for i in 0..n {
+            let to = ZIGZAG4[self.places[i] as usize + skip] as usize;
+            c[to] = if exact {
+                self.levels[i]
+            } else {
+                (self.levels[i].wrapping_mul(scale[to]).wrapping_add(8) >> 4).clamp(-(1 << 21), 1 << 21)
+            };
+        }
+        Ok(())
+    }
+
+    /// Reads the levels of a plane that's coded like luma.
+    fn read_luma(&mut self, p: usize, cbp: u32, big: bool, large: bool, intra: bool, exact: bool) -> Result<()> {
+        let qp = if p == 0 { self.qp } else { self.chroma_qp[p - 1] } as usize;
+        if big {
+            let n = if self.pps.cabac {
+                if self.read_dc_flag(p, 0, 8 + p as u32, true) {
+                    self.read_map_levels(p, 0, 16)
+                } else {
+                    0
+                }
+            } else {
+                let near = self.near_count(p, FIRST);
+                self.read_run_levels(near, 16)?
+            };
+            self.luma_dc[p] = [0; 16];
+            for i in 0..n {
+                self.luma_dc[p][ZIGZAG4[self.places[i] as usize] as usize] = self.levels[i];
+            }
+            if n > 0 && !exact {
+                pix::luma_dc(&mut self.luma_dc[p], self.scales.small[p * QPS + qp][0]);
+            }
+        }
+        let list = if intra { p } else { 3 + p };
+        for b8 in 0..4 {
+            if cbp >> b8 & 1 == 0 {
+                continue;
+            }
+            let first = FIRST + 16 * (b8 >> 1) + 2 * (b8 & 1);
+            if !large {
+                for i in 0..4 {
+                    let at = first + (i & 1) + 8 * (i >> 1);
+                    self.read_small(p, 4 * b8 + i, at, if big { 1 } else { 2 }, list, qp, exact)?;
+                }
+                continue;
+            }
+            let list = 2 * p + if intra { 0 } else { 1 };
+            let base = p * 256 + b8 * 64;
+            if self.pps.cabac {
+                if self.shape.chroma == 3 {
+                    let k = p * COUNT + 460 + (self.nz[p][first - 1] != 0) as usize + 2 * (self.nz[p][first - 8] != 0) as usize;
+                    if self.bin(k) == 0 {
+                        continue;
+                    }
+                }
+                let n = self.read_map_levels(p, 5, 64);
+                for i in [0, 1, 8, 9] {
+                    self.nz[p][first + i] = n as u8;
+                }
+                self.put_large(base, list, qp, n, exact, |i| i);
+            } else {
+                for i in 0..4 {
+                    let at = first + (i & 1) + 8 * (i >> 1);
+                    let near = self.near_count(p, at);
+                    let n = self.read_run_levels(near, 16)?;
+                    self.nz[p][at] = n as u8;
+                    self.put_large(base, list, qp, n, exact, |k| 4 * k + i);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn put_large(&mut self, base: usize, list: usize, qp: usize, n: usize, exact: bool, place: impl Fn(usize) -> usize) {
+        let scale = &self.scales.large[list * QPS + qp];
+        for i in 0..n {
+            let to = ZIGZAG8[place(self.places[i] as usize)] as usize;
+            self.coef[base + to] = if exact {
+                self.levels[i]
+            } else {
+                (self.levels[i].wrapping_mul(scale[to]).wrapping_add(32) >> 6).clamp(-(1 << 21), 1 << 21)
+            };
+        }
+    }
+
+    /// Whether this macroblock's levels are differences of samples.
+    fn is_exact(&self) -> bool {
+        self.sps.lossless_bypass && self.qp == 0
+    }
+
+    fn residual(&mut self, cbp: u32, big: bool, large: bool, intra: bool) -> Result<()> {
+        let exact = self.is_exact();
+        self.read_luma(0, cbp, big, large, intra, exact)?;
+        // The loop filter wants to know which transforms had levels.
+        let mut coded = 0u16;
+        for i in 0..16 {
+            if self.nz[0][FIRST + 8 * (i >> 2) + (i & 3)] != 0 {
+                coded |= 1 << i;
+            }
+        }
+        if large {
+            for m in [0x33u16, 0xcc, 0x3300, 0xcc00] {
+                if coded & m != 0 {
+                    coded |= m;
+                }
+            }
+        }
+        self.grid[self.at].coded = coded;
+        if self.shape.chroma == 0 {
+            return Ok(());
+        }
+        if self.shape.chroma == 3 {
+            self.read_luma(1, cbp, big, large, intra, exact)?;
+            return self.read_luma(2, cbp, big, large, intra, exact);
+        }
+        let tall = self.shape.chroma == 2;
+        let count = if tall { 8 } else { 4 };
+        self.chroma_dc = [[0; 8]; 2];
+        if cbp & 0x30 != 0 {
+            for c in 0..2 {
+                let n = if self.pps.cabac {
+                    if self.read_dc_flag(0, 3, 11 + c as u32, intra) {
+                        self.read_map_levels(0, 3, count)
+                    } else {
+                        0
+                    }
+                } else {
+                    self.read_run_levels(-1, count)?
+                };
+                for i in 0..n {
+                    let to = if tall { DC422[self.places[i] as usize] } else { self.places[i] } as usize;
+                    self.chroma_dc[c][to] = self.levels[i];
+                }
+                if n > 0 && !exact {
+                    let list = if intra { 1 + c } else { 4 + c };
+                    let qp = self.chroma_qp[c] as usize;
+                    if tall {
+                        pix::chroma_dc422(&mut self.chroma_dc[c], self.scales.small[list * QPS + qp + 3][0]);
+                    } else {
+                        pix::chroma_dc(&mut self.chroma_dc[c], self.scales.small[list * QPS + qp][0]);
+                    }
+                }
+            }
+        }
+        if cbp & 0x20 != 0 {
+            for c in 0..2 {
+                let list = if intra { 1 + c } else { 4 + c };
+                for b in 0..count {
+                    let at = FIRST + 8 * (b >> 1) + (b & 1);
+                    self.read_small(1 + c, b, at, 4, list, self.chroma_qp[c] as usize, exact)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Predicts what's intra, and adds the residual.
+    fn rebuild(&mut self, t: u32, cbp: u32, big: bool, large: bool, intra: bool) -> Result<()> {
+        let exact = self.is_exact();
+        let like_luma = if self.shape.chroma == 3 { 3 } else { 1 };
+        for p in 0..like_luma {
+            let stride = self.shape.stride(p);
+            let at = self.y * 16 * stride + self.x * 16;
+            if big {
+                let mode = (t - 101) & 3;
+                self.check_edges(mode)?;
+                pix::predict16(&mut self.pic.planes[p], at, stride, mode, self.open[0], self.open[1]);
+                let way = if exact && mode < 2 { mode + 1 } else { 0 };
+                if way != 0 {
+                    self.add_whole(p, at, stride, way);
+                    continue;
+                }
+                for b in 0..16 {
+                    let (x, y) = (BLOCK_X[b] as usize, BLOCK_Y[b] as usize);
+                    let dc = self.luma_dc[p][4 * y + x];
+                    self.coef[p * 256 + b * 16] = dc.clamp(-(1 << 21), 1 << 21);
+                    self.add_small(p, b, at + 4 * y * stride + 4 * x, stride, self.nz[p][FIRST + 8 * y + x] != 0, exact);
+                }
+            } else if intra && large {
+                for b in 0..4 {
+                    let (x, y) = (b & 1, b >> 1);
+                    let mode = self.modes[FIRST + 16 * y + 2 * x] as u32;
+                    let to = at + 8 * y * stride + 8 * x;
+                    self.intra8(p, to, stride, b, mode);
+                    if cbp >> b & 1 != 0 {
+                        let c = &mut self.coef[p * 256 + b * 64..p * 256 + b * 64 + 64];
+                        let out = &mut self.pic.planes[p];
+                        if exact {
+                            pix::add_plain(out, to, stride, c, 8, if mode < 2 { mode + 1 } else { 0 });
+                        } else {
+                            pix::add8(out, to, stride, c);
+                        }
+                    }
+                }
+            } else if intra {
+                for b in 0..16 {
+                    let (x, y) = (BLOCK_X[b] as usize, BLOCK_Y[b] as usize);
+                    let mode = self.modes[FIRST + 8 * y + x] as u32;
+                    let to = at + 4 * y * stride + 4 * x;
+                    self.intra4(p, to, stride, x, y, mode);
+                    if self.nz[p][FIRST + 8 * y + x] != 0 {
+                        let c = &mut self.coef[p * 256 + b * 16..p * 256 + b * 16 + 16];
+                        let out = &mut self.pic.planes[p];
+                        if exact {
+                            pix::add_plain(out, to, stride, c, 4, if mode < 2 { mode + 1 } else { 0 });
+                        } else {
+                            pix::add4(out, to, stride, c);
+                        }
+                    }
+                }
+            } else if cbp & 15 != 0 {
+                for b in 0..4 {
+                    if cbp >> b & 1 == 0 {
+                        continue;
+                    }
+                    let first = FIRST + 16 * (b >> 1) + 2 * (b & 1);
+                    let to = at + 8 * (b >> 1) * stride + 8 * (b & 1);
+                    if large {
+                        let n = &self.nz[p];
+                        if n[first] | n[first + 1] | n[first + 8] | n[first + 9] != 0 {
+                            let c = &mut self.coef[p * 256 + b * 64..p * 256 + b * 64 + 64];
+                            let out = &mut self.pic.planes[p];
+                            if exact {
+                                pix::add_plain(out, to, stride, c, 8, 0);
+                            } else {
+                                pix::add8(out, to, stride, c);
+                            }
+                        }
+                        continue;
+                    }
+                    for i in 0..4 {
+                        let (x, y) = (i & 1, i >> 1);
+                        let some = self.nz[p][first + 8 * y + x] != 0;
+                        if some {
+                            self.add_small(p, 4 * b + i, to + 4 * y * stride + 4 * x, stride, true, exact);
+                        }
+                    }
+                }
+            }
+        }
+        if self.shape.chroma == 1 || self.shape.chroma == 2 {
+            self.rebuild_chroma(cbp, intra, exact)?;
+        }
+        Ok(())
+    }
+
+    fn check_edges(&self, mode: u32) -> Result<()> {
+        let fine = match mode {
+            0 => self.open[1],
+            1 => self.open[0],
+            2 => true,
+            _ => self.open[0] && self.open[1] && self.open[3],
+        };
+        if fine {
+            Ok(())
+        } else {
+            err("a macroblock is predicted from samples that aren't there")
+        }
+    }
+
+    /// Adds a 4x4 block. `many` is false if it can only have a DC level.
+    fn add_small(&mut self, p: usize, block: usize, to: usize, stride: usize, many: bool, exact: bool) {
+        let c = &mut self.coef[p * 256 + block * 16..p * 256 + block * 16 + 16];
+        let out = &mut self.pic.planes[p];
+        if !many && c[0] == 0 {
+            return;
+        }
+        if exact {
+            pix::add_plain(out, to, stride, c, 4, 0);
+        } else if many {
+            pix::add4(out, to, stride, c);
+        } else {
+            pix::add4_flat(out, to, stride, c);
+        }
+    }
+
+    /// Adds untransformed differences that go on across all of a 16x16 block.
+    fn add_whole(&mut self, p: usize, at: usize, stride: usize, way: u32) {
+        let mut d = [0i32; 256];
+        for b in 0..16 {
+            let (x, y) = (BLOCK_X[b] as usize, BLOCK_Y[b] as usize);
+            let c = &mut self.coef[p * 256 + b * 16..p * 256 + b * 16 + 16];
+            c[0] = self.luma_dc[p][4 * y + x];
+            for i in 0..16 {
+                d[(4 * y + (i >> 2)) * 16 + 4 * x + (i & 3)] = c[i];
+            }
+            c.fill(0);
+        }
+        pix::add_plain(&mut self.pic.planes[p], at, stride, &mut d, 16, way);
+    }
+
+    fn intra4(&mut self, p: usize, at: usize, stride: usize, x: usize, y: usize, mode: u32) {
+        let d = &mut self.pic.planes[p];
+        let left = x > 0 || self.open[0];
+        let top = y > 0 || self.open[1];
+        let corner = match (x > 0, y > 0) {
+            (true, true) => true,
+            (true, false) => self.open[1],
+            (false, true) => self.open[0],
+            _ => self.open[3],
+        };
+        let right = if y == 0 {
+            self.open[if x == 3 { 2 } else { 1 }]
+        } else {
+            x < 3 && ORDER[4 * (y - 1) + x + 1] < ORDER[4 * y + x]
+        };
+        let mut e = [128i32; 13];
+        if left {
+            for i in 0..4 {
+                e[3 - i] = d[at + i * stride - 1] as i32;
+            }
+        }
+        if corner {
+            e[4] = d[at - stride - 1] as i32;
+        }
+        if top {
+            for i in 0..4 {
+                e[5 + i] = d[at - stride + i] as i32;
+            }
+            for i in 4..8 {
+                e[5 + i] = if right { d[at - stride + i] as i32 } else { e[8] };
+            }
+        }
+        pix::predict4(d, at, stride, mode, &e, left, top);
+    }
+
+    fn intra8(&mut self, p: usize, at: usize, stride: usize, b: usize, mode: u32) {
+        let d = &mut self.pic.planes[p];
+        let (x, y) = (b & 1, b >> 1);
+        let left = x > 0 || self.open[0];
+        let top = y > 0 || self.open[1];
+        let corner = match b {
+            0 => self.open[3],
+            1 => self.open[1],
+            2 => self.open[0],
+            _ => true,
+        };
+        let right = match b {
+            0 => self.open[1],
+            1 => self.open[2],
+            2 => true,
+            _ => false,
+        };
+        let mut e = [128i32; 25];
+        if left {
+            for i in 0..8 {
+                e[7 - i] = d[at + i * stride - 1] as i32;
+            }
+        }
+        if corner {
+            e[8] = d[at - stride - 1] as i32;
+        }
+        if top {
+            for i in 0..8 {
+                e[9 + i] = d[at - stride + i] as i32;
+            }
+            for i in 8..16 {
+                e[9 + i] = if right { d[at - stride + i] as i32 } else { e[16] };
+            }
+        }
+        pix::smooth8(&mut e, left, top, corner);
+        pix::predict8(d, at, stride, mode, &e, left, top);
+    }
+
+    fn rebuild_chroma(&mut self, cbp: u32, intra: bool, exact: bool) -> Result<()> {
+        let (_, h) = self.shape.block(1);
+        let stride = self.shape.stride(1);
+        let at = self.y * h * stride + self.x * 8;
+        let mode = self.grid[self.at].chroma_mode as u32;
+        if intra {
+            self.check_edges([2, 1, 0, 3][mode as usize])?;
+        }
+        for p in 1..3 {
+            if intra {
+                pix::predict_chroma(&mut self.pic.planes[p], at, stride, h, mode, self.open[0], self.open[1]);
+            }
+            if cbp & 0x30 == 0 {
+                continue;
+            }
+            if exact && intra && (mode == 1 || mode == 2) {
+                self.add_chroma_whole(p, at, stride, h, mode);
+                continue;
+            }
+            for b in 0..h / 2 {
+                let (x, y) = (b & 1, b >> 1);
+                self.coef[p * 256 + b * 16] = self.chroma_dc[p - 1][b].clamp(-(1 << 21), 1 << 21);
+                let many = self.nz[p][FIRST + 8 * y + x] != 0;
+                self.add_small(p, b, at + 4 * y * stride + 4 * x, stride, many, exact);
+            }
+        }
+        Ok(())
+    }
+
+    fn add_chroma_whole(&mut self, p: usize, at: usize, stride: usize, h: usize, mode: u32) {
+        let mut d = [0i32; 128];
+        for b in 0..h / 2 {
+            let (x, y) = (b & 1, b >> 1);
+            let c = &mut self.coef[p * 256 + b * 16..p * 256 + b * 16 + 16];
+            c[0] = self.chroma_dc[p - 1][b];
+            for i in 0..16 {
+                d[(4 * y + (i >> 2)) * 8 + 4 * x + (i & 3)] = c[i];
+            }
+            c.fill(0);
+        }
+        let out = &mut self.pic.planes[p];
+        for y in 0..h {
+            for x in 0..8 {
+                let i = 8 * y + x;
+                if mode == 1 && x > 0 {
+                    d[i] = d[i].wrapping_add(d[i - 1]);
+                } else if mode == 2 && y > 0 {
+                    d[i] = d[i].wrapping_add(d[i - 8]);
+                }
+                let q = &mut out[at + y * stride + x];
+                *q = pix::clip((*q as i32).wrapping_add(d[i]));
+            }
+        }
+    }
+}

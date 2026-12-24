@@ -1,0 +1,132 @@
+//! The arithmetic decoder of H.264.
+
+use crate::h264tab::{AFTER_LPS, LPS};
+
+pub struct Cabac<'a> {
+    bytes: &'a [u8],
+    at: usize,
+    range: u32,
+    /// The offset, with `spare` more bits below it.
+    value: u64,
+    spare: u32,
+}
+
+/// The number of contexts for each colour plane.
+pub const COUNT: usize = 464;
+
+impl<'a> Cabac<'a> {
+    pub fn new(bytes: &'a [u8], at: usize) -> Cabac<'a> {
+        let mut c = Cabac { bytes, at, range: 510, value: 0, spare: 0 };
+        for _ in 0..6 {
+            c.value = c.value << 8 | c.next_byte();
+        }
+        c.spare = 48 - 9;
+        c
+    }
+
+    #[inline]
+    fn next_byte(&mut self) -> u64 {
+        let v = if self.at < self.bytes.len() { self.bytes[self.at] } else { 0 };
+        self.at += 1;
+        v as u64
+    }
+
+    #[inline]
+    fn fill(&mut self) {
+        if self.spare < 16 {
+            if self.at + 4 <= self.bytes.len() {
+                let b = &self.bytes[self.at..self.at + 4];
+                self.value = self.value << 32 | u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as u64;
+                self.at += 4;
+            } else {
+                for _ in 0..4 {
+                    self.value = self.value << 8 | self.next_byte();
+                }
+            }
+            self.spare += 32;
+        }
+    }
+
+    /// Whether it read well past the end, which only happens in damaged data.
+    pub fn overread(&self) -> bool {
+        self.at > self.bytes.len() + 12
+    }
+
+    /// Decodes one bin with a context. The state's lowest bit is the likely symbol.
+    #[inline]
+    pub fn bin(&mut self, state: &mut u8) -> u32 {
+        let s = *state;
+        let less = LPS[(s >> 1) as usize & 63][(self.range >> 6) as usize & 3] as u32;
+        let range = self.range - less;
+        let edge = (range as u64) << self.spare;
+        let mut bin = (s & 1) as u32;
+        if self.value < edge {
+            if s < 124 {
+                *state = s + 2;
+            }
+            if range >= 256 {
+                self.range = range;
+                return bin;
+            }
+            self.range = range << 1;
+            self.spare -= 1;
+        } else {
+            self.value -= edge;
+            bin ^= 1;
+            *state = if s < 2 { s ^ 1 } else { AFTER_LPS[(s >> 1) as usize & 63] << 1 | s & 1 };
+            let shift = less.leading_zeros() - 23;
+            self.range = less << shift;
+            self.spare -= shift;
+        }
+        self.fill();
+        bin
+    }
+
+    #[inline]
+    pub fn bypass(&mut self) -> u32 {
+        self.spare -= 1;
+        let edge = (self.range as u64) << self.spare;
+        let bin = if self.value >= edge {
+            self.value -= edge;
+            1
+        } else {
+            0
+        };
+        self.fill();
+        bin
+    }
+
+    /// Decodes the bin that tells of an end.
+    pub fn terminate(&mut self) -> bool {
+        self.range -= 2;
+        let edge = (self.range as u64) << self.spare;
+        if self.value >= edge {
+            return true;
+        }
+        if self.range < 256 {
+            self.range <<= 1;
+            self.spare -= 1;
+            self.fill();
+        }
+        false
+    }
+
+    /// Where the bytes after the end start.
+    pub fn end(&self) -> usize {
+        (self.at * 8 - self.spare as usize + 7 + 7) / 8
+    }
+
+    pub fn restart(&mut self, at: usize) {
+        *self = Cabac::new(self.bytes, at);
+    }
+}
+
+/// The state of a context at the start of a slice.
+pub fn first_state(m: i8, n: i8, qp: i32) -> u8 {
+    let v = (((m as i32 * qp.clamp(0, 51)) >> 4) + n as i32).clamp(1, 126);
+    if v <= 63 {
+        ((63 - v) << 1) as u8
+    } else {
+        ((v - 64) << 1 | 1) as u8
+    }
+}
