@@ -385,6 +385,54 @@ NEAR = {
     "mp3-encode-half": (PCM + " -ar 24000 -b:a 80k", "@mp3", 20),
 }
 
+# What ffprobe says must be the same to the letter. `%` stands for the file.
+STREAMS = "-show_format -show_streams"
+PROBE = {
+    "default": (f"{STREAMS} %", "av.mp4 av.mkv stereo.mp3 stereo.wav s24.wav ima.wav alaw.wav stereo.flac rgb1.png"),
+    "json": (f"{STREAMS} -of json %", "av.mp4 stereo.wav"),
+    "json-compact": (f"{STREAMS} -of json=c=1 %", "av.mkv stereo.wav"),
+    "csv": (f"{STREAMS} -of csv %", "av.mp4 stereo.mp3"),
+    "compact": (f"{STREAMS} -of compact=nk=1:p=0 %", "av.mkv stereo.flac"),
+    "flat": (f"{STREAMS} -of flat %", "av.mp4 stereo.wav"),
+    "ini": (f"{STREAMS} -of ini %", "av.mkv stereo.wav"),
+    "bare": ("-show_entries format=duration -of default=nw=1:nk=1 %", "av.mp4 av.mkv av.ts stereo.mp3 both.avi stereo.wav six.m4a"),
+    "some": ("-show_entries stream=index,codec_name:stream_tags=language -of csv=p=0 %", "av.mp4 stereo.wav"),
+    "packets": ("-show_entries packet=stream_index,pts,pts_time,dts,duration,size,pos -of csv %", "av.mp4 frag.mp4 stereo.mp3 stereo.aac stereo.wav both.avi stereo.flac vp9.webm"),
+    "frames": ("-show_entries frame=media_type,key_frame,pts,pts_time,pkt_dts,duration,pkt_pos,pkt_size,pict_type,nb_samples -of csv %", "av.mp4 av.mkv both.avi mp3.mp4 vbr.mp3 stereo.wav"),
+    "count": ("-count_frames -count_packets -show_entries stream=nb_read_frames,nb_read_packets %", "av.mp4 av.mkv stereo.mp3"),
+}
+
+# Packets are copied, and must have the same times and sizes afterwards.
+LISTS = {
+    "same.txt": "file 'vp9.webm'\nfile 'vp9.webm'\n",
+    "sound.txt": "file 'stereo.wav'\nfile 'stereo.wav'\n",
+    "motion.txt": "file 'both.avi'\nfile 'both.avi'\n",
+}
+COPY = {
+    "mp4-mkv": ("-i av.mp4", "mkv"),
+    "mkv-mkv": ("-i av.mkv", "mkv"),
+    "mkv-mp4": ("-i av.mkv", "mp4"),
+    "mkv-mov": ("-i av.mkv", "mov"),
+    "mkv-ts": ("-i av.mkv", "ts"),
+    "avi-mp4": ("-i both.avi", "mp4"),
+    "frag-mkv": ("-i frag.mp4", "mkv"),
+    "webm-mkv": ("-i vp9.webm", "mkv"),
+    "aac-mp4": ("-i stereo.aac", "mp4"),
+    "mp3-mkv": ("-i stereo.mp3", "mkv"),
+    "seek-mkv": ("-ss 0.5 -i av.mp4", "mkv"),
+    "seek-mkv-mkv": ("-ss 0.3 -i av.mkv", "mkv"),
+    "seek-mp4": ("-ss 0.4 -i av.mkv", "mp4"),
+    "seek-ts": ("-ss 0.3 -i av.mp4", "ts"),
+    "late-mp4": ("-i av.mp4 -ss 0.5", "mp4"),
+    "late-avi-mp4": ("-i both.avi -ss 0.5", "mp4"),
+    "short": ("-i av.mp4 -t 0.5", "mkv"),
+    "shortest": ("-i av.mp4 -i stereo.wav -map 0:v -map 1:a -shortest", "mkv"),
+    "offset": ("-i av.mp4 -itsoffset 0.5 -i stereo.wav -map 0:v -map 1:a", "mkv"),
+    "concat": ("-f concat -i same.txt", "mkv"),
+    "concat-wav": ("-f concat -i sound.txt", "wav"),
+    "concat-avi": ("-f concat -i motion.txt", "avi"),
+}
+
 # Streams with one feature each, made by x264.
 P420 = "-pix_fmt yuv420p"
 FADE = "-vf fade=in:0:12,fade=out:13:12"
@@ -575,6 +623,31 @@ def main():
         else:
             far = length != len(by)
         check(name, d >= least and not far, f"{d:.1f} dB, {length or len(bx)} and {len(by)} bytes")
+    ref_probe = a.reference[: -len("ffmpeg")] + "ffprobe -v error"
+    our_probe = os.path.join(os.path.abspath(a.ours), "ffprobe") + " -v error"
+    for name, (args, files) in PROBE.items():
+        for f in files.split():
+            full = f"probe-{name}-{f}"
+            if not chosen(full):
+                continue
+            x, y = (run(f"{p} {args.replace('%', f)}", work) for p in (ref_probe, our_probe))
+            # Side data, which ours doesn't show, leaves commas behind.
+            fx, fy = ([r.rstrip(",") for r in t.stdout.splitlines()] for t in (x, y))
+            rows = [(p, q) for p, q in zip(fx, fy) if p != q]
+            why = f"want {rows[0][0]}\n     got  {rows[0][1]}" if rows else y.stderr.strip()[:300]
+            check(full, fx == fy and fx, why)
+    for f, text in LISTS.items():
+        open(f"{work}/{f}", "w").write(text)
+    show = "-show_entries packet=stream_index,pts_time,dts_time,duration_time,size -of csv=p=0"
+    for name, (args, ext) in COPY.items():
+        full = f"copy-{name}"
+        if not chosen(full):
+            continue
+        run(f"{ref} {args} -c copy ref-copy.{ext}", work)
+        y = run(f"{ours} {args} -c copy our-copy.{ext}", work)
+        x, z = (run(f"{ref_probe} {show} {p}-copy.{ext}", work).stdout for p in ("ref", "our"))
+        same = sum(1 for p, q in zip(x.splitlines(), z.splitlines()) if p == q)
+        check(full, x == z and x, y.stderr.strip()[:300] or f"{same} of {len(x.splitlines())} packets agree")
     for name, args in H264.items():
         if not chosen("h264-" + name):
             continue

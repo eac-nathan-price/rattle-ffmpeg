@@ -1,6 +1,8 @@
 //! The `ffprobe` program: tells what is in a file, in a form that other programs can read.
 
-use crate::describe::{display_aspect, matrix_name, picture_info, print_input, range_name};
+use crate::describe::{
+    display_aspect, file_rate, is_progressive, is_unplaced, picture_info, print_input, range_of, samples_name, space_name,
+};
 use crate::listing;
 use crate::options::{covers, log_level, Group, Opt, ERROR, INFO};
 use crate::transcode::open_source;
@@ -12,8 +14,7 @@ use avutil::dict::Dict;
 use avutil::error::{fail, Result};
 use avutil::frame::{Frame, Packet, PictureType};
 use avutil::pixfmt::PixFmt;
-use avutil::rational::{Rational, NOPTS};
-use avutil::samplefmt::SampleFmt;
+use avutil::rational::{rescale, Rational, NOPTS};
 use avutil::stream::{layout_name, CodecId, MediaType, StreamInfo};
 
 #[derive(Debug, Clone)]
@@ -22,6 +23,8 @@ enum Value {
     Number(String),
     /// Left out of JSON, and written as `N/A` elsewhere.
     Missing,
+    /// Left out of JSON, and written as this elsewhere.
+    Unknown(&'static str),
 }
 
 #[derive(Debug, Clone)]
@@ -42,6 +45,15 @@ impl Section {
 
     fn number(&mut self, k: &str, v: i64) {
         self.fields.push((k.to_string(), Value::Number(format!("{}", v))));
+    }
+
+    /// A name, unless it's one that stands for nothing.
+    fn name(&mut self, k: &str, v: &str) {
+        match v {
+            "" | "unknown" => self.fields.push((k.to_string(), Value::Unknown("unknown"))),
+            "unspecified" => self.fields.push((k.to_string(), Value::Unknown("unspecified"))),
+            _ => self.text(k, v),
+        }
     }
 
     fn missing(&mut self, k: &str) {
@@ -223,20 +235,15 @@ fn stream_section(i: usize, s: &StreamInfo, c: &dyn Demuxer, packets: Option<u64
         o.text("codec_name", s.codec.name());
         o.text("codec_long_name", s.codec.long_name());
     } else {
-        o.missing("codec_name");
-        o.missing("codec_long_name");
+        o.name("codec_name", "");
+        o.name("codec_long_name", "");
     }
-    if s.profile.is_empty() {
-        o.missing("profile");
-    } else {
-        o.text("profile", &s.profile);
-    }
+    o.name("profile", &s.profile);
     o.text("codec_type", s.kind.name());
-    let mut n = 0u32;
+    let n = CodecId::tag_number(&s.tag);
     let mut shown = String::new();
     for k in 0..4 {
-        let b = if k < s.tag.len() { s.tag.as_bytes()[k] } else { 0 };
-        n |= (b as u32) << (8 * k);
+        let b = (n >> (8 * k) & 255) as u8;
         shown.push_str(&if b.is_ascii_alphanumeric() || b" -_.".contains(&b) { format!("{}", b as char) } else { format!("[{}]", b) });
     }
     o.text("codec_tag_string", &shown);
@@ -244,7 +251,7 @@ fn stream_section(i: usize, s: &StreamInfo, c: &dyn Demuxer, packets: Option<u64
     if s.kind == MediaType::Video {
         o.number("width", s.width as i64);
         o.number("height", s.height as i64);
-        let (cw, ch) = if s.codec == CodecId::RawVideo { (0, 0) } else { (s.width, s.height) };
+        let (cw, ch) = (s.width, s.height);
         o.number("coded_width", cw as i64);
         o.number("coded_height", ch as i64);
         o.number("closed_captions", 0);
@@ -257,38 +264,37 @@ fn stream_section(i: usize, s: &StreamInfo, c: &dyn Demuxer, packets: Option<u64
             o.missing("sample_aspect_ratio");
             o.missing("display_aspect_ratio");
         }
-        if s.pix_fmt == PixFmt::None {
-            o.missing("pix_fmt");
-        } else {
-            o.text("pix_fmt", s.pix_fmt.name());
-        }
+        o.name("pix_fmt", if s.pix_fmt == PixFmt::None { "" } else { s.pix_fmt.name() });
         o.number("level", if s.level == 0 { -99 } else { s.level as i64 });
-        for (k, v) in [("color_range", range_name(s.color.range, s.pix_fmt)), ("color_space", matrix_name(s.color.matrix))] {
-            if v == "unknown" {
-                o.missing(k);
-            } else {
-                o.text(k, v);
-            }
+        o.name("color_range", range_of(s));
+        o.name("color_space", space_name(s));
+        o.name("color_transfer", "");
+        o.name("color_primaries", "");
+        o.name("chroma_location", chroma_place(s));
+        o.name("field_order", if is_progressive(s) { "progressive" } else { "" });
+        o.number("refs", 1);
+        if s.codec == CodecId::H264 {
+            let sized = s.extradata.len() > 4 && s.extradata[0] == 1;
+            o.text("is_avc", if sized { "true" } else { "false" });
+            o.text("nal_length_size", &format!("{}", if sized { (s.extradata[4] & 3) + 1 } else { 0 }));
         }
     } else if s.kind == MediaType::Audio {
-        if s.sample_fmt == SampleFmt::None {
-            o.missing("sample_fmt");
-        } else {
-            o.text("sample_fmt", s.sample_fmt.name());
-        }
+        o.name("sample_fmt", samples_name(s));
         o.text("sample_rate", &format!("{}", s.sample_rate));
         o.number("channels", s.channels as i64);
-        if s.channels > 0 && s.channels <= 2 {
-            o.text("channel_layout", &layout_name(s.channels));
-        } else {
-            o.missing("channel_layout");
-        }
-        o.number("bits_per_sample", s.bits_per_sample as i64);
-        o.number("initial_padding", 0);
+        o.name("channel_layout", &if is_unplaced(s) { String::new() } else { layout_name(s.channels) });
+        let bits = match s.codec {
+            CodecId::AdpcmImaWav | CodecId::AdpcmMs => 4,
+            codec => codec.pcm_bits(),
+        };
+        o.number("bits_per_sample", bits as i64);
+        o.number("initial_padding", if c.container().format == "matroska" { s.priming as i64 } else { 0 });
     }
-    let by_id = c.container().format == "mp4" || c.container().format == "mpegts";
-    if by_id {
-        o.text("id", &format!("0x{:x}", i + 1));
+    if c.container().format == "mpegts" {
+        o.text("ts_packetsize", "188");
+    }
+    if s.id > 0 {
+        o.text("id", &format!("0x{:x}", s.id));
     } else {
         o.missing("id");
     }
@@ -296,8 +302,10 @@ fn stream_section(i: usize, s: &StreamInfo, c: &dyn Demuxer, packets: Option<u64
     o.text("r_frame_rate", &ratio(rate, '/'));
     o.text("avg_frame_rate", &ratio(rate, '/'));
     o.text("time_base", &ratio(s.time_base, '/'));
-    o.ts("start_pts", s.start_time);
-    o.seconds("start_time", s.start_time, s.time_base);
+    // Raw sound in WAV has no times of its own.
+    let start = if c.container().format == "wav" { NOPTS } else { s.start_time };
+    o.ts("start_pts", start);
+    o.seconds("start_time", start, s.time_base);
     o.ts("duration_ts", s.duration);
     o.seconds("duration", s.duration, s.time_base);
     if s.bit_rate > 0 {
@@ -306,7 +314,12 @@ fn stream_section(i: usize, s: &StreamInfo, c: &dyn Demuxer, packets: Option<u64
         o.missing("bit_rate");
     }
     o.missing("max_bit_rate");
-    o.missing("bits_per_raw_sample");
+    match s.codec {
+        CodecId::H264 | CodecId::Mjpeg => o.text("bits_per_raw_sample", "8"),
+        CodecId::PcmS24le | CodecId::PcmS24be => o.text("bits_per_raw_sample", "24"),
+        CodecId::Flac => o.text("bits_per_raw_sample", &format!("{}", s.bits_per_sample)),
+        _ => o.missing("bits_per_raw_sample"),
+    }
     if s.frames > 0 {
         o.text("nb_frames", &format!("{}", s.frames));
     } else {
@@ -326,7 +339,7 @@ fn stream_section(i: usize, s: &StreamInfo, c: &dyn Demuxer, packets: Option<u64
     let mut d = Section::new("disposition");
     for k in [
         "default", "dub", "original", "comment", "lyrics", "karaoke", "forced", "hearing_impaired", "visual_impaired",
-        "clean_effects", "attached_pic", "timed_thumbnails", "captions", "descriptions", "metadata", "dependent",
+        "clean_effects", "attached_pic", "timed_thumbnails", "non_diegetic", "captions", "descriptions", "metadata", "dependent",
         "still_image",
     ] {
         let named = c.container().format == "mp4" || c.container().format == "matroska";
@@ -335,6 +348,27 @@ fn stream_section(i: usize, s: &StreamInfo, c: &dyn Demuxer, packets: Option<u64
     o.subs.push(d);
     o.tags(&s.metadata);
     o
+}
+
+/// Where the samples of color lie among those of brightness.
+fn chroma_place(s: &StreamInfo) -> &'static str {
+    match s.codec {
+        CodecId::H264 => "left",
+        CodecId::Mjpeg => "center",
+        CodecId::RawVideo if s.tag == "I420" => "center",
+        _ => "unspecified",
+    }
+}
+
+/// How sure the format is, going by the file's content.
+fn score(format: &str) -> i64 {
+    match format {
+        "mp3" | "adts" | "h264" | "bmp_pipe" | "mjpeg" => 51,
+        "ppm_pipe" | "pgm_pipe" => 52,
+        "wav" | "png_pipe" | "qoi_pipe" => 99,
+        "mpegts" | "image2" => 50,
+        _ => 100,
+    }
 }
 
 fn format_section(url: &str, d: &dyn Demuxer) -> Section {
@@ -348,6 +382,12 @@ fn format_section(url: &str, d: &dyn Demuxer) -> Section {
         "matroska" => ("matroska,webm", "Matroska / WebM"),
         "lavfi" => ("lavfi", "Libavfilter virtual input device"),
         "adts" => ("aac", "raw ADTS AAC (Advanced Audio Coding)"),
+        "mp3" => ("mp3", "MP2/3 (MPEG audio layer 2/3)"),
+        "png_pipe" => ("png_pipe", "piped png sequence"),
+        "bmp_pipe" => ("bmp_pipe", "piped bmp sequence"),
+        "ppm_pipe" => ("ppm_pipe", "piped ppm sequence"),
+        "pgm_pipe" => ("pgm_pipe", "piped pgm sequence"),
+        "qoi_pipe" => ("qoi_pipe", "piped qoi sequence"),
         other => match find_format(other) {
             Some(f) => (f.name, f.long_name),
             None => (other, other),
@@ -356,18 +396,19 @@ fn format_section(url: &str, d: &dyn Demuxer) -> Section {
     o.text("format_name", name);
     o.text("format_long_name", long);
     const MICROS: Rational = Rational::new(1, 1_000_000);
-    o.seconds("start_time", c.start_time, MICROS);
+    o.seconds("start_time", if c.format == "wav" { NOPTS } else { c.start_time }, MICROS);
     o.seconds("duration", c.duration, MICROS);
     match std::fs::metadata(url) {
         Ok(m) if m.is_file() => o.text("size", &format!("{}", m.len())),
         _ => o.missing("size"),
     }
-    if c.bit_rate > 0 {
-        o.text("bit_rate", &format!("{}", c.bit_rate));
+    let rate = file_rate(url, c);
+    if rate > 0 {
+        o.text("bit_rate", &format!("{}", rate));
     } else {
         o.missing("bit_rate");
     }
-    o.number("probe_score", 100);
+    o.number("probe_score", score(c.format));
     o.tags(&c.metadata);
     o
 }
@@ -394,33 +435,51 @@ fn packet_section(p: &Packet, s: &StreamInfo) -> Section {
     o
 }
 
-fn frame_section(f: &Frame, p: &Packet, stream: usize, s: &StreamInfo) -> Section {
+/// The packet that a frame was in.
+#[derive(Clone, Copy)]
+struct Origin {
+    pts: i64,
+    pos: i64,
+    size: usize,
+}
+
+/// `dts` is the time of the packet that made the decoder give the frame.
+fn frame_section(f: &Frame, from: Option<Origin>, dts: i64, duration: i64, stream: usize, s: &StreamInfo) -> Section {
     let tb = s.time_base;
     let mut o = Section::new("frame");
     o.text("media_type", s.kind.name());
     o.number("stream_index", stream as i64);
     let (key, duration) = match f {
         Frame::Video(v) => (v.key, v.duration),
-        Frame::Audio(_) => (true, p.duration),
+        Frame::Audio(_) => (true, duration),
     };
     o.number("key_frame", key as i64);
     let pts = f.pts();
     o.ts("pts", pts);
     o.seconds("pts_time", pts, tb);
-    o.ts("pkt_dts", p.dts);
-    o.seconds("pkt_dts_time", p.dts, tb);
+    o.ts("pkt_dts", dts);
+    o.seconds("pkt_dts_time", dts, tb);
     o.ts("best_effort_timestamp", pts);
     o.seconds("best_effort_timestamp_time", pts, tb);
     let d = if duration > 0 { duration } else { NOPTS };
     o.ts("duration", d);
     o.seconds("duration_time", d, tb);
-    o.text("pkt_pos", &format!("{}", p.pos));
-    o.text("pkt_size", &format!("{}", p.bytes.len()));
+    match from {
+        Some(p) if p.pos >= 0 => o.text("pkt_pos", &format!("{}", p.pos)),
+        _ => o.missing("pkt_pos"),
+    }
+    match from {
+        Some(p) => o.text("pkt_size", &format!("{}", p.size)),
+        None => o.missing("pkt_size"),
+    }
     match f {
         Frame::Video(v) => {
             let i = picture_info(s, v);
             o.number("width", v.width as i64);
             o.number("height", v.height as i64);
+            for k in ["crop_top", "crop_bottom", "crop_left", "crop_right"] {
+                o.number(k, 0);
+            }
             o.text("pix_fmt", v.fmt.name());
             if i.sar.is_valid() {
                 o.text("sample_aspect_ratio", &ratio(i.sar, ':'));
@@ -436,15 +495,58 @@ fn frame_section(f: &Frame, p: &Packet, stream: usize, s: &StreamInfo) -> Sectio
             o.number("interlaced_frame", 0);
             o.number("top_field_first", 0);
             o.number("repeat_pict", 0);
+            let mut like = s.clone();
+            like.pix_fmt = v.fmt;
+            like.color = i.color;
+            o.name("color_range", range_of(&like));
+            o.name("color_space", space_name(&like));
+            o.name("color_primaries", "");
+            o.name("color_transfer", "");
+            o.name("chroma_location", chroma_place(s));
         }
         Frame::Audio(a) => {
-            o.text("sample_fmt", a.fmt().name());
+            o.name("sample_fmt", samples_name(s));
             o.number("nb_samples", a.count() as i64);
             o.number("channels", a.channels as i64);
-            o.text("channel_layout", &layout_name(a.channels));
+            o.name("channel_layout", &if is_unplaced(s) { String::new() } else { layout_name(a.channels) });
         }
     }
     o
+}
+
+fn origin_of(list: &[Origin], pts: i64) -> Option<Origin> {
+    for o in list {
+        if o.pts == pts {
+            return Some(*o);
+        }
+    }
+    None
+}
+
+/// Takes away the samples that a player leaves out. It gives false if none are left.
+fn trim(f: &mut Frame, p: &Packet, lead: &mut usize, s: &StreamInfo, duration: &mut i64, dts: &mut i64) -> bool {
+    let a = match f {
+        Frame::Audio(a) => a,
+        Frame::Video(_) => return true,
+    };
+    if *lead == 0 && p.trim == 0 {
+        return true;
+    }
+    let each = Rational::new(1, a.sample_rate as i64);
+    let n = a.count();
+    let tail = p.trim.min(n);
+    a.samples = a.samples.slice(0, (n - tail) * a.channels);
+    let cut = (*lead).min(n - tail);
+    *lead -= cut;
+    a.samples.drop_front(cut * a.channels);
+    if a.pts != NOPTS {
+        a.pts += rescale(cut as i64, each, s.time_base);
+    }
+    if *dts != NOPTS {
+        *dts += rescale(cut as i64, each, s.time_base);
+    }
+    *duration = rescale(a.count() as i64, each, s.time_base);
+    a.count() > 0
 }
 
 fn run(r: &Request) -> Result<()> {
@@ -470,7 +572,11 @@ fn run(r: &Request) -> Result<()> {
         for (i, s) in c.streams.iter().enumerate() {
             decoders.push(if decode && selected[i] && has_decoder(s.codec) { Some(open_decoder(s)?) } else { None });
         }
-        let mut lasts: Vec<Option<Packet>> = vec![None; c.streams.len()];
+        let mut origins: Vec<Vec<Origin>> = vec![Vec::new(); c.streams.len()];
+        let mut leads: Vec<usize> = Vec::new();
+        for s in &c.streams {
+            leads.push(if c.format == "matroska" { 0 } else { s.priming });
+        }
         while let Some(p) = d.next_packet()? {
             let i = p.stream;
             if i >= selected.len() || !selected[i] {
@@ -487,23 +593,32 @@ fn run(r: &Request) -> Result<()> {
                         eprintln!("Error while decoding stream #0:{}: {}", i, e);
                     }
                 }
-                for f in out {
+                let from = Origin { pts: p.pts, pos: p.pos, size: p.bytes.len() };
+                origins[i].push(from);
+                if origins[i].len() > 64 {
+                    origins[i].remove(0);
+                }
+                for mut f in out {
+                    let (mut duration, mut dts) = (p.duration, p.dts);
+                    if !trim(&mut f, &p, &mut leads[i], &c.streams[i], &mut duration, &mut dts) {
+                        continue;
+                    }
                     read_frames[i] += 1;
                     if r.frames {
-                        frames.push(frame_section(&f, &p, i, &c.streams[i]));
+                        let from = if let Frame::Video(v) = &f { origin_of(&origins[i], v.pts) } else { Some(from) };
+                        frames.push(frame_section(&f, from, dts, duration, i, &c.streams[i]));
                     }
                 }
-                lasts[i] = Some(p);
             }
         }
         for i in 0..decoders.len() {
-            if let (Some(dec), Some(p)) = (&mut decoders[i], &lasts[i]) {
+            if let Some(dec) = &mut decoders[i] {
                 let mut out = Vec::new();
                 dec.flush(&mut out)?;
                 for f in out {
                     read_frames[i] += 1;
                     if r.frames {
-                        frames.push(frame_section(&f, p, i, &c.streams[i]));
+                        frames.push(frame_section(&f, origin_of(&origins[i], f.pts()), NOPTS, 0, i, &c.streams[i]));
                     }
                 }
             }
@@ -578,6 +693,7 @@ fn plain(v: &Value) -> String {
     match v {
         Value::Text(t) | Value::Number(t) => t.clone(),
         Value::Missing => "N/A".to_string(),
+        Value::Unknown(t) => t.to_string(),
     }
 }
 
@@ -638,6 +754,8 @@ fn write(lists: &[(&'static str, Vec<Section>)], writer: &str) -> Result<()> {
                     ini(s, &head, &mut o);
                 }
             }
+            // Sections have a blank line between them, and none at the end.
+            o.pop();
         }
         other => return fail(format!("Unknown output format with name '{}'", other)),
     }
@@ -753,7 +871,7 @@ fn json_section(s: &Section, depth: usize, compact: bool, o: &mut String) {
         let t = match v {
             Value::Text(t) => quote(t),
             Value::Number(t) => t.clone(),
-            Value::Missing => continue,
+            Value::Missing | Value::Unknown(_) => continue,
         };
         if !first {
             o.push(',');
@@ -766,7 +884,8 @@ fn json_section(s: &Section, depth: usize, compact: bool, o: &mut String) {
             o.push(',');
         }
         first = false;
-        o.push_str(&format!("{}{}: ", inner, quote(x.name)));
+        // Even in the compact form, a section within another has its own line.
+        o.push_str(&format!("\n{}{}: ", "    ".repeat(depth + 1), quote(x.name)));
         json_section(x, depth + 1, compact, o);
     }
     o.push_str(&outer);

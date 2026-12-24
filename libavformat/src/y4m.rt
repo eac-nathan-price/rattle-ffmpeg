@@ -94,15 +94,16 @@ impl Y4mDemuxer {
         s.pix_fmt = fmt;
         s.sar = sar;
         s.color.range = range;
+        if let Some(t) = crate::riff::raw_tag(fmt) {
+            s.tag = String::from_utf8_lossy(&t).to_string();
+        }
         let start = source.pos();
-        s.frames = ((source.len() - start) / (size as u64 + 6)) as i64;
-        s.duration = s.frames;
+        s.duration = ((source.len() - start) / (size as u64 + 6)) as i64;
         s.start_time = 0;
         let mut c = Container::new("yuv4mpegpipe");
         c.duration = rescale(s.duration, s.time_base, Rational::new(1, 1_000_000));
         c.start_time = 0;
-        s.bit_rate = (size as f64 * 8.0 * rate.to_f64()) as i64;
-        c.bit_rate = s.bit_rate;
+        c.bit_rate = (size as f64 * 8.0 * rate.to_f64()) as i64;
         c.streams.push(s);
         Ok(Y4mDemuxer { source, container: c, start, size, next: 0 })
     }

@@ -200,7 +200,9 @@ impl ImageDemuxer {
             None => Rational::new(25, 1),
         };
         let repeat = options.get("loop") == Some("1");
-        let series = files.len() > 1 || repeat;
+        // Single files of these kinds are read as a series of one, as the reference does.
+        let alone = matches!(codec, CodecId::Mjpeg | CodecId::Pam);
+        let series = files.len() > 1 || repeat || alone;
         let mut c = Container::new(if series {
             "image2"
         } else {
@@ -236,6 +238,12 @@ pub fn describe_picture(b: &[u8], codec: CodecId, s: &mut StreamInfo) -> Result<
             s.height = h;
             s.pix_fmt = f;
             s.profile = "Baseline".to_string();
+            if b.len() >= 18 && b[2..4] == [0xff, 0xe0] && &b[6..10] == b"JFIF" {
+                let (x, y) = ((b[14] as i64) << 8 | b[15] as i64, (b[16] as i64) << 8 | b[17] as i64);
+                if x > 0 && y > 0 {
+                    s.sar = Rational::new(x, y).reduced();
+                }
+            }
             return Ok(());
         }
     }

@@ -193,6 +193,7 @@ impl MovDemuxer {
                 let us = rescale(start + t.info.duration, t.info.time_base, MICROS);
                 longest = if us > longest { us } else { longest };
             }
+            t.info.id = t.id;
             c.streams.push(t.info.clone());
             lists.push(std::mem::take(&mut t.entries));
         }
@@ -212,6 +213,19 @@ impl MovDemuxer {
 }
 
 /// Reads the time scale and the duration of `mvhd` or `mdhd`. `at` is where they are in version 0.
+/// The code of the program's maker, with numbers for what can't be shown.
+fn vendor(b: &[u8]) -> String {
+    let mut o = String::new();
+    for c in b {
+        if c.is_ascii_alphanumeric() || *c == b' ' {
+            o.push(*c as char);
+        } else {
+            o.push_str(&format!("[{}]", c));
+        }
+    }
+    o
+}
+
 fn header_times(b: &[u8], at: usize) -> (i64, i64) {
     if b.len() >= at + 20 && b[0] == 1 {
         let d = be64(b, at + 12);
@@ -471,6 +485,11 @@ impl Track {
         if s.kind == MediaType::Video && e.len() >= 70 {
             s.width = be16(e, 16) as usize;
             s.height = be16(e, 18) as usize;
+            s.metadata.set("vendor_id", &vendor(&e[4..8]));
+            let n = e[34] as usize;
+            if n > 0 && n < 32 {
+                s.metadata.set("encoder", &String::from_utf8_lossy(&e[35..35 + n]));
+            }
             s.bits_per_sample = be16(e, 66);
             if s.codec == CodecId::RawVideo {
                 s.pix_fmt = match s.bits_per_sample {
@@ -481,6 +500,7 @@ impl Track {
             extensions(e, 70, s);
         } else if s.kind == MediaType::Audio && e.len() >= 20 {
             let version = be16(e, 0);
+            s.metadata.set("vendor_id", &vendor(&e[4..8]));
             s.channels = be16(e, 8) as usize;
             s.bits_per_sample = be16(e, 10);
             s.sample_rate = be32(e, 16) >> 16;
@@ -650,6 +670,11 @@ impl Track {
                 }
                 self.entries[n - 1].duration = most;
             }
+            let mut least = self.entries[0].pts;
+            for e in &self.entries {
+                least = least.min(e.pts);
+            }
+            s.start_time = least;
         }
         let mut bytes = 0i128;
         let mut ticks = 0i64;

@@ -199,6 +199,7 @@ fn demuxer_options(g: &Group) -> Dict {
         ("loop", "loop"),
         ("start_number", "start_number"),
         ("pattern_type", "pattern_type"),
+        ("safe", "safe"),
     ] {
         if let Some(v) = g.get(from) {
             d.set(to, v);
@@ -287,6 +288,11 @@ impl Job {
             for s in 0..self.inputs[f].streams.len() {
                 let info = self.inputs[f].streams[s].info.clone();
                 for (o, k) in self.inputs[f].streams[s].copies.clone() {
+                    let mut info = info.clone();
+                    // Only Matroska says how much to leave out in a way that Matroska can keep.
+                    if self.outputs[o].format.name == "matroska" && self.inputs[f].demux.container().format != "matroska" {
+                        info.priming = 0;
+                    }
                     self.outputs[o].set_copy(k, &info)?;
                     self.announce(o);
                 }

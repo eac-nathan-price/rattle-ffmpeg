@@ -35,6 +35,8 @@ struct Track {
     keys: Vec<(i64, u64)>,
     first: i64,
     end: i64,
+    /// The last time that a unit of sound stated, rather than one that was worked out.
+    stated: i64,
     pictures: i64,
 }
 
@@ -121,6 +123,7 @@ impl Track {
         let kind = codec.kind();
         let mut info = StreamInfo::new(kind, codec);
         info.time_base = CLOCK;
+        info.id = pid;
         info.is_default = true;
         Track {
             pid,
@@ -137,6 +140,7 @@ impl Track {
             keys: Vec::new(),
             first: NOPTS,
             end: NOPTS,
+            stated: NOPTS,
             pictures: 0,
         }
     }
@@ -166,6 +170,7 @@ impl Track {
                 self.dts = unwrap(stamp(&b[14..19]), self.last);
             }
             self.last = self.dts;
+            self.stated = self.pts;
         }
         let end = if total > 0 && total + 6 < b.len() { total + 6 } else { b.len() };
         if n > end {
@@ -267,7 +272,9 @@ impl Track {
         }
         if p.pts != NOPTS {
             self.first = if self.first == NOPTS || p.pts < self.first { p.pts } else { self.first };
-            let end = p.pts + p.duration;
+            // Sound is taken to last until one frame after the last time that is stated, as the reference does.
+            let from = if self.info.kind == MediaType::Audio && self.stated != NOPTS { self.stated.min(p.pts) } else { p.pts };
+            let end = from + p.duration;
             self.end = if end > self.end { end } else { self.end };
         }
         let s = &mut self.info;

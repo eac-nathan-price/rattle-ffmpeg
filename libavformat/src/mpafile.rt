@@ -94,6 +94,7 @@ impl FrameDemuxer {
         let mut delay = 0;
         let mut padding = 0;
         let mut varies = false;
+        let mut maker = String::new();
         while at + 4 <= source.len() {
             source.seek(at);
             let b = source.peek(4)?;
@@ -132,6 +133,8 @@ impl FrameDemuxer {
                     let flags = be32(&b, x + 4);
                     let lame = x + 8 + 4 * (flags & 1) as usize + 4 * (flags >> 1 & 1) as usize + 100 * (flags >> 2 & 1) as usize + 4 * (flags >> 3 & 1) as usize;
                     if b.len() >= lame + 24 {
+                        let end = b[lame..lame + 9].iter().position(|c| *c == 0).unwrap_or(9);
+                        maker = String::from_utf8_lossy(&b[lame..lame + end]).to_string();
                         let v = (b[lame + 21] as i64) << 16 | (b[lame + 22] as i64) << 8 | b[lame + 23] as i64;
                         delay = v >> 12;
                         padding = v & 4095;
@@ -163,6 +166,9 @@ impl FrameDemuxer {
         let ticks = 14_112_000 / h.sample_rate as i64;
         s.priming = delay as usize;
         s.start_time = delay * ticks;
+        if !maker.is_empty() {
+            s.metadata.set("encoder", &maker);
+        }
         let count = list.len() as i64;
         let start = s.start_time;
         let mut d = FrameDemuxer::build(source, "mp3", tags, s, list, ticks, h.samples as i64);

@@ -56,6 +56,11 @@ impl AviDemuxer {
                 if kind == b"INFO" && n >= 4 && n < 1 << 24 {
                     let b = source.read_up_to(n as usize - 4)?;
                     riff::read_info(&b, &mut c.metadata);
+                    // AVI has another name for this one.
+                    if let Some(v) = c.metadata.get("encoder").map(|v| v.to_string()) {
+                        c.metadata.remove("encoder");
+                        c.metadata.set("software", &v);
+                    }
                     source.seek(at + 8 + n + (n & 1));
                 } else if kind == b"movi" && movi == 0 {
                     movi = at + 8;
@@ -134,7 +139,9 @@ impl AviDemuxer {
                     for e in &t.entries {
                         total += e.size as i128;
                     }
-                    t.info.bit_rate = (total * 8_000_000 / us as i128) as i64;
+                    // The time runs to the start of the last chunk.
+                    let until = rescale(e.dts, t.info.time_base, MICROS);
+                    t.info.bit_rate = (total * 8_000_000 / if until > 0 { until } else { us } as i128) as i64;
                 }
             }
             probe_stream(&mut source, t)?;
@@ -488,6 +495,22 @@ impl Muxer for AviMuxer {
             o.extend_from_slice(&format);
             if format.len() & 1 == 1 {
                 o.push(0);
+            }
+            if video {
+                // The shape of the picture. The fields that are 0 tell of TV standards.
+                let (w, h) = (s.width as u32, s.height as u32);
+                let shape = if s.sar.is_valid() {
+                    Rational::new(s.sar.num * w as i64, s.sar.den * h as i64).reduced()
+                } else {
+                    Rational::new(0, 0)
+                };
+                let shape = if shape.num > 0xffff || shape.den > 0xffff { Rational::new(0, 0) } else { shape };
+                o.extend_from_slice(b"vprp");
+                put_le32(&mut o, 68);
+                let rate = if s.frame_rate.is_valid() { s.frame_rate.to_f64().round() as u32 } else { 0 };
+                for v in [0, 0, rate, w, h, (shape.num as u32) << 16 | shape.den as u32, w, h, 1, h, w, h, w, 0, 0, 0, 0] {
+                    put_le32(&mut o, v);
+                }
             }
             close(&mut o, strl);
         }

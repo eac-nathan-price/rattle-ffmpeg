@@ -9,16 +9,20 @@ use avutil::pixfmt::PixFmt;
 use avutil::rational::{Rational, NOPTS};
 use avutil::samplefmt::SampleFmt;
 use avutil::stream::{layout_name, CodecId, MediaType, StreamInfo};
-use avutil::text::{format_clock, format_rate};
+use avutil::text::format_clock;
 
 fn kilo(v: f64) -> String {
-    // A rate or a clock, shortened as `25`, `12.80k` or `90k`.
-    if v < 1000.0 {
-        return format_rate(Rational::from_f64(v, 1 << 20));
+    // A rate or a clock, as `25`, `23.98`, `12800` or `90k`.
+    let n = (v * 100.0).round() as i64;
+    if n == 0 {
+        format!("{:.4}", v)
+    } else if n % 100 != 0 {
+        format!("{:.2}", v)
+    } else if n % 100_000 != 0 {
+        format!("{:.0}", v)
+    } else {
+        format!("{:.0}k", v / 1000.0)
     }
-    let k = v / 1000.0;
-    let hundredths = (k * 100.0).round() as i64;
-    if hundredths % 100 != 0 { format!("{:.2}k", k) } else { format!("{:.0}k", k) }
 }
 
 pub fn display_aspect(w: usize, h: usize, sar: Rational) -> Rational {
@@ -42,8 +46,51 @@ pub fn range_name(r: Range, fmt: PixFmt) -> &'static str {
     }
 }
 
-fn long_layout(channels: usize) -> String {
-    layout_name(channels)
+/// The name of the color space, where the codec implies one that nothing states.
+pub fn space_name(s: &StreamInfo) -> &'static str {
+    match s.codec {
+        CodecId::Mjpeg => "bt470bg",
+        CodecId::Png if !s.pix_fmt.is_yuv() && s.pix_fmt.components() > 2 => "gbr",
+        _ => matrix_name(s.color.matrix),
+    }
+}
+
+pub fn range_of(s: &StreamInfo) -> &'static str {
+    if s.codec == CodecId::Png { "pc" } else { range_name(s.color.range, s.pix_fmt) }
+}
+
+pub fn is_progressive(s: &StreamInfo) -> bool {
+    s.codec == CodecId::H264 || s.codec == CodecId::RawVideo && s.tag == "I420"
+}
+
+/// The name of the samples that the decoder gives. A `p` at the end says that each channel is apart.
+pub fn samples_name(s: &StreamInfo) -> &'static str {
+    match s.codec {
+        CodecId::Aac | CodecId::Mp3 | CodecId::Opus | CodecId::Vorbis | CodecId::Ac3 => "fltp",
+        CodecId::Mp1 | CodecId::Mp2 | CodecId::AdpcmImaWav => "s16p",
+        CodecId::Flac => if s.bits_per_sample > 16 { "s32" } else { "s16" },
+        CodecId::PcmU8 | CodecId::PcmS8 => "u8",
+        CodecId::PcmS16le | CodecId::PcmS16be | CodecId::PcmAlaw | CodecId::PcmMulaw | CodecId::AdpcmMs => "s16",
+        CodecId::PcmS24le | CodecId::PcmS24be | CodecId::PcmS32le | CodecId::PcmS32be => "s32",
+        CodecId::PcmF32le | CodecId::PcmF32be => "flt",
+        CodecId::PcmF64le | CodecId::PcmF64be => "dbl",
+        _ => if s.sample_fmt == SampleFmt::None { "unknown" } else { s.sample_fmt.name() },
+    }
+}
+
+/// Whether the layout of the channels is only a guess.
+pub fn is_unplaced(s: &StreamInfo) -> bool {
+    s.plain_channels && (s.codec.is_pcm() || matches!(s.codec, CodecId::AdpcmImaWav | CodecId::AdpcmMs))
+}
+
+/// How many bits a second a whole file takes.
+pub fn file_rate(url: &str, c: &Container) -> i64 {
+    match std::fs::metadata(url) {
+        Ok(m) if m.is_file() && c.duration != NOPTS && c.duration > 0 => {
+            (m.len() as i128 * 8_000_000 / c.duration as i128) as i64
+        }
+        _ => c.bit_rate,
+    }
 }
 
 /// Such as `Video: h264 (High) (avc1 / 0x31637661), yuv420p, 320x240, 25 fps`.
@@ -53,16 +100,8 @@ pub fn codec_line(s: &StreamInfo) -> String {
         o.push_str(&format!(" ({})", s.profile));
     }
     if !s.tag.is_empty() {
-        let mut n = 0u32;
-        let mut plain = true;
-        for (i, b) in s.tag.bytes().enumerate() {
-            if i < 4 {
-                n |= (b as u32) << (8 * i);
-            }
-            plain &= b.is_ascii_graphic() || b == b' ';
-        }
-        if plain {
-            o.push_str(&format!(" ({} / 0x{:04X})", s.tag, n));
+        if s.tag.bytes().all(|b| b.is_ascii_graphic() || b == b' ') {
+            o.push_str(&format!(" ({} / 0x{:04X})", s.tag, CodecId::tag_number(&s.tag)));
         }
     }
     match s.kind {
@@ -70,12 +109,19 @@ pub fn codec_line(s: &StreamInfo) -> String {
             if s.pix_fmt != PixFmt::None {
                 o.push_str(&format!(", {}", s.pix_fmt.name()));
                 let mut c: Vec<&str> = Vec::new();
-                let r = range_name(s.color.range, s.pix_fmt);
+                let r = range_of(s);
                 if r != "unknown" {
                     c.push(r);
                 }
-                if s.color.matrix != Matrix::Unknown {
-                    c.push(matrix_name(s.color.matrix));
+                let space = space_name(s);
+                let whole = format!("{}/unknown/unknown", space);
+                if space == "bt470bg" || space == "gbr" {
+                    c.push(&whole);
+                } else if space != "unknown" {
+                    c.push(space);
+                }
+                if is_progressive(s) {
+                    c.push("progressive");
                 }
                 if !c.is_empty() {
                     o.push_str(&format!("({})", c.join(", ")));
@@ -85,7 +131,13 @@ pub fn codec_line(s: &StreamInfo) -> String {
                 o.push_str(&format!(", {}x{}", s.width, s.height));
                 if s.sar.is_valid() {
                     let d = display_aspect(s.width, s.height, s.sar);
-                    o.push_str(&format!(" [SAR {}:{} DAR {}:{}]", s.sar.num, s.sar.den, d.num, d.den));
+                    let t = format!("SAR {}:{} DAR {}:{}", s.sar.num, s.sar.den, d.num, d.den);
+                    // The shape is in brackets if the codec states it, and not only the container.
+                    if matches!(s.codec, CodecId::RawVideo | CodecId::Vp8 | CodecId::Vp9) {
+                        o.push_str(&format!(", {}", t));
+                    } else {
+                        o.push_str(&format!(" [{}]", t));
+                    }
                 }
             }
             if s.bit_rate > 0 {
@@ -93,9 +145,16 @@ pub fn codec_line(s: &StreamInfo) -> String {
             }
         }
         MediaType::Audio => {
-            o.push_str(&format!(", {} Hz, {}", s.sample_rate, long_layout(s.channels)));
-            if s.sample_fmt != SampleFmt::None {
-                o.push_str(&format!(", {}", s.sample_fmt.name()));
+            let place = if is_unplaced(s) { format!("{} channels", s.channels) } else { layout_name(s.channels) };
+            o.push_str(&format!(", {} Hz, {}", s.sample_rate, place));
+            let samples = samples_name(s);
+            if samples != "unknown" {
+                o.push_str(&format!(", {}", samples));
+            }
+            if s.codec == CodecId::Flac && s.bits_per_sample > 16 && s.bits_per_sample < 32
+                || matches!(s.codec, CodecId::PcmS24le | CodecId::PcmS24be)
+            {
+                o.push_str(" (24 bit)");
             }
             if s.bit_rate > 0 {
                 o.push_str(&format!(", {} kb/s", s.bit_rate / 1000));
@@ -116,8 +175,11 @@ fn metadata_lines(d: &Dict, indent: &str) {
     }
 }
 
-fn stream_line(file: usize, i: usize, s: &StreamInfo, output: bool) {
+fn stream_line(file: usize, i: usize, s: &StreamInfo, format: &str, output: bool) {
     let mut o = format!("  Stream #{}:{}", file, i);
+    if !output && s.id > 0 {
+        o.push_str(&format!("[0x{:x}]", s.id));
+    }
     if let Some(l) = s.metadata.get("language") {
         o.push_str(&format!("({})", l));
     }
@@ -133,7 +195,7 @@ fn stream_line(file: usize, i: usize, s: &StreamInfo, output: bool) {
             o.push_str(&format!(", {} tbn", kilo(1.0 / s.time_base.to_f64())));
         }
     }
-    if s.is_default && (output || find_default(s)) {
+    if s.is_default && (format == "mp4" || format == "matroska" || output && matches!(format, "mov" | "ipod" | "webm")) {
         o.push_str(" (default)");
     }
     eprintln!("{}", o);
@@ -145,11 +207,6 @@ fn stream_line(file: usize, i: usize, s: &StreamInfo, output: bool) {
     }
 }
 
-/// Only some formats can say which stream is the default.
-fn find_default(s: &StreamInfo) -> bool {
-    s.tag.len() == 4 && s.tag.bytes().all(|b| b.is_ascii_graphic()) && s.kind != MediaType::Other && s.time_base.den > 1
-}
-
 pub fn print_input(index: usize, url: &str, c: &Container) {
     let name = match find_format(c.format) {
         Some(f) => f.name,
@@ -158,6 +215,7 @@ pub fn print_input(index: usize, url: &str, c: &Container) {
     let shown = match name {
         "mp4" => "mov,mp4,m4a,3gp,3g2,mj2",
         "matroska" => "matroska,webm",
+        "adts" => "aac",
         other => other,
     };
     eprintln!("Input #{}, {}, from '{}':", index, shown, url);
@@ -168,18 +226,20 @@ pub fn print_input(index: usize, url: &str, c: &Container) {
     } else {
         o.push_str(&format_clock(c.duration));
     }
-    if c.start_time != NOPTS {
+    // Raw sound in WAV has no times of its own.
+    if c.start_time != NOPTS && c.format != "wav" {
         let sign = if c.start_time < 0 { "-" } else { "" };
         o.push_str(&format!(", start: {}{}.{:06}", sign, c.start_time.abs() / 1_000_000, c.start_time.abs() % 1_000_000));
     }
-    if c.bit_rate > 0 {
-        o.push_str(&format!(", bitrate: {} kb/s", c.bit_rate / 1000));
+    let rate = file_rate(url, c);
+    if rate > 0 {
+        o.push_str(&format!(", bitrate: {} kb/s", rate / 1000));
     } else {
         o.push_str(", bitrate: N/A");
     }
     eprintln!("{}", o);
     for (i, s) in c.streams.iter().enumerate() {
-        stream_line(index, i, s, false);
+        stream_line(index, i, s, c.format, false);
     }
 }
 
@@ -187,7 +247,7 @@ pub fn print_output(index: usize, url: &str, format: &str, streams: &[StreamInfo
     eprintln!("Output #{}, {}, to '{}':", index, format, url);
     metadata_lines(metadata, "  ");
     for (i, s) in streams.iter().enumerate() {
-        stream_line(index, i, s, true);
+        stream_line(index, i, s, format, true);
     }
 }
 

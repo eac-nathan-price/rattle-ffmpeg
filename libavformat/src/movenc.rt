@@ -9,7 +9,7 @@ use avutil::dict::Dict;
 use avutil::error::{fail, Result};
 use avutil::frame::Packet;
 use avutil::io::Sink;
-use avutil::rational::{rescale, rescale_with, Rational, Rounding, NOPTS};
+use avutil::rational::{rescale_with, Rational, Rounding, NOPTS};
 use avutil::stream::{CodecId, MediaType, StreamInfo};
 
 /// The movie's own time scale. Tracks have scales that suit them.
@@ -421,7 +421,7 @@ impl Track {
             let mut start = 0;
             if from > 0 {
                 start = from;
-                edits.push((rescale(from, s.time_base, SCALE), -1));
+                edits.push((rescale_with(from, s.time_base, SCALE, Rounding::Down), -1));
             }
             let before = if from < 0 { rescale_with(from, s.time_base, SCALE, Rounding::Down) } else { 0 };
             let length = rescale_with(to - from, s.time_base, SCALE, Rounding::Up) + before;
@@ -587,6 +587,10 @@ impl MovMuxer {
         put_be32(&mut o, self.tracks.len() as u32 + 1);
         let mut list = vec![full(b"mvhd", 0, 0, &o)];
         for (i, t) in self.tracks.iter().enumerate() {
+            // A track that got nothing is left out, unless fragments may still fill it.
+            if t.samples.is_empty() && !empty {
+                continue;
+            }
             list.push(t.write(self.quicktime, i as u32 + 1, moved, empty)?);
         }
         if empty {

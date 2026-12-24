@@ -767,6 +767,8 @@ impl Demuxer for MkvDemuxer {
                 p.trim = rescale(*ns, NANOS, Rational::new(1, t.info.sample_rate.max(1) as i64)) as usize;
             }
         }
+        // A packet's place is that of its block, which starts with the track, the time and the flags.
+        p.pos -= 4;
         Ok(Some(p))
     }
 

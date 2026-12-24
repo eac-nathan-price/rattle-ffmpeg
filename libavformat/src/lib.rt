@@ -3,6 +3,7 @@
 #![dialect(Rust)]
 
 pub mod avi;
+pub mod concat;
 pub mod flacfile;
 pub mod format;
 pub mod giffile;

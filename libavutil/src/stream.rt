@@ -172,6 +172,27 @@ impl CodecId {
         }
     }
 
+    /// The four bytes of a tag that is written as `avc1` or `[27][0][0][0]`, as a number.
+    pub fn tag_number(tag: &str) -> u32 {
+        let mut n = 0u32;
+        let mut at = 0;
+        if tag.starts_with('[') {
+            for part in tag.split('[').skip(1) {
+                let v: u32 = part.trim_end_matches(']').parse().unwrap_or(0);
+                if at < 4 {
+                    n |= (v & 255) << (8 * at);
+                }
+                at += 1;
+            }
+            return n;
+        }
+        for b in tag.bytes().take(4) {
+            n |= (b as u32) << (8 * at);
+            at += 1;
+        }
+        n
+    }
+
     pub fn parse(name: &str) -> Option<CodecId> {
         let wanted = match name {
             "libx264" | "avc" | "x264" => "h264",
@@ -228,6 +249,8 @@ pub struct StreamInfo {
     pub codec: CodecId,
     /// The container's own name for the codec, such as `avc1`.
     pub tag: String,
+    /// The container's own number for the stream, if it has one. Otherwise 0.
+    pub id: u32,
     pub time_base: Rational,
     pub start_time: i64,
     pub duration: i64,
@@ -251,6 +274,8 @@ pub struct StreamInfo {
 
     pub sample_rate: u32,
     pub channels: usize,
+    /// The container only gives the number of channels, not what each is.
+    pub plain_channels: bool,
     pub sample_fmt: SampleFmt,
     pub bits_per_sample: u32,
     pub block_align: usize,
@@ -265,6 +290,7 @@ impl StreamInfo {
             kind,
             codec,
             tag: String::new(),
+            id: 0,
             time_base: Rational::new(1, 1000),
             start_time: NOPTS,
             duration: NOPTS,
@@ -285,6 +311,7 @@ impl StreamInfo {
             rotation: 0,
             sample_rate: 0,
             channels: 0,
+            plain_channels: false,
             sample_fmt: SampleFmt::None,
             bits_per_sample: 0,
             block_align: 0,

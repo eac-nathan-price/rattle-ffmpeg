@@ -39,6 +39,10 @@ impl Dict {
         }
     }
 
+    pub fn remove(&mut self, key: &str) {
+        self.items.retain(|(k, _)| k != key);
+    }
+
     pub fn is_empty(&self) -> bool {
         self.items.is_empty()
     }

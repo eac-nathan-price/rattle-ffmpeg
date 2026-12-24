@@ -316,7 +316,9 @@ impl GifEncoder {
         let mut e = b"GIF89a".to_vec();
         put_le16(&mut e, info.width as u32);
         put_le16(&mut e, info.height as u32);
-        e.extend_from_slice(&[0x70, 0, 0]);
+        // The aspect ratio is kept in 64ths, less 15.
+        let shape = if info.sar.is_valid() { (info.sar.num * 64 / info.sar.den - 15).clamp(0, 255) } else { 0 };
+        e.extend_from_slice(&[0x70, 0, shape as u8]);
         info.extradata = e;
         Ok(GifEncoder { info, shown: Vec::new() })
     }

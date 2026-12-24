@@ -147,7 +147,7 @@ pub fn decode(b: &[u8]) -> Result<VideoFrame> {
                 key = Some([v(0), v(1), v(2)]);
             }
         } else if tag == b"pHYs" && n >= 9 {
-            sar = Rational::new(be32(body, 4) as i64, be32(body, 0) as i64);
+            sar = Rational::new(be32(body, 0) as i64, be32(body, 4) as i64);
             if !sar.is_valid() {
                 sar = Rational::new(0, 1);
             }
@@ -325,10 +325,11 @@ pub fn encode(f: &VideoFrame, level: u32) -> Result<Vec<u8>> {
     head.extend_from_slice(&(f.height as u32).to_be_bytes());
     head.extend_from_slice(&[depth, color, 0, 0, 0]);
     chunk(&mut o, &crc, b"IHDR", &head);
-    if f.sar.is_valid() && f.sar.num != f.sar.den {
+    if f.sar.is_valid() {
+        // Widely used programs put the aspect ratio here as it is, though a density would be its inverse.
         let mut p = Vec::new();
-        p.extend_from_slice(&(f.sar.den as u32).to_be_bytes());
         p.extend_from_slice(&(f.sar.num as u32).to_be_bytes());
+        p.extend_from_slice(&(f.sar.den as u32).to_be_bytes());
         p.push(0);
         chunk(&mut o, &crc, b"pHYs", &p);
     }

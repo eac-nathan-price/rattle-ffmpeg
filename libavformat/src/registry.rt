@@ -1,5 +1,6 @@
 //! The list of formats, how an input's format is recognized, and how an output's is chosen.
 
+use crate::concat::ConcatDemuxer;
 use crate::avi::{AviDemuxer, AviMuxer};
 use crate::flacfile::{FlacDemuxer, FlacMuxer};
 use crate::format::{Demuxer, Muxer};
@@ -50,10 +51,11 @@ const fn entry(
 
 const NONE: CodecId = CodecId::None;
 
-pub static FORMATS: [FormatEntry; 37] = [
+pub static FORMATS: [FormatEntry; 38] = [
     entry("aiff", "Audio IFF", "aif,aiff,afc,aifc", 3, NONE, CodecId::PcmS16be),
     entry("au", "Sun AU", "au", 3, NONE, CodecId::PcmS16be),
     entry("avi", "AVI (Audio Video Interleaved)", "avi", 3, CodecId::H264, CodecId::Mp3),
+    entry("concat", "Virtual concatenation script", "ffconcat", 1, NONE, NONE),
     entry("crc", "CRC testing", "", 2, CodecId::RawVideo, CodecId::PcmS16le),
     entry("flac", "raw FLAC", "flac", 3, NONE, CodecId::Flac),
     entry("framecrc", "framecrc testing", "", 2, CodecId::RawVideo, CodecId::PcmS16le),
@@ -137,6 +139,9 @@ fn raw_pcm(name: &str) -> Option<&'static FormatEntry> {
 }
 
 fn probe(b: &[u8], url: &str) -> Option<&'static str> {
+    if b.starts_with(b"ffconcat version") {
+        return Some("concat");
+    }
     if b.len() >= 12 && (b.starts_with(b"RIFF") || b.starts_with(b"RF64")) {
         if &b[8..12] == b"WAVE" {
             return Some("wav");
@@ -248,6 +253,10 @@ pub fn open_input(url: &str, format: Option<&str>, options: &Dict) -> Result<Box
             }
         }
     };
+    if name == "concat" {
+        let b = source.read_all()?;
+        return Ok(Box::new(ConcatDemuxer::new(&String::from_utf8_lossy(&b), url, options)?));
+    }
     open_named(source, name, options)
 }
 

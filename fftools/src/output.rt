@@ -115,6 +115,8 @@ pub struct OutStream {
     pub packets: u64,
     copy_begun: bool,
     last_dts: i64,
+    /// Where a copied sound's next packet should start, in samples.
+    expected: i64,
     /// The time up to which the stream reaches, in seconds.
     pub reached: f64,
 }
@@ -151,6 +153,7 @@ impl OutStream {
             packets: 0,
             copy_begun: false,
             last_dts: NOPTS,
+            expected: NOPTS,
             reached: 0.0,
         }
     }
@@ -291,7 +294,7 @@ impl OutputFile {
         for (i, s) in self.streams.iter_mut().enumerate() {
             let to = self.infos[i].time_base;
             for p in &mut s.queue {
-                retime(p, s.tb, to);
+                retime(p, s.tb, to, &self.infos[i], &mut s.expected);
             }
         }
         Ok(())
@@ -461,7 +464,7 @@ impl OutputFile {
             o.reached = if end > o.reached { end } else { o.reached };
         }
         if self.started {
-            retime(&mut p, o.tb, self.infos[s].time_base);
+            retime(&mut p, o.tb, self.infos[s].time_base, &self.infos[s], &mut o.expected);
         }
         o.queue.push_back(p);
         self.drain(false)
@@ -501,6 +504,16 @@ impl OutputFile {
         }
     }
 
+    /// When a packet is shown, not counting the start of a sound that is left out.
+    fn first_shown(&self, s: usize, p: &Packet) -> i64 {
+        let i = &self.infos[s];
+        if p.pts == NOPTS {
+            return 0;
+        }
+        let lead = if i.priming > 0 && i.sample_rate > 0 { Rational::new(i.priming as i64, i.sample_rate as i64) } else { Rational::new(0, 1) };
+        rescale(p.pts + rescale(lead.num, Rational::new(1, lead.den), i.time_base), i.time_base, MICROS)
+    }
+
     fn write(&mut self, s: usize, mut p: Packet) -> Result<()> {
         let tb = self.infos[s].time_base;
         if p.dts != NOPTS && p.dts as f64 * tb.to_f64() >= self.cut {
@@ -508,11 +521,23 @@ impl OutputFile {
         }
         // Formats that can't have times below zero get everything moved.
         if self.shift.is_none() {
-            let negative = match self.format.name {
-                "avi" | "flac" | "gif" | "mpegts" => true,
-                _ => false,
-            };
-            self.shift = Some(if negative && p.dts != NOPTS && p.dts < 0 { -rescale_with(p.dts, tb, MICROS, Rounding::Down) } else { 0 });
+            let mut least = 0;
+            match self.format.name {
+                "avi" | "flac" | "gif" | "mpegts" if p.dts != NOPTS => {
+                    least = rescale_with(p.dts, tb, MICROS, Rounding::Down);
+                }
+                "matroska" | "webm" => {
+                    // Sound may start as much before zero as a player leaves out.
+                    least = self.first_shown(s, &p);
+                    for i in 0..self.streams.len() {
+                        if let Some(q) = self.streams[i].queue.front() {
+                            least = least.min(self.first_shown(i, q));
+                        }
+                    }
+                }
+                _ => {}
+            }
+            self.shift = Some(if least < 0 { -least } else { 0 });
         }
         if let Some(us) = self.shift {
             if us != 0 {
@@ -669,7 +694,40 @@ fn round_even(v: f64) -> i64 {
     avutil::samplefmt::round_even(v) as i64
 }
 
-fn retime(p: &mut Packet, from: Rational, to: Rational) {
+/// How many samples a packet of sound holds, or 0 if that isn't known.
+fn samples_in(p: &Packet, i: &StreamInfo) -> i64 {
+    match i.codec {
+        CodecId::Aac => 1024,
+        CodecId::Mp1 => 384,
+        CodecId::Mp2 => 1152,
+        CodecId::Mp3 => if i.sample_rate <= 24000 { 576 } else { 1152 },
+        c if c.is_pcm() && i.channels > 0 => (p.bytes.len() * 8 / (i.channels * c.pcm_bits() as usize)) as i64,
+        _ => i.frame_size as i64,
+    }
+}
+
+/// Turns the times of a packet into another time base. Times of sound that were rounded to a coarser one, such as
+/// Matroska's milliseconds, become exact again as long as they agree with the number of samples.
+fn retime(p: &mut Packet, from: Rational, to: Rational, i: &StreamInfo, expected: &mut i64) {
+    if i.kind == MediaType::Audio && i.sample_rate > 0 && p.dts != NOPTS {
+        let count = samples_in(p, i);
+        let each = Rational::new(1, i.sample_rate as i64);
+        let mut time = rescale(p.dts, from, each);
+        let mut out = rescale(p.dts, from, to);
+        if *expected != NOPTS && count > 0 && from.num * to.den > to.num * from.den {
+            let low = rescale_with(2 * p.dts - 1, from, each, Rounding::Down) >> 1;
+            let high = (rescale_with(2 * p.dts + 1, from, each, Rounding::Up) + 1) >> 1;
+            if *expected >= 2 * low - high && *expected <= 2 * high - low {
+                time = (*expected).clamp(low, high);
+                out = rescale(time, each, to);
+            }
+        }
+        *expected = time + count;
+        p.dts = out;
+        p.pts = out;
+        p.duration = rescale(p.duration, from, to);
+        return;
+    }
     if p.pts != NOPTS {
         p.pts = rescale(p.pts, from, to);
     }

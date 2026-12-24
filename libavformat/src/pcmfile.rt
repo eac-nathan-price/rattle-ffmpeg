@@ -67,7 +67,9 @@ impl PcmDemuxer {
         if size == 0xffff_ffff || size > left {
             size = left;
         }
-        let s = StreamInfo::audio(codec, be32(&h, 16), be32(&h, 20) as usize);
+        let mut s = StreamInfo::audio(codec, be32(&h, 16), be32(&h, 20) as usize);
+        s.plain_channels = true;
+        s.tag = format!("[{}][0][0][0]", be32(&h, 12) & 255);
         PcmDemuxer::build(source, Container::new("au"), s, start, size)
     }
 
@@ -108,7 +110,9 @@ impl PcmDemuxer {
                         b"ulaw" | b"ULAW" => CodecId::PcmMulaw,
                         _ => return err("this compression isn't supported in AIFF"),
                     };
-                    info = Some(StreamInfo::audio(codec, rate as u32, be16(&b, 0) as usize));
+                    let mut s = StreamInfo::audio(codec, rate as u32, be16(&b, 0) as usize);
+                    s.plain_channels = true;
+                    info = Some(s);
                 }
                 b"SSND" => {
                     let skip = source.be32()? as u64;

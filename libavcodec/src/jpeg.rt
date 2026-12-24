@@ -232,8 +232,8 @@ impl JpegDecoder {
                     if body.len() >= 12 && &body[..5] == b"JFIF\0" {
                         let s = Rational::new(be16(body, 8) as i64, be16(body, 10) as i64);
                         if s.is_valid() {
-                            // The density is in dots, so the aspect is its inverse.
-                            pic.sar = s.inverse().reduced();
+                            // Widely used programs put the aspect ratio here as it is, though a density would be its inverse.
+                            pic.sar = s.reduced();
                         }
                     }
                 }
@@ -977,7 +977,7 @@ impl JpegEncoder {
         } else {
             (1, 1)
         };
-        o.extend_from_slice(&[1, 2, 0, (sy >> 8) as u8, (sy & 255) as u8, (sx >> 8) as u8, (sx & 255) as u8, 0, 0]);
+        o.extend_from_slice(&[1, 2, 0, (sx >> 8) as u8, (sx & 255) as u8, (sy >> 8) as u8, (sy & 255) as u8, 0, 0]);
         for k in 0..if n == 1 { 1 } else { 2 } {
             o.extend_from_slice(&[0xff, 0xdb, 0, 67, k as u8]);
             for i in 0..64 {
