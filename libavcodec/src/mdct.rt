@@ -1,0 +1,109 @@
+//! The modified discrete cosine transform and its inverse, by way of a complex Fourier transform.
+
+use std::f64::consts::PI;
+
+/// Transforms between `n` samples and `n / 2` frequencies.
+pub struct Mdct {
+    n: usize,
+    /// Turns the values before and after the Fourier transform.
+    turn: Vec<(f64, f64)>,
+    roots: Vec<(f64, f64)>,
+    swaps: Vec<usize>,
+    work: Vec<(f64, f64)>,
+}
+
+#[inline]
+fn times(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
+    (a.0 * b.0 - a.1 * b.1, a.0 * b.1 + a.1 * b.0)
+}
+
+impl Mdct {
+    /// `n` is a power of two of at least 16.
+    pub fn new(n: usize) -> Mdct {
+        let q = n / 4;
+        let bits = q.trailing_zeros();
+        let mut turn = Vec::with_capacity(q);
+        let mut swaps = Vec::with_capacity(q);
+        for i in 0..q {
+            let a = 2.0 * PI * (i as f64 + 0.125) / n as f64;
+            turn.push((a.cos(), -a.sin()));
+            swaps.push(i.reverse_bits() >> (usize::BITS - bits));
+        }
+        let mut roots = Vec::with_capacity(q / 2);
+        for i in 0..q / 2 {
+            let a = -2.0 * PI * i as f64 / q as f64;
+            roots.push((a.cos(), a.sin()));
+        }
+        Mdct { n, turn, roots, swaps, work: vec![(0.0, 0.0); q] }
+    }
+
+    /// The Fourier transform of what's in `work`, which has been put in its places already.
+    fn fourier(&mut self) {
+        let q = self.work.len();
+        let mut half = 1;
+        while half < q {
+            let step = q / (2 * half);
+            for block in self.work.chunks_exact_mut(2 * half) {
+                let (a, b) = block.split_at_mut(half);
+                for i in 0..half {
+                    let t = times(b[i], self.roots[i * step]);
+                    let s = a[i];
+                    a[i] = (s.0 + t.0, s.1 + t.1);
+                    b[i] = (s.0 - t.0, s.1 - t.1);
+                }
+            }
+            half *= 2;
+        }
+    }
+
+    /// Finds the frequencies of `n` samples: the sum of `x[i] * cos(2 * pi / n * (i + 1/2 + n/4) * (k + 1/2))`.
+    pub fn forward(&mut self, x: &[f32], out: &mut [f32]) {
+        let n = self.n;
+        let (h, q) = (n / 2, n / 4);
+        let x = &x[..n];
+        for i in 0..q {
+            // The four quarters fold into one half.
+            let k = 2 * i;
+            let (a, b) = if k < q {
+                (-(x[3 * q - 1 - k] as f64) - x[3 * q + k] as f64, x[q + k] as f64 - x[q - 1 - k] as f64)
+            } else {
+                (x[k - q] as f64 - x[3 * q - 1 - k] as f64, x[q + k] as f64 + x[5 * q - 1 - k] as f64)
+            };
+            self.work[self.swaps[i]] = times((a, -b), self.turn[i]);
+        }
+        self.fourier();
+        let out = &mut out[..h];
+        for i in 0..q {
+            let v = times(self.work[i], self.turn[i]);
+            out[2 * i] = v.0 as f32;
+            out[h - 1 - 2 * i] = -v.1 as f32;
+        }
+    }
+
+    /// Finds `n` samples: the sum of `x[k] * cos(2 * pi / n * (i + 1/2 + n/4) * (k + 1/2))`, times a factor.
+    pub fn inverse(&mut self, x: &[f32], factor: f64, out: &mut [f32]) {
+        let n = self.n;
+        let (h, q) = (n / 2, n / 4);
+        let x = &x[..h];
+        for i in 0..q {
+            let v = (x[2 * i] as f64 * factor, x[h - 1 - 2 * i] as f64 * factor);
+            self.work[self.swaps[i]] = times(v, self.turn[i]);
+        }
+        self.fourier();
+        let out = &mut out[..n];
+        for i in 0..q {
+            let v = times(self.work[i], self.turn[i]);
+            // Each result stands in two places, with a sign.
+            let k = 2 * i;
+            for (at, w) in [(k, v.0), (h - 1 - k, -v.1)] {
+                if at < q {
+                    out[3 * q - 1 - at] = -w as f32;
+                    out[3 * q + at] = -w as f32;
+                } else {
+                    out[at - q] = w as f32;
+                    out[3 * q - 1 - at] = -w as f32;
+                }
+            }
+        }
+    }
+}

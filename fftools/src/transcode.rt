@@ -41,6 +41,8 @@ struct InStream {
     count: i64,
     ended: bool,
     skipped: bool,
+    /// How many samples the decoder gives before the sound starts. For video, whether pictures before 0 are hidden.
+    lead: usize,
     errors: u64,
 }
 
@@ -356,6 +358,8 @@ impl Job {
                     _ => {}
                 }
             }
+            // FFmpeg leaves them in for Matroska, whose times then start below 0.
+            let lead = if start.is_some() || c.format == "matroska" { 0 } else { info.priming };
             streams.push(InStream {
                 info,
                 decoder: None,
@@ -371,6 +375,7 @@ impl Job {
                 count: 0,
                 ended: false,
                 skipped: false,
+                lead,
                 errors: 0,
             });
         }
@@ -1161,6 +1166,9 @@ impl Job {
                             self.flush_decoder(f, s)?;
                             self.inputs[f].streams[s].next = NOPTS;
                             self.inputs[f].streams[s].next_dts = NOPTS;
+                            if self.inputs[f].seek.is_none() && self.inputs[f].demux.container().format != "matroska" {
+                                self.inputs[f].streams[s].lead = self.inputs[f].streams[s].info.priming;
+                            }
                         }
                         return Ok(());
                     }
@@ -1233,6 +1241,10 @@ impl Job {
                 }
             }
         }
+        if let (true, Some(Frame::Audio(a))) = (p.trim > 0, frames.last_mut()) {
+            let n = a.count().saturating_sub(p.trim);
+            a.samples = a.samples.slice(0, n * a.channels);
+        }
         for x in frames {
             self.decoded(f, s, x)?;
         }
@@ -1263,6 +1275,9 @@ impl Job {
         match &mut frame {
             Frame::Video(v) => {
                 let mut tb = st.info.time_base;
+                if st.lead > 0 && v.pts != NOPTS && v.pts < 0 {
+                    return Ok(());
+                }
                 if let Some(r) = st.forced {
                     tb = r.inverse();
                     v.pts = st.count;
@@ -1287,8 +1302,19 @@ impl Job {
                 }
             }
             Frame::Audio(a) => {
-                let count = a.count() as i64;
                 let to = Rational::new(1, a.sample_rate as i64);
+                if st.lead > 0 {
+                    let n = st.lead.min(a.count());
+                    st.lead -= n;
+                    a.samples.drop_front(n * a.channels);
+                    if a.pts != NOPTS {
+                        a.pts += rescale(n as i64, to, st.info.time_base);
+                    }
+                }
+                let count = a.count() as i64;
+                if count == 0 {
+                    return Ok(());
+                }
                 a.pts = if a.pts == NOPTS {
                     if st.last_end == NOPTS { 0 } else { st.last_end }
                 } else {

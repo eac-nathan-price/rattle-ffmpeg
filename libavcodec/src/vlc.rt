@@ -1,0 +1,68 @@
+//! Looks up variable-length codes of any shape.
+
+use avutil::bits::BitReader;
+
+const FIRST: u32 = 9;
+const MORE: u32 = 128;
+
+/// What `read` gives for digits that are no code.
+pub const BAD: u32 = u32::MAX;
+
+/// A table for the first digits, and further tables for codes that go on.
+pub struct Vlc {
+    table: Vec<u32>,
+}
+
+impl Vlc {
+    /// Each value's code is given by its length and digits. Those of length 0 don't occur.
+    pub fn new(codes: &[(u32, u32)]) -> Vlc {
+        let mut table = vec![0u32; 1 << FIRST];
+        // How many digits come after the first ones, for each beginning.
+        let mut rest = vec![0u32; 1 << FIRST];
+        for &(len, code) in codes {
+            if len > FIRST {
+                let at = (code >> (len - FIRST)) as usize;
+                rest[at] = rest[at].max(len - FIRST);
+            }
+        }
+        for i in 0..rest.len() {
+            if rest[i] > 0 {
+                table[i] = (table.len() as u32) << 8 | MORE | rest[i];
+                table.resize(table.len() + (1 << rest[i]), 0);
+            }
+        }
+        for (i, &(len, code)) in codes.iter().enumerate() {
+            let entry = (i as u32) << 8 | len;
+            let (at, free) = if len == 0 {
+                continue;
+            } else if len <= FIRST {
+                ((code << (FIRST - len)) as usize, FIRST - len)
+            } else {
+                let start = (code >> (len - FIRST)) as usize;
+                let free = rest[start] - (len - FIRST);
+                let tail = code & ((1 << (len - FIRST)) - 1);
+                ((table[start] >> 8) as usize + (tail << free) as usize, free)
+            };
+            for k in 0..1usize << free {
+                table[at + k] = entry;
+            }
+        }
+        Vlc { table }
+    }
+
+    /// Reads one code and gives its value.
+    #[inline]
+    pub fn read(&self, r: &mut BitReader) -> u32 {
+        let mut e = self.table[r.peek(FIRST) as usize];
+        if e & MORE != 0 {
+            let more = e & 127;
+            let tail = r.peek(FIRST + more) & ((1 << more) - 1);
+            e = self.table[(e >> 8) as usize + tail as usize];
+        }
+        if e == 0 {
+            return BAD;
+        }
+        r.skip((e & 127) as usize);
+        e >> 8
+    }
+}

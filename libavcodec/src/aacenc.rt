@@ -1,0 +1,901 @@
+//! The AAC encoder, for the low complexity profile.
+
+use crate::aacconf::{layout_of, rate_index, write_config, RATES};
+use crate::aacdec::{Windows, LONG, SHORT, START, STOP};
+use crate::aactab::{bands, BOOKS, SCALE_CODES, SCALE_SIZES};
+use crate::codec::{Encoder, EncoderConfig};
+use crate::mdct::Mdct;
+use avutil::bits::BitWriter;
+use avutil::error::{err, fail, Result};
+use avutil::frame::{Frame, Packet};
+use avutil::rational::NOPTS;
+use avutil::samplefmt::SampleFmt;
+use avutil::stream::{CodecId, StreamInfo};
+
+const FRAME: usize = 1024;
+
+/// A band of one group of windows, as the encoder works on it.
+#[derive(Clone, Copy)]
+struct Band {
+    /// Where its lines are in the group's order, and how many there are.
+    at: usize,
+    size: usize,
+    energy: f32,
+    /// How much noise nobody hears.
+    allowed: f32,
+    /// The sum of the square roots of the lines, which tells how flat they are.
+    roots: f32,
+    gain: i32,
+    book: u8,
+}
+
+const NOTHING: Band = Band { at: 0, size: 0, energy: 0.0, allowed: 0.0, roots: 0.0, gain: 0, book: 0 };
+
+struct Channel {
+    /// The last frame, this one and the next.
+    samples: Vec<f32>,
+    /// The energy of short stretches before the ones that are looked at next.
+    calm: f32,
+    lines: Vec<f32>,
+    /// The lines to the power of 3/4, which is what's quantized.
+    bent: Vec<f32>,
+    quant: Vec<i32>,
+    bands: Vec<Band>,
+    /// The last frame's thresholds.
+    last_allowed: Vec<f32>,
+    /// Whether the next frame was found to start suddenly.
+    sudden: bool,
+}
+
+/// How a frame is divided, for all channels of an element.
+#[derive(Clone)]
+struct Shape {
+    sequence: u8,
+    /// How many windows each group has.
+    groups: Vec<usize>,
+    max_band: usize,
+}
+
+struct Element {
+    /// 0 for a single channel, 1 for a pair and 3 for the bass.
+    kind: u32,
+    tag: u32,
+    channels: Vec<usize>,
+    last: u8,
+    /// Bands that are coded as sum and difference.
+    both: Vec<bool>,
+}
+
+pub struct AacEncoder {
+    info: StreamInfo,
+    rate: usize,
+    windows: Windows,
+    long: Mdct,
+    short: Mdct,
+    elements: Vec<Element>,
+    channels: Vec<Channel>,
+    /// How many samples have come in since the last frame was coded.
+    filled: usize,
+    /// The first line that's left out.
+    cutoff: f64,
+    /// Bits a frame may have on average, and how many earlier frames left over.
+    budget: f64,
+    saved: f64,
+    quiet: Vec<f32>,
+    pts: i64,
+    coded: i64,
+    total: i64,
+}
+
+/// The threshold of hearing in decibels.
+fn hearing(f: f64) -> f64 {
+    let k = (f / 1000.0).max(0.02);
+    3.64 * k.powf(-0.8) - 6.5 * (-0.6 * (k - 3.3) * (k - 3.3)).exp() + 0.001 * k * k * k * k
+}
+
+fn bark(f: f64) -> f64 {
+    13.0 * (0.00076 * f).atan() + 3.5 * ((f / 7500.0) * (f / 7500.0)).atan()
+}
+
+impl AacEncoder {
+    pub fn new(c: &EncoderConfig) -> Result<AacEncoder> {
+        let i = &c.input;
+        let layout = match layout_of(i.channels) {
+            Some(l) => l,
+            None => return fail(format!("AAC can't have {} channels", i.channels)),
+        };
+        if !RATES.contains(&i.sample_rate) {
+            return fail(format!("AAC can't have a sample rate of {} Hz", i.sample_rate));
+        }
+        let rate = rate_index(i.sample_rate);
+        let limit = 6144.0 * i.sample_rate as f64 / FRAME as f64 * i.channels as f64;
+        let mut bit_rate = if c.bit_rate > 0 { c.bit_rate as f64 } else { 64000.0 * i.channels as f64 };
+        if c.quality > 0.0 {
+            // FFmpeg's scale for this encoder, on which 1 is good.
+            bit_rate = 72000.0 * i.channels as f64 * c.quality.clamp(0.1, 5.0).powf(0.6);
+        }
+        bit_rate = bit_rate.clamp(8000.0, limit * 0.95);
+        let each = bit_rate / i.channels as f64;
+        let mut cutoff = 0.0;
+        for (b, f) in [(12e3, 5e3), (16e3, 6e3), (24e3, 8e3), (32e3, 11e3), (48e3, 14e3), (64e3, 16.5e3), (96e3, 19e3), (128e3, 20e3), (1e9, 21e3)] {
+            cutoff = f;
+            if each <= b {
+                break;
+            }
+        }
+        if let Some(v) = c.options.get("cutoff") {
+            if let Ok(v) = v.parse::<f64>() {
+                if v > 0.0 {
+                    cutoff = v;
+                }
+            }
+        }
+        let elements: &[(u32, &[usize])] = match layout {
+            1 => &[(0, &[0])],
+            2 => &[(1, &[0, 1])],
+            3 => &[(0, &[2]), (1, &[0, 1])],
+            4 => &[(0, &[2]), (1, &[0, 1]), (0, &[3])],
+            5 => &[(0, &[2]), (1, &[0, 1]), (1, &[3, 4])],
+            6 => &[(0, &[2]), (1, &[0, 1]), (1, &[4, 5]), (3, &[3])],
+            _ => &[(0, &[2]), (1, &[0, 1]), (1, &[6, 7]), (1, &[4, 5]), (3, &[3])],
+        };
+        let mut o = Vec::new();
+        let mut tags = [0u32; 4];
+        for (kind, places) in elements {
+            o.push(Element { kind: *kind, tag: tags[*kind as usize], channels: places.to_vec(), last: LONG, both: Vec::new() });
+            tags[*kind as usize] += 1;
+        }
+        let mut channels = Vec::new();
+        for _ in 0..i.channels {
+            channels.push(Channel {
+                samples: vec![0.0; 3 * FRAME],
+                calm: 0.0,
+                lines: vec![0.0; FRAME],
+                bent: vec![0.0; FRAME],
+                quant: vec![0; FRAME],
+                bands: Vec::new(),
+                last_allowed: Vec::new(),
+                sudden: false,
+            });
+        }
+        let mut quiet = Vec::with_capacity(FRAME);
+        for k in 0..FRAME {
+            let f = (k as f64 + 0.5) * i.sample_rate as f64 / 2048.0;
+            // Someone may listen loudly, so that full scale is at about 109 decibels.
+            quiet.push((10f64.powf(hearing(f).min(50.0) / 10.0) * 6e3) as f32);
+        }
+        let mut info = i.clone();
+        info.codec = CodecId::Aac;
+        info.sample_fmt = SampleFmt::F32;
+        info.bit_rate = bit_rate as i64;
+        info.frame_size = FRAME;
+        info.priming = FRAME;
+        info.profile = "LC".to_string();
+        info.extradata = write_config(i.sample_rate, i.channels);
+        Ok(AacEncoder {
+            info,
+            rate,
+            windows: Windows::new(),
+            long: Mdct::new(2048),
+            short: Mdct::new(256),
+            elements: o,
+            channels,
+            filled: 0,
+            cutoff,
+            budget: bit_rate * FRAME as f64 / i.sample_rate as f64,
+            saved: 0.0,
+            quiet,
+            pts: NOPTS,
+            // The first frame only has the second half of its window in the sound, and one more is looked at early.
+            coded: -2,
+            total: 0,
+        })
+    }
+
+    /// Takes the window's samples from the last frame and this one, and finds the lines.
+    fn transform(&mut self, n: usize, sequence: u8) {
+        let c = &mut self.channels[n];
+        let x = &c.samples[..2 * FRAME];
+        if sequence == SHORT {
+            let mut t = [0.0f32; 256];
+            let w = &self.windows.short[0];
+            for k in 0..8 {
+                let at = 448 + 128 * k;
+                for i in 0..128 {
+                    t[i] = x[at + i] * w[i];
+                    t[128 + i] = x[at + 128 + i] * w[127 - i];
+                }
+                self.short.forward(&t, &mut c.lines[128 * k..128 * k + 128]);
+            }
+        } else {
+            let mut t = x.to_vec();
+            if sequence == STOP {
+                t[..448].fill(0.0);
+                for i in 0..128 {
+                    t[448 + i] *= self.windows.short[0][i];
+                }
+            } else {
+                for i in 0..FRAME {
+                    t[i] *= self.windows.long[0][i];
+                }
+            }
+            if sequence == START {
+                for i in 0..128 {
+                    t[1472 + i] *= self.windows.short[0][127 - i];
+                }
+                t[1600..].fill(0.0);
+            } else {
+                for i in 0..FRAME {
+                    t[FRAME + i] *= self.windows.long[0][FRAME - 1 - i];
+                }
+            }
+            self.long.forward(&t, &mut c.lines);
+        }
+        for v in &mut c.lines {
+            *v *= 2.0;
+        }
+    }
+
+    /// Looks for a sudden start in what the frame after the next will center on.
+    fn is_sudden(c: &mut Channel) -> bool {
+        let mut found = false;
+        let x = &c.samples;
+        for k in 0..8 {
+            let at = FRAME + 448 + 128 * k;
+            let mut e = 0.0f32;
+            for i in at..at + 128 {
+                // High notes tell better.
+                let d = x[i] - 0.95 * x[i - 1];
+                e += d * d;
+            }
+            if e > 10.0 * c.calm && e > 128.0 * 200.0 {
+                found = true;
+            }
+            c.calm = 0.6 * c.calm + 0.4 * e;
+        }
+        found
+    }
+
+    /// Codes one frame once the one after it is known.
+    fn code(&mut self, out: &mut Vec<Packet>) {
+        let mut shapes = Vec::new();
+        for e in 0..self.elements.len() {
+            // What was found the last time is about this frame now.
+            let members = self.elements[e].channels.clone();
+            let mut now = false;
+            let mut next = false;
+            for &n in &members {
+                let c = &mut self.channels[n];
+                now |= c.sudden;
+                c.sudden = self.elements[e].kind != 3 && AacEncoder::is_sudden(c);
+                next |= c.sudden;
+            }
+            let last = self.elements[e].last;
+            let mut sequence = match (last == SHORT || last == START, now, next) {
+                (_, true, _) => SHORT,
+                (true, false, true) => SHORT,
+                (true, false, false) => STOP,
+                (false, false, true) => START,
+                _ => LONG,
+            };
+            if last == START {
+                sequence = SHORT;
+            } else if sequence == SHORT && last != SHORT {
+                // It wasn't prepared, which only happens at the start.
+                sequence = START;
+            }
+            self.elements[e].last = sequence;
+            for &n in &members {
+                self.transform(n, sequence);
+            }
+            let shape = self.divide(&members, sequence);
+            for &n in &members {
+                self.measure(n, &shape);
+            }
+            if members.len() == 2 {
+                self.join(e, &shape);
+            }
+            shapes.push(shape);
+        }
+        if self.coded >= -1 {
+            let body = self.fit(&shapes);
+            let mut p = Packet::new(body);
+            let base = if self.pts == NOPTS { 0 } else { self.pts };
+            p.pts = base + self.coded * FRAME as i64;
+            p.dts = p.pts;
+            p.duration = FRAME as i64;
+            out.push(p);
+        }
+        self.coded += 1;
+        for c in &mut self.channels {
+            c.samples.copy_within(FRAME.., 0);
+        }
+        self.filled = 0;
+    }
+
+    /// Puts short windows that sound alike into groups, and orders their lines by band.
+    fn divide(&mut self, members: &[usize], sequence: u8) -> Shape {
+        let is_short = sequence == SHORT;
+        let starts = bands(self.rate, is_short);
+        let lines = if is_short { 128.0 } else { 1024.0 };
+        let mut max_band = 0;
+        while max_band + 1 < starts.len() && starts[max_band] as f64 * self.info.sample_rate as f64 / (2.0 * lines) < self.cutoff {
+            max_band += 1;
+        }
+        if !is_short {
+            return Shape { sequence, groups: vec![1], max_band };
+        }
+        let mut groups = vec![1usize];
+        let mut last = [0.0f32; 2];
+        for w in 0..8 {
+            let mut near = w > 0;
+            for (k, &n) in members.iter().enumerate() {
+                let e: f32 = self.channels[n].lines[128 * w..128 * w + 128].iter().map(|v: &f32| v * v).sum::<f32>() + 1.0;
+                near &= e < 3.0 * last[k] && last[k] < 3.0 * e;
+                last[k] = e;
+            }
+            if w > 0 {
+                if near {
+                    let at = groups.len() - 1;
+                    groups[at] += 1;
+                } else {
+                    groups.push(1);
+                }
+            }
+        }
+        for &n in members {
+            let c = &mut self.channels[n];
+            let from = c.lines.clone();
+            let mut at = 0;
+            let mut first = 0;
+            for g in &groups {
+                for b in 0..starts.len() - 1 {
+                    let (s, e) = (starts[b] as usize, starts[b + 1] as usize);
+                    for w in first..first + g {
+                        c.lines[at..at + e - s].copy_from_slice(&from[128 * w + s..128 * w + e]);
+                        at += e - s;
+                    }
+                }
+                first += g;
+            }
+        }
+        Shape { sequence, groups, max_band }
+    }
+
+    /// Finds each band's energy, and how much noise it hides.
+    fn measure(&mut self, n: usize, shape: &Shape) {
+        let is_short = shape.sequence == SHORT;
+        let starts = bands(self.rate, is_short);
+        let scale = if is_short { 8 } else { 1 };
+        let width = self.info.sample_rate as f64 / 2048.0;
+        let c = &mut self.channels[n];
+        c.bands.clear();
+        let mut base = 0;
+        for g in &shape.groups {
+            let first = c.bands.len();
+            let mut silent = Vec::with_capacity(shape.max_band);
+            for b in 0..shape.max_band {
+                let (s, e) = (starts[b] as usize, starts[b + 1] as usize);
+                let mut band = Band { at: base + s * g, size: (e - s) * g, ..NOTHING };
+                let mut quiet = f32::MAX;
+                for i in s * scale..e * scale {
+                    quiet = quiet.min(self.quiet[i]);
+                }
+                // Short windows gather an eighth of the energy.
+                quiet *= band.size as f32 / scale as f32 / scale as f32;
+                for v in &c.lines[band.at..band.at + band.size] {
+                    band.energy += v * v;
+                }
+                band.allowed = band.energy * 0.00126;
+                silent.push(quiet);
+                c.bands.push(band);
+            }
+            // Loud bands also hide noise above them, and a little below.
+            let center = |b: usize| -> f64 { bark((starts[b] + starts[b + 1]) as f64 / 2.0 * scale as f64 * width) };
+            for b in 1..shape.max_band {
+                let k = 10f64.powf(-1.5 * (center(b) - center(b - 1))) as f32;
+                let per = c.bands[first + b].size as f32 / c.bands[first + b - 1].size as f32;
+                let v = c.bands[first + b - 1].allowed * k * per.min(1.0);
+                c.bands[first + b].allowed = c.bands[first + b].allowed.max(v);
+            }
+            for b in (0..shape.max_band.saturating_sub(1)).rev() {
+                let k = 10f64.powf(-3.0 * (center(b + 1) - center(b))) as f32;
+                let v = c.bands[first + b + 1].allowed * k;
+                c.bands[first + b].allowed = c.bands[first + b].allowed.max(v);
+            }
+            for b in 0..shape.max_band {
+                let v = &mut c.bands[first + b].allowed;
+                *v = v.max(silent[b]);
+            }
+            base += 128 * g;
+        }
+        if !is_short {
+            // Noise mustn't be heard before a sound starts.
+            let same = c.last_allowed.len() == c.bands.len();
+            for i in 0..c.bands.len() {
+                let v = c.bands[i].allowed;
+                if same {
+                    c.bands[i].allowed = v.min(2.0 * c.last_allowed[i]).max(0.01 * v);
+                }
+            }
+            c.last_allowed = c.bands.iter().map(|b: &Band| b.allowed).collect();
+        } else {
+            c.last_allowed.clear();
+        }
+    }
+
+    /// Chooses the bands of a pair that are cheaper as sum and difference.
+    fn join(&mut self, e: usize, shape: &Shape) {
+        let (l, r) = (self.elements[e].channels[0], self.elements[e].channels[1]);
+        let count = shape.max_band * shape.groups.len();
+        self.elements[e].both = vec![false; count];
+        for i in 0..count {
+            let (a, b) = (self.channels[l].bands[i], self.channels[r].bands[i]);
+            let (mut sum, mut difference) = (0.0f32, 0.0f32);
+            for k in a.at..a.at + a.size {
+                let (x, y) = (self.channels[l].lines[k], self.channels[r].lines[k]);
+                let (m, s) = ((x + y) * 0.5, (x - y) * 0.5);
+                sum += m * m;
+                difference += s * s;
+            }
+            let least = a.allowed.min(b.allowed);
+            let apart = (a.allowed / a.energy.max(a.allowed)) as f64 * (b.allowed / b.energy.max(b.allowed)) as f64;
+            let joined = (least / sum.max(least)) as f64 * (least / difference.max(least)) as f64;
+            if joined < apart {
+                continue;
+            }
+            self.elements[e].both[i] = true;
+            for k in a.at..a.at + a.size {
+                let (x, y) = (self.channels[l].lines[k], self.channels[r].lines[k]);
+                self.channels[l].lines[k] = (x + y) * 0.5;
+                self.channels[r].lines[k] = (x - y) * 0.5;
+            }
+            // Noise in either goes to both sides.
+            self.channels[l].bands[i].energy = sum;
+            self.channels[l].bands[i].allowed = least * 0.5;
+            self.channels[r].bands[i].energy = difference;
+            self.channels[r].bands[i].allowed = least * 0.5;
+        }
+    }
+
+    /// Finds how much noise is needed to fit the frame, and writes it.
+    fn fit(&mut self, shapes: &[Shape]) -> Vec<u8> {
+        for c in &mut self.channels {
+            for i in 0..FRAME {
+                let r = c.lines[i].abs().sqrt();
+                c.bent[i] = r * r.sqrt();
+            }
+            for b in &mut c.bands {
+                b.roots = c.lines[b.at..b.at + b.size].iter().map(|v: &f32| v.abs().sqrt()).sum();
+            }
+        }
+        let most = 6144.0 * self.channels.len() as f64;
+        let room = (most * 0.8 - self.budget).max(0.0).min(self.budget * 6.0);
+        // Hard frames may take what easy ones have left.
+        let mut sudden = false;
+        for s in shapes {
+            sudden |= s.sequence == SHORT;
+        }
+        let target = (self.budget * 0.92 + self.saved * if sudden { 0.6 } else { 0.15 }).clamp(self.budget * 0.4, most * 0.95);
+        let mut best = self.write(shapes, 0.0);
+        let bits = |b: &Vec<u8>| -> f64 { b.len() as f64 * 8.0 };
+        if bits(&best) > target {
+            // More noise in every band.
+            let (mut low, mut high) = (0.0f32, 1.0f32);
+            loop {
+                best = self.write(shapes, high);
+                if bits(&best) <= target || high > 64.0 {
+                    break;
+                }
+                low = high;
+                high *= 2.0;
+            }
+            for _ in 0..6 {
+                let middle = (low + high) * 0.5;
+                let v = self.write(shapes, middle);
+                if bits(&v) <= target {
+                    best = v;
+                    high = middle;
+                } else {
+                    low = middle;
+                }
+            }
+        } else if bits(&best) < target * 0.8 {
+            // There's room to be better than needed.
+            let (mut low, mut high) = (-3.0f32, 0.0f32);
+            for _ in 0..5 {
+                let middle = (low + high) * 0.5;
+                let v = self.write(shapes, middle);
+                if bits(&v) <= target * 0.9 {
+                    best = v;
+                    high = middle;
+                } else {
+                    low = middle;
+                }
+            }
+        }
+        self.saved = (self.saved + self.budget - bits(&best)).clamp(-self.budget * 2.0, room);
+        best
+    }
+
+    /// Quantizes and writes the frame with noise that is raised by some amount, or lowered if it's negative.
+    fn write(&mut self, shapes: &[Shape], more: f32) -> Vec<u8> {
+        let mut w = BitWriter::new();
+        for e in 0..self.elements.len() {
+            let shape = &shapes[e];
+            for &n in &self.elements[e].channels {
+                quantize(&mut self.channels[n], more);
+            }
+            let element = &self.elements[e];
+            w.put(3, element.kind);
+            w.put(4, element.tag);
+            if element.kind == 1 {
+                w.bit(true);
+                write_shape(&mut w, shape);
+                let count = element.both.iter().filter(|v: &&bool| **v).count();
+                if count == 0 || count == element.both.len() {
+                    w.put(2, if count == 0 { 0 } else { 2 });
+                } else {
+                    w.put(2, 1);
+                    for v in &element.both {
+                        w.bit(*v);
+                    }
+                }
+            }
+            for &n in &element.channels {
+                write_channel(&mut w, &mut self.channels[n], shape, element.kind != 1);
+            }
+        }
+        w.put(3, 7);
+        w.align_zero();
+        w.finish()
+    }
+
+    /// Adds samples for all channels, and codes as soon as there are enough.
+    fn push(&mut self, x: &[f32], out: &mut Vec<Packet>) {
+        let count = self.channels.len();
+        let total = x.len() / count;
+        let mut at = 0;
+        while at < total {
+            let n = (total - at).min(FRAME - self.filled);
+            for (k, c) in self.channels.iter_mut().enumerate() {
+                let to = 2 * FRAME + self.filled;
+                for i in 0..n {
+                    c.samples[to + i] = x[(at + i) * count + k] * 32768.0;
+                }
+            }
+            self.filled += n;
+            at += n;
+            if self.filled == FRAME {
+                self.code(out);
+            }
+        }
+    }
+}
+
+fn write_shape(w: &mut BitWriter, s: &Shape) {
+    w.bit(false);
+    w.put(2, s.sequence as u32);
+    w.bit(false);
+    if s.sequence != SHORT {
+        w.put(6, s.max_band as u32);
+        w.bit(false);
+        return;
+    }
+    w.put(4, s.max_band as u32);
+    let mut first = true;
+    for g in &s.groups {
+        for k in 0..*g {
+            if !first {
+                w.bit(k > 0);
+            }
+            first = false;
+        }
+    }
+}
+
+/// Finds a gain for each band whose noise is just about what's allowed, and the levels that come of it.
+fn quantize(c: &mut Channel, more: f32) {
+    for b in &mut c.bands {
+        let range = b.at..b.at + b.size;
+        let (x, bent, q) = (&c.lines[range.clone()], &c.bent[range.clone()], &mut c.quant[range]);
+        b.book = 0;
+        let mut allowed = b.allowed;
+        if more > 0.0 {
+            // Loud bands have to give more than others.
+            let r = allowed.sqrt().sqrt() + more * 16.0;
+            allowed = r * r * r * r;
+            if b.allowed < b.energy * 0.5 && more < 32.0 {
+                // A band that vanished would be noticed more than its noise.
+                allowed = allowed.min(b.energy * 0.6);
+            }
+        } else if more < 0.0 {
+            allowed *= 10f32.powf(more);
+        }
+        if b.energy <= allowed || b.energy < 1.0 {
+            q.fill(0);
+            continue;
+        }
+        let top = bent.iter().fold(0.0f32, |a: f32, v: &f32| a.max(*v));
+        // No level may be larger than 8191.
+        let floor = (16.0 / 3.0 * (top as f64 / 8190.0).max(1e-9).log2()).ceil() as i32;
+        let guess = 8.8585 * ((6.75 * allowed as f64).log10() - (b.roots as f64).max(1e-9).log10());
+        let mut gain = (guess.floor() as i32).max(floor).clamp(-100, 155);
+        let mut noise = level(x, bent, q, gain);
+        if noise > allowed {
+            for _ in 0..12 {
+                if gain <= floor.max(-100) {
+                    break;
+                }
+                gain -= 1;
+                noise = level(x, bent, q, gain);
+                if noise <= allowed {
+                    break;
+                }
+            }
+        } else {
+            for _ in 0..12 {
+                if gain >= 155 {
+                    break;
+                }
+                let v = level(x, bent, q, gain + 1);
+                if v > allowed {
+                    level(x, bent, q, gain);
+                    break;
+                }
+                gain += 1;
+            }
+        }
+        b.gain = gain;
+        b.book = if q.iter().any(|v: &i32| *v != 0) { 1 } else { 0 };
+    }
+    // Neighbours can only differ so much.
+    let mut last = i32::MIN;
+    for i in (0..c.bands.len()).rev() {
+        let b = &mut c.bands[i];
+        if b.book == 0 {
+            continue;
+        }
+        if last != i32::MIN && b.gain > last + 60 {
+            b.gain = last + 60;
+        }
+        last = b.gain;
+    }
+    let mut last = i32::MIN;
+    for i in 0..c.bands.len() {
+        let mut b = c.bands[i];
+        if b.book == 0 {
+            continue;
+        }
+        if last != i32::MIN {
+            b.gain = b.gain.clamp(last - 60, last + 60);
+        }
+        last = b.gain;
+        c.bands[i] = b;
+        let range = b.at..b.at + b.size;
+        level(&c.lines[range.clone()], &c.bent[range.clone()], &mut c.quant[range], b.gain);
+    }
+}
+
+/// Quantizes a band and gives its noise.
+fn level(x: &[f32], bent: &[f32], q: &mut [i32], gain: i32) -> f32 {
+    let down = 2f64.powf(-0.1875 * gain as f64) as f32;
+    let up = 2f64.powf(0.25 * gain as f64) as f32;
+    let mut noise = 0.0;
+    for i in 0..x.len() {
+        let v = (bent[i] * down + 0.4054) as i32;
+        let v = if v > 8191 { 8191 } else { v };
+        // The power of 4/3 by way of two roots is quicker than the general one.
+        let f = v as f32;
+        let back = if v < 3 { [0.0, 1.0, 2.5198421][v as usize] } else { f * f.cbrt() };
+        let d = x[i].abs() - back * up;
+        noise += d * d;
+        q[i] = if x[i] < 0.0 { -v } else { v };
+    }
+    noise
+}
+
+/// The number of a book's entry, and how many digits its signs and escapes add.
+fn entry(book: usize, q: &[i32]) -> usize {
+    let mut at = 0;
+    match book {
+        1 | 2 => {
+            for v in q {
+                at = at * 3 + (v + 1) as usize;
+            }
+        }
+        3 | 4 => {
+            for v in q {
+                at = at * 3 + v.unsigned_abs() as usize;
+            }
+        }
+        5 | 6 => {
+            for v in q {
+                at = at * 9 + (v + 4) as usize;
+            }
+        }
+        _ => {
+            let base = [8, 8, 13, 13, 17][book - 7];
+            for v in q {
+                at = at * base + v.unsigned_abs().min(16) as usize;
+            }
+        }
+    }
+    at
+}
+
+const LARGEST: [i32; 12] = [0, 1, 1, 2, 2, 4, 4, 7, 7, 12, 12, 8191];
+
+/// How many bits a band takes with a book.
+fn band_size(book: usize, q: &[i32]) -> u32 {
+    let b = &BOOKS[book - 1];
+    let mut n = 0;
+    for v in q.chunks_exact(if book < 5 { 4 } else { 2 }) {
+        n += b.sizes[entry(book, v)] as u32;
+        if book != 1 && book != 2 && book != 5 && book != 6 {
+            for x in v {
+                n += (*x != 0) as u32;
+                if book == 11 && x.abs() > 15 {
+                    n += 2 * (31 - x.unsigned_abs().leading_zeros()) - 3;
+                }
+            }
+        }
+    }
+    n
+}
+
+fn write_channel(w: &mut BitWriter, c: &mut Channel, shape: &Shape, has_shape: bool) {
+    let count = shape.max_band;
+    let mut sections: Vec<(usize, usize)> = Vec::new();
+    let bits = if shape.sequence == SHORT { 3 } else { 5 };
+    for g in 0..shape.groups.len() {
+        // The cheapest book up to each band, for each book that could be used last.
+        let mut from = vec![[0u8; 12]; count + 1];
+        let mut cost = [u32::MAX / 2; 12];
+        let mut least = 0u32;
+        let mut least_book = 0;
+        for k in 0..count {
+            let b = c.bands[g * count + k];
+            let q = &c.quant[b.at..b.at + b.size];
+            let top = if b.book == 0 { 0 } else { q.iter().fold(0, |a: i32, v: &i32| a.max(v.abs())) };
+            let mut next = [u32::MAX / 2; 12];
+            for book in 0..12 {
+                if LARGEST[book] < top || top == 0 && book > 0 && (book != least_book || b.book == 0) {
+                    continue;
+                }
+                let size = if book == 0 || b.book == 0 { 0 } else { band_size(book, q) };
+                // Either the section goes on, or a new one starts.
+                let stay = cost[book];
+                let fresh = least + 4 + bits;
+                from[k][book] = if k > 0 && stay <= fresh { book as u8 } else { least_book as u8 };
+                next[book] = size + if k > 0 { stay.min(fresh) } else { 4 + bits };
+            }
+            cost = next;
+            least_book = 0;
+            for book in 1..12 {
+                if cost[book] < cost[least_book] {
+                    least_book = book;
+                }
+            }
+            least = cost[least_book];
+        }
+        let mut book = least_book;
+        let mut chosen = vec![0usize; count];
+        for k in (0..count).rev() {
+            chosen[k] = book;
+            book = from[k][book] as usize;
+        }
+        for k in 0..count {
+            c.bands[g * count + k].book = chosen[k] as u8;
+            if k == 0 || chosen[k] != chosen[k - 1] {
+                sections.push((chosen[k], 1));
+            } else {
+                let at = sections.len() - 1;
+                sections[at].1 += 1;
+            }
+        }
+    }
+    let mut last = 0;
+    for b in &c.bands {
+        if b.book != 0 {
+            last = b.gain;
+            break;
+        }
+    }
+    w.put(8, (last + 100).clamp(0, 255) as u32);
+    if has_shape {
+        write_shape(w, shape);
+    }
+    let most = (1 << bits) - 1;
+    for (book, mut run) in sections {
+        w.put(4, book as u32);
+        while run >= most {
+            w.put(bits, most as u32);
+            run -= most;
+        }
+        w.put(bits, run as u32);
+    }
+    for b in &c.bands {
+        if b.book != 0 {
+            let d = (b.gain - last + 60).clamp(0, 120) as usize;
+            w.put(SCALE_SIZES[d] as u32, SCALE_CODES[d]);
+            last = b.gain;
+        }
+    }
+    w.put(3, 0);
+    for b in &c.bands {
+        let book = b.book as usize;
+        if book == 0 {
+            continue;
+        }
+        let t = &BOOKS[book - 1];
+        for v in c.quant[b.at..b.at + b.size].chunks_exact(if book < 5 { 4 } else { 2 }) {
+            let at = entry(book, v);
+            w.put(t.sizes[at] as u32, t.codes[at] as u32);
+            if book == 1 || book == 2 || book == 5 || book == 6 {
+                continue;
+            }
+            for x in v {
+                if *x != 0 {
+                    w.bit(*x < 0);
+                }
+            }
+            if book == 11 {
+                for x in v {
+                    let a = x.unsigned_abs();
+                    if a > 15 {
+                        let n = 31 - a.leading_zeros();
+                        for _ in 4..n {
+                            w.bit(true);
+                        }
+                        w.bit(false);
+                        w.put(n, a - (1 << n));
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Encoder for AacEncoder {
+    fn info(&self) -> StreamInfo {
+        self.info.clone()
+    }
+
+    fn encode(&mut self, frame: &Frame, out: &mut Vec<Packet>) -> Result<()> {
+        let a = match frame {
+            Frame::Audio(a) => a,
+            _ => return err("the AAC encoder got something that isn't sound"),
+        };
+        if a.channels != self.channels.len() {
+            return err("the number of channels changed, which the AAC encoder can't do");
+        }
+        if self.pts == NOPTS {
+            self.pts = if a.pts == NOPTS { 0 } else { a.pts };
+        }
+        self.total += a.count() as i64;
+        let x = a.samples.to_f32();
+        self.push(&x, out);
+        Ok(())
+    }
+
+    fn flush(&mut self, out: &mut Vec<Packet>) -> Result<()> {
+        if self.total == 0 {
+            return Ok(());
+        }
+        // Silence pushes out what's still inside.
+        let last = (self.total + FRAME as i64 - 1) / FRAME as i64;
+        let silence = vec![0.0; self.channels.len() * FRAME];
+        while self.coded < last {
+            self.push(&silence, out);
+        }
+        if let Some(p) = out.last_mut() {
+            let base = self.pts;
+            let end = base + self.total;
+            if p.pts + p.duration > end && end > p.pts {
+                p.duration = end - p.pts;
+            }
+        }
+        Ok(())
+    }
+}

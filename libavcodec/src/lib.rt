@@ -3,6 +3,9 @@
 #![dialect(Rust)]
 
 pub mod aacconf;
+pub mod aacdec;
+pub mod aacenc;
+pub mod aactab;
 pub mod adpcm;
 pub mod cabac;
 pub mod codec;
@@ -23,9 +26,11 @@ pub mod h264write;
 pub mod huffman;
 pub mod image;
 pub mod jpeg;
+pub mod mdct;
 pub mod mpaudio;
 pub mod nal;
 pub mod pcm;
 pub mod png;
 pub mod raw;
 pub mod registry;
+pub mod vlc;

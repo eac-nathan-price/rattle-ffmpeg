@@ -363,7 +363,7 @@ NEAR = {
 # Streams with one feature each, made by x264.
 P420 = "-pix_fmt yuv420p"
 FADE = "-vf fade=in:0:12,fade=out:13:12"
-NOISE = "-vf geq=random(1)*255:random(2)*255:random(3)*255"
+NOISE = "-vf 'geq=random(1)*255:random(2)*255:random(3)*255'"
 H264 = {
     "baseline": f"{P420} -profile:v baseline",
     "intra-vlc": f"{P420} -g 1 -coder 0 -x264-params 8x8dct=0",

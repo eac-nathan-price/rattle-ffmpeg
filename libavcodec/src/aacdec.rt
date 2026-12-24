@@ -1,0 +1,823 @@
+//! The AAC decoder, for the low complexity profile.
+
+use crate::aacconf::{read_adts, read_config, AacConfig};
+use crate::aactab::{bands, BOOKS, SCALE_CODES, SCALE_SIZES, TNS_BANDS};
+use crate::codec::Decoder;
+use crate::mdct::Mdct;
+use crate::vlc::{Vlc, BAD};
+use avutil::bits::BitReader;
+use avutil::error::{err, Result};
+use avutil::frame::{AudioFrame, Frame, Packet};
+use avutil::samplefmt::Samples;
+use avutil::stream::StreamInfo;
+use std::f64::consts::PI;
+
+pub const LONG: u8 = 0;
+pub const START: u8 = 1;
+pub const SHORT: u8 = 2;
+pub const STOP: u8 = 3;
+
+const NOISE: u8 = 13;
+const OUT_OF_PHASE: u8 = 14;
+const IN_PHASE: u8 = 15;
+
+/// The rising halves of the windows, first the sine and then the one after Kaiser and Bessel.
+pub struct Windows {
+    pub long: [Vec<f32>; 2],
+    pub short: [Vec<f32>; 2],
+}
+
+fn sine(n: usize) -> Vec<f32> {
+    let mut o = Vec::with_capacity(n);
+    for i in 0..n {
+        o.push(((i as f64 + 0.5) * PI / (2 * n) as f64).sin() as f32);
+    }
+    o
+}
+
+fn kaiser(n: usize, alpha: f64) -> Vec<f32> {
+    let bessel = |x: f64| -> f64 {
+        let mut sum = 1.0;
+        let mut term = 1.0;
+        for k in 1..60 {
+            term *= x / (2.0 * k as f64) * (x / (2.0 * k as f64));
+            sum += term;
+        }
+        sum
+    };
+    let mut sums = Vec::with_capacity(n + 1);
+    let mut sum = 0.0;
+    for i in 0..n + 1 {
+        let r = 2.0 * i as f64 / n as f64 - 1.0;
+        sum += bessel(PI * alpha * (1.0 - r * r).max(0.0).sqrt());
+        sums.push(sum);
+    }
+    let mut o = Vec::with_capacity(n);
+    for i in 0..n {
+        o.push((sums[i] / sum).sqrt() as f32);
+    }
+    o
+}
+
+impl Windows {
+    pub fn new() -> Windows {
+        Windows { long: [sine(1024), kaiser(1024, 4.0)], short: [sine(128), kaiser(128, 6.0)] }
+    }
+}
+
+/// How a channel's frame is divided into windows and bands.
+#[derive(Clone, Copy)]
+struct Shape {
+    sequence: u8,
+    /// 1 for the window after Kaiser and Bessel.
+    window: usize,
+    max_band: usize,
+    /// How many windows each group has. Long frames are one group of one.
+    groups: [usize; 8],
+    group_count: usize,
+}
+
+#[derive(Clone, Copy)]
+struct TnsFilter {
+    window: usize,
+    length: usize,
+    order: usize,
+    down: bool,
+    coef: [f32; 20],
+}
+
+struct Channel {
+    shape: Shape,
+    last_window: usize,
+    /// Which book, and how loud, for each band of each group.
+    books: [[u8; 64]; 8],
+    scales: [[f32; 64]; 8],
+    quant: Vec<i32>,
+    coef: Vec<f32>,
+    tns: Vec<TnsFilter>,
+    /// What the last frame adds to this one.
+    saved: Vec<f32>,
+}
+
+const PLAIN: Shape = Shape { sequence: LONG, window: 0, max_band: 0, groups: [1; 8], group_count: 1 };
+
+impl Channel {
+    fn new() -> Channel {
+        Channel {
+            shape: PLAIN,
+            last_window: 0,
+            books: [[0; 64]; 8],
+            scales: [[0.0; 64]; 8],
+            quant: vec![0; 1024],
+            coef: vec![0.0; 1024],
+            tns: Vec::new(),
+            saved: vec![0.0; 1024],
+        }
+    }
+}
+
+pub struct AacDecoder {
+    config: Option<AacConfig>,
+    books: Vec<Vlc>,
+    scale: Vlc,
+    powers: Vec<f32>,
+    windows: Windows,
+    long: Mdct,
+    short: Mdct,
+    channels: Vec<Channel>,
+    /// Where each coded channel goes in the output.
+    places: Vec<usize>,
+    /// The elements of an unusual layout. Others have them in a fixed order.
+    elements: Vec<(u32, u32, usize)>,
+    noise: u32,
+    work: Vec<f32>,
+}
+
+/// Where the coded channels go: the front ones first, then the bass, then the rest.
+fn places_for(layout: u32) -> Vec<usize> {
+    match layout {
+        1 => vec![0],
+        2 => vec![0, 1],
+        3 => vec![2, 0, 1],
+        4 => vec![2, 0, 1, 3],
+        5 => vec![2, 0, 1, 3, 4],
+        6 => vec![2, 0, 1, 4, 5, 3],
+        // The standard has two pairs in front here, but most encoders mean the sides by the second one.
+        7 => vec![2, 0, 1, 6, 7, 4, 5, 3],
+        _ => Vec::new(),
+    }
+}
+
+impl AacDecoder {
+    pub fn new(info: &StreamInfo) -> Result<AacDecoder> {
+        let config = read_config(&info.extradata);
+        if let Some(c) = &config {
+            check(c)?;
+        }
+        let mut books = Vec::new();
+        for b in &BOOKS {
+            let mut codes = Vec::with_capacity(b.sizes.len());
+            for i in 0..b.sizes.len() {
+                codes.push((b.sizes[i] as u32, b.codes[i] as u32));
+            }
+            books.push(Vlc::new(&codes));
+        }
+        let mut codes = Vec::with_capacity(SCALE_SIZES.len());
+        for i in 0..SCALE_SIZES.len() {
+            codes.push((SCALE_SIZES[i] as u32, SCALE_CODES[i]));
+        }
+        let mut powers = Vec::with_capacity(8192);
+        for i in 0..8192 {
+            powers.push((i as f64).powf(4.0 / 3.0) as f32);
+        }
+        let mut d = AacDecoder {
+            config: None,
+            books,
+            scale: Vlc::new(&codes),
+            powers,
+            windows: Windows::new(),
+            long: Mdct::new(2048),
+            short: Mdct::new(256),
+            channels: Vec::new(),
+            places: Vec::new(),
+            elements: Vec::new(),
+            noise: 0x1f2e3d4c,
+            work: vec![0.0; 2048],
+        };
+        if let Some(c) = config {
+            d.set_up(c);
+            if c.layout == 0 && c.extended_rate == 0 {
+                // The layout follows in the configuration, after its 16 bits.
+                let mut r = BitReader::new(&info.extradata);
+                r.skip(if info.extradata[0] & 7 == 7 && info.extradata[1] & 128 != 0 { 40 } else { 16 });
+                d.use_layout(read_layout(&mut r));
+            }
+        }
+        Ok(d)
+    }
+
+    fn use_layout(&mut self, l: Layout) {
+        self.channels.clear();
+        for _ in 0..l.places.len() {
+            self.channels.push(Channel::new());
+        }
+        self.places = l.places;
+        self.elements = l.elements;
+    }
+
+    fn set_up(&mut self, c: AacConfig) {
+        self.places = places_for(c.layout);
+        self.elements.clear();
+        self.channels.clear();
+        for _ in 0..self.places.len() {
+            self.channels.push(Channel::new());
+        }
+        self.config = Some(c);
+    }
+
+    fn read_shape(&self, r: &mut BitReader, rate: usize) -> Result<Shape> {
+        r.skip(1);
+        let sequence = r.get(2) as u8;
+        let window = r.get(1) as usize;
+        let mut s = Shape { sequence, window, max_band: 0, groups: [1; 8], group_count: 1 };
+        if sequence == SHORT {
+            s.max_band = r.get(4) as usize;
+            let joined = r.get(7);
+            for i in 0..7 {
+                if joined >> (6 - i) & 1 != 0 {
+                    s.groups[s.group_count - 1] += 1;
+                } else {
+                    s.group_count += 1;
+                }
+            }
+        } else {
+            s.max_band = r.get(6) as usize;
+            if r.flag() {
+                return err("AAC with prediction isn't supported");
+            }
+        }
+        if s.max_band >= bands(rate, sequence == SHORT).len() {
+            return err("an AAC frame has too many bands");
+        }
+        Ok(s)
+    }
+
+    /// Reads a channel's side information and spectrum, and restores its sizes.
+    fn read_channel(&mut self, r: &mut BitReader, n: usize, shared: Option<Shape>, rate: usize) -> Result<()> {
+        let gain = r.get(8) as i32;
+        let shape = match shared {
+            Some(s) => s,
+            None => self.read_shape(r, rate)?,
+        };
+        let short = shape.sequence == SHORT;
+        let c = &mut self.channels[n];
+        c.shape = shape;
+        // Which book each band uses, in runs.
+        let (bits, most) = if short { (3, 7) } else { (5, 31) };
+        for g in 0..shape.group_count {
+            let mut b = 0;
+            while b < shape.max_band {
+                let book = r.get(4) as u8;
+                if book == 12 {
+                    return err("an AAC band has a bad book");
+                }
+                let mut run = 0;
+                loop {
+                    let v = r.get(bits) as usize;
+                    run += v;
+                    if v != most || r.overread() {
+                        break;
+                    }
+                }
+                if b + run > shape.max_band || r.overread() || run == 0 && r.left() == 0 {
+                    return err("an AAC section goes beyond the last band");
+                }
+                c.books[g][b..b + run].fill(book);
+                b += run;
+            }
+        }
+        let mut level = gain;
+        let mut place = 0i32;
+        let mut noise = gain - 90;
+        let mut is_first = true;
+        for g in 0..shape.group_count {
+            for b in 0..shape.max_band {
+                let mut step = || -> Result<i32> {
+                    let v = self.scale.read(r);
+                    if v == BAD {
+                        return err("an AAC scale factor has a bad code");
+                    }
+                    Ok(v as i32 - 60)
+                };
+                c.scales[g][b] = match c.books[g][b] {
+                    0 => 0.0,
+                    OUT_OF_PHASE | IN_PHASE => {
+                        place = place.wrapping_add(step()?);
+                        power(-place.clamp(-155, 100))
+                    }
+                    NOISE => {
+                        if is_first {
+                            is_first = false;
+                            noise += r.get(9) as i32 - 256;
+                        } else {
+                            noise += step()?;
+                        }
+                        power(noise.clamp(-100, 155))
+                    }
+                    _ => {
+                        level += step()?;
+                        if level < 0 || level > 255 {
+                            return err("an AAC scale factor is out of range");
+                        }
+                        power(level - 100)
+                    }
+                };
+            }
+        }
+        let starts = bands(rate, short);
+        let mut pulses: Vec<(usize, i32)> = Vec::new();
+        if r.flag() {
+            if short {
+                return err("an AAC frame has pulses in short windows");
+            }
+            let count = r.get(2) + 1;
+            let first = r.get(6) as usize;
+            if first >= starts.len() - 1 {
+                return err("an AAC pulse is out of range");
+            }
+            let mut at = starts[first] as usize;
+            for _ in 0..count {
+                at += r.get(5) as usize;
+                let v = r.get(4) as i32;
+                if at >= 1024 {
+                    return err("an AAC pulse is out of range");
+                }
+                pulses.push((at, v));
+            }
+        }
+        c.tns.clear();
+        if r.flag() {
+            let windows = if short { 8 } else { 1 };
+            for w in 0..windows {
+                let count = r.get(if short { 1 } else { 2 });
+                if count == 0 {
+                    continue;
+                }
+                let fine = r.get(1);
+                for _ in 0..count {
+                    let mut f = TnsFilter { window: w, length: 0, order: 0, down: false, coef: [0.0; 20] };
+                    f.length = r.get(if short { 4 } else { 6 }) as usize;
+                    f.order = r.get(if short { 3 } else { 5 }) as usize;
+                    if f.order > if short { 7 } else { 12 } {
+                        return err("an AAC frame has a filter that's too long");
+                    }
+                    if f.order > 0 {
+                        f.down = r.flag();
+                        let less = r.get(1);
+                        for i in 0..f.order {
+                            let v = r.signed(3 + fine - less);
+                            let half = (1 << (2 + fine)) as f64;
+                            let step = PI / 2.0 / if v >= 0 { half - 0.5 } else { half + 0.5 };
+                            f.coef[i] = (v as f64 * step).sin() as f32;
+                        }
+                    }
+                    c.tns.push(f);
+                }
+            }
+        }
+        if r.flag() {
+            return err("AAC with gain control isn't supported");
+        }
+        c.quant.fill(0);
+        c.coef.fill(0.0);
+        let mut window = 0;
+        for g in 0..shape.group_count {
+            for b in 0..shape.max_band {
+                let book = c.books[g][b];
+                let (from, to) = (starts[b] as usize, starts[b + 1] as usize);
+                for w in window..window + shape.groups[g] {
+                    let q = &mut c.quant[128 * w + from..128 * w + to];
+                    match book {
+                        0 | OUT_OF_PHASE | IN_PHASE => {}
+                        NOISE => {
+                            let o = &mut c.coef[128 * w + from..128 * w + to];
+                            let mut sum = 0.0f32;
+                            for v in o.iter_mut() {
+                                self.noise = self.noise.wrapping_mul(1664525).wrapping_add(1013904223);
+                                *v = self.noise as i32 as f32;
+                                sum += *v * *v;
+                            }
+                            let k = c.scales[g][b] / sum.sqrt();
+                            for v in o.iter_mut() {
+                                *v *= k;
+                            }
+                        }
+                        _ => read_band(&self.books[book as usize - 1], r, book, q)?,
+                    }
+                }
+            }
+            window += shape.groups[g];
+        }
+        if r.overread() {
+            return err("an AAC frame is cut off");
+        }
+        for (at, v) in pulses {
+            c.quant[at] += if c.quant[at] > 0 { v } else { -v };
+        }
+        let mut window = 0;
+        for g in 0..shape.group_count {
+            for b in 0..shape.max_band {
+                if c.books[g][b] == 0 || c.books[g][b] >= NOISE {
+                    continue;
+                }
+                let k = c.scales[g][b];
+                for w in window..window + shape.groups[g] {
+                    for i in 128 * w + starts[b] as usize..128 * w + starts[b + 1] as usize {
+                        let q = c.quant[i];
+                        let v = self.powers[(q.unsigned_abs() as usize).min(8191)] * k;
+                        c.coef[i] = if q < 0 { -v } else { v };
+                    }
+                }
+            }
+            window += shape.groups[g];
+        }
+        Ok(())
+    }
+
+    fn read_pair(&mut self, r: &mut BitReader, n: usize, rate: usize) -> Result<()> {
+        let mut shared = None;
+        let mut both = [[false; 64]; 8];
+        if r.flag() {
+            let s = self.read_shape(r, rate)?;
+            let kind = r.get(2);
+            if kind == 3 {
+                return err("an AAC pair has a bad mask");
+            }
+            for g in 0..s.group_count {
+                for b in 0..s.max_band {
+                    both[g][b] = kind == 2 || kind == 1 && r.flag();
+                }
+            }
+            shared = Some(s);
+        }
+        self.read_channel(r, n, shared, rate)?;
+        self.read_channel(r, n + 1, shared, rate)?;
+        let (a, b) = self.channels.split_at_mut(n + 1);
+        let (left, right) = (&mut a[n], &mut b[0]);
+        let shape = right.shape;
+        let starts = bands(rate, shape.sequence == SHORT);
+        let mut window = 0;
+        for g in 0..shape.group_count {
+            for k in 0..shape.max_band {
+                let book = right.books[g][k];
+                for w in window..window + shape.groups[g] {
+                    let range = 128 * w + starts[k] as usize..128 * w + starts[k + 1] as usize;
+                    if book == OUT_OF_PHASE || book == IN_PHASE {
+                        // Only the left was sent, with how loud it is on the right.
+                        let turned = (book == OUT_OF_PHASE) != both[g][k];
+                        let scale = if turned { -right.scales[g][k] } else { right.scales[g][k] };
+                        for i in range {
+                            right.coef[i] = left.coef[i] * scale;
+                        }
+                    } else if both[g][k] && shared.is_some() && book < NOISE && left.books[g][k] < NOISE {
+                        for i in range {
+                            let (m, s) = (left.coef[i], right.coef[i]);
+                            left.coef[i] = m + s;
+                            right.coef[i] = m - s;
+                        }
+                    }
+                }
+            }
+            window += shape.groups[g];
+        }
+        Ok(())
+    }
+
+    /// Shapes the noise, and turns the spectrum into sound.
+    fn finish(&mut self, n: usize, rate: usize, count: usize, out: &mut [f32]) {
+        let c = &mut self.channels[n];
+        let s = c.shape;
+        let short = s.sequence == SHORT;
+        let starts = bands(rate, short);
+        let limit = (TNS_BANDS[short as usize][rate.min(12)] as usize).min(s.max_band);
+        let mut bottom = starts.len() - 1;
+        let mut last = usize::MAX;
+        for f in &c.tns {
+            if f.window != last {
+                bottom = starts.len() - 1;
+                last = f.window;
+            }
+            let top = bottom;
+            bottom = top.saturating_sub(f.length);
+            let (from, to) = (starts[bottom.min(limit)] as usize, starts[top.min(limit)] as usize);
+            if f.order == 0 || to <= from {
+                continue;
+            }
+            shape_noise(&mut c.coef[128 * f.window + from..128 * f.window + to], &f.coef[..f.order], f.down);
+        }
+        let place = self.places[n];
+        let (rise, fall) = (c.last_window, s.window);
+        c.last_window = s.window;
+        let o = &mut self.work;
+        if short {
+            // Eight windows that overlap, in the middle of a frame.
+            o.fill(0.0);
+            let mut t = [0.0f32; 256];
+            for w in 0..8 {
+                self.short.inverse(&c.coef[128 * w..128 * w + 128], 1.0 / 128.0 / 32768.0, &mut t);
+                let first = &self.windows.short[if w == 0 { rise } else { fall }];
+                let second = &self.windows.short[fall];
+                let at = 448 + 128 * w;
+                for i in 0..128 {
+                    o[at + i] += t[i] * first[i];
+                    o[at + 128 + i] += t[128 + i] * second[127 - i];
+                }
+            }
+        } else {
+            self.long.inverse(&c.coef, 1.0 / 1024.0 / 32768.0, o);
+            if s.sequence == STOP {
+                o[..448].fill(0.0);
+                let w = &self.windows.short[rise];
+                for i in 0..128 {
+                    o[448 + i] *= w[i];
+                }
+            } else {
+                let w = &self.windows.long[rise];
+                for i in 0..1024 {
+                    o[i] *= w[i];
+                }
+            }
+            if s.sequence == START {
+                let w = &self.windows.short[fall];
+                for i in 0..128 {
+                    o[1472 + i] *= w[127 - i];
+                }
+                o[1600..].fill(0.0);
+            } else {
+                let w = &self.windows.long[fall];
+                for i in 0..1024 {
+                    o[1024 + i] *= w[1023 - i];
+                }
+            }
+        }
+        for i in 0..1024 {
+            out[i * count + place] = o[i] + c.saved[i];
+        }
+        c.saved.copy_from_slice(&o[1024..]);
+    }
+
+    fn read_block(&mut self, r: &mut BitReader, out: &mut Vec<f32>) -> Result<()> {
+        let rate = match &self.config {
+            Some(c) => c.rate_index,
+            None => return err("AAC without a configuration"),
+        };
+        let mut n = 0;
+        let mut read = 0;
+        loop {
+            if r.left() < 3 {
+                return err("an AAC frame has no end");
+            }
+            let kind = r.get(3);
+            match kind {
+                0 | 1 | 3 => {
+                    let tag = r.get(4);
+                    let wide = if kind == 1 { 2 } else { 1 };
+                    let known = self.elements.iter().find(|e: &&(u32, u32, usize)| e.0 == kind && e.1 == tag);
+                    if let Some(e) = known {
+                        n = e.2;
+                    }
+                    if n + wide > self.channels.len() {
+                        return err("an AAC frame has more channels than its configuration");
+                    }
+                    if kind == 1 {
+                        self.read_pair(r, n, rate)?;
+                    } else {
+                        self.read_channel(r, n, None, rate)?;
+                    }
+                    n += wide;
+                    read += wide;
+                }
+                2 => return err("AAC with coupling channels isn't supported"),
+                4 => {
+                    r.skip(4);
+                    let aligned = r.flag();
+                    let mut size = r.get(8) as usize;
+                    if size == 255 {
+                        size += r.get(8) as usize;
+                    }
+                    if aligned {
+                        r.align();
+                    }
+                    r.skip(8 * size);
+                }
+                5 => {
+                    let layout = read_layout(r);
+                    if self.places.is_empty() {
+                        self.use_layout(layout);
+                    }
+                }
+                6 => {
+                    let mut size = r.get(4) as usize;
+                    if size == 15 {
+                        size += r.get(8) as usize;
+                        size -= 1;
+                    }
+                    r.skip(8 * size);
+                }
+                _ => break,
+            }
+        }
+        r.align();
+        let count = self.channels.len();
+        if read == 0 {
+            return err("an AAC frame has no sound");
+        }
+        let at = out.len();
+        out.resize(at + 1024 * count, 0.0);
+        for i in 0..count {
+            self.finish(i, rate, count, &mut out[at..]);
+        }
+        Ok(())
+    }
+}
+
+fn check(c: &AacConfig) -> Result<()> {
+    if c.object != 2 {
+        return err("only the low complexity profile of AAC is supported");
+    }
+    if c.frame_size != 1024 {
+        return err("AAC frames of 960 samples aren't supported");
+    }
+    Ok(())
+}
+
+/// Two to a quarter of a number.
+fn power(v: i32) -> f32 {
+    2f64.powf(v as f64 * 0.25) as f32
+}
+
+/// What a program configuration says: each element's kind, tag and first channel, and where the channels go.
+struct Layout {
+    elements: Vec<(u32, u32, usize)>,
+    places: Vec<usize>,
+}
+
+fn read_layout(r: &mut BitReader) -> Layout {
+    r.skip(4 + 2 + 4);
+    let counts = [r.get(4), r.get(4), r.get(4), r.get(2)];
+    let data = r.get(3);
+    let coupled = r.get(4);
+    for bits in [4, 4, 3] {
+        if r.flag() {
+            r.skip(bits);
+        }
+    }
+    let mut o = Layout { elements: Vec::new(), places: Vec::new() };
+    // Speakers in the order that others expect: front, center, bass, back, inner front, back center, side.
+    let mut speakers = Vec::new();
+    let mut odd = false;
+    for part in 0..4 {
+        let mut kinds = Vec::new();
+        for _ in 0..counts[part] {
+            let is_pair = part < 3 && r.flag();
+            kinds.push(if part == 3 { 3 } else { is_pair as u32 });
+            o.elements.push((kinds[kinds.len() - 1], r.get(4), speakers.len()));
+            speakers.extend_from_slice(if is_pair { &[0, 0] } else { &[0] });
+        }
+        let first = o.elements.len() - kinds.len();
+        let pairs = kinds.iter().filter(|k: &&u32| **k == 1).count();
+        let mut seen = 0;
+        for (i, k) in kinds.iter().enumerate() {
+            let at = o.elements[first + i].2;
+            if *k == 1 {
+                seen += 1;
+                let s = match part {
+                    0 if seen < pairs => 6,
+                    0 => 0,
+                    1 => 9,
+                    _ => 4,
+                };
+                speakers[at] = s;
+                speakers[at + 1] = s + 1;
+            } else {
+                speakers[at] = [2, 9, 8, 3][part];
+                odd |= part == 1 || part == 0 && i > 0;
+            }
+        }
+    }
+    r.skip(4 * data as usize + 5 * coupled as usize);
+    r.align();
+    let words = r.get(8) as usize;
+    r.skip(8 * words);
+    if odd {
+        // No usual layout has a single speaker there, so the channels stay in order.
+        speakers.fill(0);
+    }
+    for i in 0..speakers.len() {
+        let mut place = 0;
+        for k in 0..speakers.len() {
+            place += (speakers[k] < speakers[i] || speakers[k] == speakers[i] && k < i) as usize;
+        }
+        o.places.push(place);
+    }
+    o
+}
+
+/// Reads the levels of a band.
+fn read_band(codes: &Vlc, r: &mut BitReader, book: u8, o: &mut [i32]) -> Result<()> {
+    let wide = if book < 5 { 4 } else { 2 };
+    // How many values each digit of an entry's number can have, and the least.
+    let (base, least) = match book {
+        1 | 2 => (3, -1),
+        3 | 4 => (3, 0),
+        5 | 6 => (9, -4),
+        7 | 8 => (8, 0),
+        9 | 10 => (13, 0),
+        _ => (17, 0),
+    };
+    let mut i = 0;
+    while i + wide <= o.len() {
+        let mut v = codes.read(r);
+        if v == BAD {
+            return err("an AAC spectrum has a bad code");
+        }
+        for k in (0..wide).rev() {
+            o[i + k] = (v % base) as i32 + least;
+            v /= base;
+        }
+        if least == 0 {
+            let mut minus = [false; 4];
+            for k in 0..wide {
+                minus[k] = o[i + k] != 0 && r.flag();
+            }
+            for k in 0..wide {
+                if book == 11 && o[i + k] == 16 {
+                    let mut n = 4;
+                    while r.flag() {
+                        n += 1;
+                        if n > 12 {
+                            return err("an AAC level is too large");
+                        }
+                    }
+                    o[i + k] = (1 << n) + r.get(n) as i32;
+                }
+                if minus[k] {
+                    o[i + k] = -o[i + k];
+                }
+            }
+        }
+        i += wide;
+    }
+    Ok(())
+}
+
+/// Runs a filter over part of a spectrum. It's given by its reflection coefficients.
+fn shape_noise(x: &mut [f32], reflect: &[f32], down: bool) {
+    let mut a = [0.0f64; 20];
+    for (m, k) in reflect.iter().enumerate() {
+        let k = -(*k as f64);
+        let mut b = a;
+        for i in 0..m {
+            b[i] = a[i] - k * a[m - 1 - i];
+        }
+        b[m] = k;
+        a = b;
+    }
+    let n = x.len();
+    for m in 0..n {
+        let at = if down { n - 1 - m } else { m };
+        let mut v = x[at] as f64;
+        for i in 1..reflect.len().min(m) + 1 {
+            let from = if down { at + i } else { at - i };
+            v += x[from] as f64 * a[i - 1];
+        }
+        x[at] = v as f32;
+    }
+}
+
+impl Decoder for AacDecoder {
+    fn decode(&mut self, packet: &Packet, out: &mut Vec<Frame>) -> Result<()> {
+        let mut b: &[u8] = &packet.bytes;
+        let mut blocks = 1;
+        if let Some(h) = read_adts(b) {
+            if h.frame_len == b.len() {
+                b = &b[h.header_len..];
+                blocks = h.blocks;
+                let same = match &self.config {
+                    Some(c) => c.rate_index == h.config.rate_index && (c.layout == h.config.layout || h.config.layout == 0),
+                    None => false,
+                };
+                if !same {
+                    check(&h.config)?;
+                    self.set_up(h.config);
+                }
+            }
+        }
+        let mut r = BitReader::new(b);
+        let mut samples = Vec::new();
+        let mut result = Ok(());
+        for _ in 0..blocks {
+            result = self.read_block(&mut r, &mut samples);
+            if result.is_err() {
+                break;
+            }
+        }
+        if !samples.is_empty() {
+            let rate = match &self.config {
+                Some(c) => c.sample_rate,
+                None => 0,
+            };
+            let mut f = AudioFrame::new(self.channels.len(), rate, Samples::F32(samples));
+            f.pts = packet.pts;
+            out.push(Frame::Audio(f));
+        }
+        result
+    }
+
+    fn flush(&mut self, _out: &mut Vec<Frame>) -> Result<()> {
+        for c in &mut self.channels {
+            c.saved.fill(0.0);
+        }
+        Ok(())
+    }
+}

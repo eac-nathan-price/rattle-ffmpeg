@@ -1,5 +1,7 @@
 //! Finds the decoder or encoder for a codec, and says what each encoder takes.
 
+use crate::aacdec::AacDecoder;
+use crate::aacenc::AacEncoder;
 use crate::adpcm::{AdpcmDecoder, AdpcmEncoder};
 use crate::codec::{Decoder, Encoder, EncoderConfig};
 use crate::flac::{FlacDecoder, FlacEncoder};
@@ -30,6 +32,7 @@ pub fn has_decoder(id: CodecId) -> bool {
         | CodecId::AdpcmImaWav
         | CodecId::AdpcmMs
         | CodecId::Flac
+        | CodecId::Aac
         | CodecId::H264 => true,
         other => other.is_pcm(),
     }
@@ -49,6 +52,7 @@ pub fn open_decoder(info: &StreamInfo) -> Result<Box<dyn Decoder>> {
             Box::new(ImageDecoder { codec: info.codec })
         }
         CodecId::AdpcmImaWav | CodecId::AdpcmMs => Box::new(AdpcmDecoder::new(info)?),
+        CodecId::Aac => Box::new(AacDecoder::new(info)?),
         CodecId::H264 => Box::new(H264Decoder::new(info)?),
         CodecId::Flac => Box::new(FlacDecoder::new(info)?),
         id if id.is_pcm() => Box::new(PcmDecoder::new(info)?),
@@ -59,6 +63,7 @@ pub fn open_decoder(info: &StreamInfo) -> Result<Box<dyn Decoder>> {
 pub fn open_encoder(config: &EncoderConfig) -> Result<Box<dyn Encoder>> {
     Ok(match config.input.codec {
         CodecId::RawVideo => Box::new(RawEncoder::new(config)),
+        CodecId::Aac => Box::new(AacEncoder::new(config)?),
         CodecId::H264 => Box::new(H264Encoder::new(config)?),
         CodecId::Mjpeg => Box::new(JpegEncoder::new(config)?),
         CodecId::Png => Box::new(PngEncoder::new(config)?),
@@ -200,7 +205,7 @@ pub fn sample_rates(id: CodecId) -> Vec<u32> {
 
 pub fn max_channels(id: CodecId) -> usize {
     match id {
-        CodecId::Aac => 2,
+        CodecId::Aac => 8,
         CodecId::AdpcmImaWav | CodecId::AdpcmMs => 2,
         CodecId::Flac => 8,
         _ => 64,
