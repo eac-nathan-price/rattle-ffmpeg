@@ -37,6 +37,7 @@ case "${1:-}" in
   prove) bazel build //libavproved:avproved ;;
   test)
     build
+    python3 tests/output_safety.py build/ffmpeg
     python3 tests/compare.py --ours build "${@:2}"
     ;;
   bazel) bazel "${@:2}" ;;

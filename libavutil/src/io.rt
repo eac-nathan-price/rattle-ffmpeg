@@ -15,7 +15,7 @@ pub struct Source {
     len: u64,
 }
 
-fn file_name(url: &str) -> &str {
+pub fn file_name(url: &str) -> &str {
     if url.starts_with("file:") {
         &url[5..]
     } else {

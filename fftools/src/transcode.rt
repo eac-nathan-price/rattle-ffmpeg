@@ -14,6 +14,8 @@ use avformat::format::Demuxer;
 use avformat::image2;
 use avformat::registry::{default_codecs, default_subtitle, find_format, guess_format, open_input, open_output, wants_global_header, FormatEntry};
 use avutil::dict::Dict;
+use avutil::io::{file_name, is_stdin, is_stdout};
+use std::os::unix::fs::MetadataExt;
 use avutil::error::{fail, Result};
 use avutil::frame::{Frame, Packet};
 use avutil::pixfmt::PixFmt;
@@ -559,7 +561,7 @@ impl Job {
                 }
             }
         }
-        let (video, audio) = default_codecs(format, &g.url);
+        let (video, audio) = default_codecs(format, &g.url, g.get("f"));
         for (kind, codec) in [(MediaType::Video, video), (MediaType::Audio, audio)] {
             if codec == CodecId::None || off(g, kind) || have[kind_index(kind)] {
                 continue;
@@ -591,7 +593,7 @@ impl Job {
         }
         // The first subtitles join them, if the format has a usual kind or the command names one.
         let named = g.opts.iter().any(|o| o.name == "codec" && o.spec.starts_with('s'));
-        if (named || default_subtitle(format.name, &g.url) != CodecId::None) && !off(g, MediaType::Subtitle) {
+        if (named || default_subtitle(format.name, &g.url, g.get("f")) != CodecId::None) && !off(g, MediaType::Subtitle) {
             for (f, file) in self.inputs.iter().enumerate() {
                 let first = file.streams.iter().position(|s| is_text(s.info.codec));
                 if let (Some(s), false) = (first, off(&file.group, MediaType::Subtitle)) {
@@ -603,18 +605,32 @@ impl Job {
         Ok(found)
     }
 
-    fn may_write(&self, url: &str, format: &FormatEntry) -> Result<()> {
-        if format.name == "null" || url.starts_with("pipe:") || url == "-" || url.contains('%') || url.starts_with("/dev/") {
+    fn may_write(&self, g: &Group, format: &FormatEntry) -> Result<()> {
+        let url = g.url.as_str();
+        if format.name == "null" || is_stdout(url) {
             return Ok(());
         }
-        let path = if url.starts_with("file:") { &url[5..] } else { url };
+        let path = file_name(url);
+        // Only a numbered image sequence expands a pattern. Other percent signs are literal.
+        if format.name == "image2" && g.get("update") != Some("1") && image2::number_name(path, 1).is_some() {
+            return Ok(());
+        }
         let p = std::path::Path::new(path);
+        if !p.exists() {
+            return Ok(());
+        }
+        let output = std::fs::metadata(path)?;
         for (i, f) in self.inputs.iter().enumerate() {
-            if f.url == url && p.exists() && f.group.get("f") != Some("lavfi") {
-                return fail(format!("Output {} same as Input #{} - exiting\nFFmpeg cannot edit existing files in-place.", url, i));
+            if f.group.get("f") == Some("lavfi") || is_stdin(&f.url) {
+                continue;
+            }
+            if let Ok(input) = std::fs::metadata(file_name(&f.url)) {
+                if input.dev() == output.dev() && input.ino() == output.ino() {
+                    return fail(format!("Output {} same as Input #{} - exiting\nFFmpeg cannot edit existing files in-place.", url, i));
+                }
             }
         }
-        if !p.exists() || self.line.has("y") {
+        if self.line.has("y") || path.starts_with("/dev/") {
             return Ok(());
         }
         if self.line.has("n") {
@@ -660,7 +676,7 @@ impl Job {
                 options.set(k, v);
             }
         }
-        self.may_write(&g.url, format)?;
+        self.may_write(&g, format)?;
         // Some formats share an entry, but differ a little in the file.
         let name = match g.get("f") {
             Some("mov") => "mov",
@@ -875,12 +891,12 @@ impl Job {
             if out.format.name == "image2" && image2::codec_for(&g.url) != CodecId::None {
                 image2::codec_for(&g.url)
             } else {
-                default_codecs(out.format, &out.url).0
+                default_codecs(out.format, &out.url, g.get("f")).0
             }
         } else if info.kind == MediaType::Subtitle {
-            default_subtitle(out.format.name, &out.url)
+            default_subtitle(out.format.name, &out.url, g.get("f"))
         } else {
-            default_codecs(out.format, &out.url).1
+            default_codecs(out.format, &out.url, g.get("f")).1
         };
         let codec = match g.stream("codec", info, nth, of_kind) {
             Some("copy") => CodecId::None,

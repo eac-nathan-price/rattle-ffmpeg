@@ -390,21 +390,21 @@ pub fn open_output(url: &str, name: &str, options: &Dict) -> Result<Box<dyn Muxe
 }
 
 /// The kind of subtitle that a format takes if none is asked for.
-pub fn default_subtitle(name: &str, url: &str) -> CodecId {
+pub fn default_subtitle(name: &str, url: &str, explicit: Option<&str>) -> CodecId {
     match name {
         "srt" => CodecId::Subrip,
         "webvtt" => CodecId::WebVtt,
         "ass" => CodecId::Ass,
-        "matroska" if extension(url) == "webm" => CodecId::WebVtt,
+        "matroska" if explicit == Some("webm") || extension(url) == "webm" => CodecId::WebVtt,
         "matroska" => CodecId::Ass,
         _ => NONE,
     }
 }
 
 /// The kinds of picture and sound that a format takes if none are asked for. It can depend on the file's name.
-pub fn default_codecs(f: &FormatEntry, url: &str) -> (CodecId, CodecId) {
+pub fn default_codecs(f: &FormatEntry, url: &str, explicit: Option<&str>) -> (CodecId, CodecId) {
     match (f.name, extension(url).as_str()) {
-        ("matroska", "webm") => (CodecId::Vp8, CodecId::Opus),
+        ("matroska", _) if explicit == Some("webm") || extension(url) == "webm" => (CodecId::Vp8, CodecId::Opus),
         ("ogg", "opus") => (NONE, CodecId::Opus),
         _ => (f.video, f.audio),
     }
