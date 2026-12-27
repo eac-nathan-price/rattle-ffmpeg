@@ -3,7 +3,7 @@
 use crate::error::{err, Result};
 
 pub fn le16(b: &[u8], at: usize) -> u32 {
-    b[at] as u32 | (b[at + 1] as u32) << 8
+    avproved::word16(b[at + 1], b[at])
 }
 
 pub fn le24(b: &[u8], at: usize) -> u32 {
@@ -19,7 +19,7 @@ pub fn le64(b: &[u8], at: usize) -> u64 {
 }
 
 pub fn be16(b: &[u8], at: usize) -> u32 {
-    (b[at] as u32) << 8 | b[at + 1] as u32
+    avproved::word16(b[at], b[at + 1])
 }
 
 pub fn be24(b: &[u8], at: usize) -> u32 {

@@ -39,8 +39,7 @@ fn parts(b: &[u8], from: usize, to: usize) -> Vec<Part> {
         if size < head as u64 {
             break;
         }
-        let left = (to - at) as u64;
-        let end = at + if size > left { left } else { size } as usize;
+        let end = avproved::box_end(at, to, size);
         o.push(Part { kind, from: at + head, to: end });
         at = end;
     }

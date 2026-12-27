@@ -110,3 +110,35 @@ pub fn signed_of_code(code: u32) -> i32
         0
     } else if code % 2 == 0 { -((code / 2) as i32) } else { (code / 2) as i32 + 1 }
 }
+
+/// QOI's color index for both the encoder and decoder, including alpha.
+#[total]
+pub fn qoi_index(r: u8, g: u8, b: u8, a: u8) -> usize
+    ensures value { result ≡ (r * 3 + g * 5 + b * 7 + a * 11) % 64 }
+    ensures bound { result < 64 }
+{
+    (r as usize * 3 + g as usize * 5 + b as usize * 7 + a as usize * 11) % 64
+}
+
+/// Assemble two bytes independently of CPU byte order.
+#[total]
+pub fn word16(high: u8, low: u8) -> u32
+    ensures value { result ≡ high * 256 + low }
+    ensures bound { result < 65536 }
+{
+    high as u32 * 256 + low as u32
+}
+
+/// Limit a child box to its parent. Invalid cursors saturate at the end.
+#[total]
+pub fn box_end(start: usize, limit: usize, size: u64) -> usize
+    ensures value { result ≡ min (start + size) limit }
+    ensures bound { result ≤ limit }
+    ensures progress { start < limit → 0 < size → start < result }
+{
+    if start >= limit || size >= (limit - start) as u64 {
+        limit
+    } else {
+        start + size as usize
+    }
+}

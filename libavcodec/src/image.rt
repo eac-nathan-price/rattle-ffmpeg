@@ -319,7 +319,7 @@ pub fn encode_pnm(f: &VideoFrame, codec: CodecId) -> Result<Vec<u8>> {
 }
 
 fn qoi_hash(p: [u8; 4]) -> usize {
-    (p[0] as usize * 3 + p[1] as usize * 5 + p[2] as usize * 7 + p[3] as usize * 11) % 64
+    avproved::qoi_index(p[0], p[1], p[2], p[3])
 }
 
 pub fn decode_qoi(b: &[u8]) -> Result<VideoFrame> {
