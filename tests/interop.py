@@ -20,7 +20,7 @@ def samples(channels):
     other = bytes([64, 0, 0, 255][:channels])
     for width in (1, 61, 62, 63, 124, 125):
         yield width, 1, black * width
-    # A RUN of the initial pixel populates slot 53 before the INDEX.
+    # An initial RUN alone must not enable INDEX for slot 53.
     yield 3, 1, black + bytes([32, 0, 0, 255][:channels]) + black
     # Cross a scanline with a split run, wrap both delta encodings, then
     # overwrite the same cache slot with a different alpha or red.
@@ -63,7 +63,8 @@ def compressed(raw, channels):
                 out.extend((160+g, (r-g+8)*16 + b-g+8))
             else:
                 out.extend(b"\xfe" + p[:3])
-        slots[i] = prev = p
+            slots[i] = p
+        prev = p
     if pending:
         out.append(191 + pending)
     return out

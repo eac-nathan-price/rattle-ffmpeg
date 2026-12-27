@@ -421,17 +421,16 @@ fn encode_qoi_mode(f: &VideoFrame, literal: bool) -> Result<Vec<u8>> {
                 run += 1;
                 if run == 62 {
                     o.push(avproved::qoi_run(run));
-                    seen[qoi_hash(last)] = last;
                     run = 0;
                 }
                 continue;
             }
             if run > 0 {
                 o.push(avproved::qoi_run(run));
-                seen[qoi_hash(last)] = last;
                 run = 0;
             }
             let at = qoi_hash(p);
+            // Match FFmpeg by populating the encoder cache only on non-RUN tokens.
             if seen[at] == p {
                 o.push(at as u8);
             } else {

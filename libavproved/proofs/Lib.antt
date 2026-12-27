@@ -191,25 +191,27 @@ luma-step p c r g b ts hr hg hb =
   let d : (r * 16 + b) % 16 ≡ b = omega in
   grind
 
-abbrev pub choose : Pixel → List Pixel → Pixel → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → List ℕ
-choose p c q r g b dg rg bg =
+abbrev pub choose : Bool → Pixel → List Pixel → Pixel → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → List ℕ
+choose primed p c q r g b dg rg bg =
   let i = slot q in
-  cond (same (lookup c i) q) (i ∷ [])
+  -- RUN updates the decoder cache. The encoder only uses slot 53 after
+  -- a non-RUN token has written it, as in the reference encoder.
+  cond (primed && same (lookup c i) q) (i ∷ [])
   (cond (eqb p.alpha q.alpha)
     (cond (ltb r 4 && ltb g 4 && ltb b 4) ((64 + r * 16 + g * 4 + b) ∷ [])
     (cond (ltb dg 64 && ltb rg 16 && ltb bg 16) ((128 + dg) ∷ (rg * 16 + bg) ∷ [])
       (254 ∷ q.red ∷ q.green ∷ q.blue ∷ [])))
     (255 ∷ q.red ∷ q.green ∷ q.blue ∷ q.alpha ∷ []))
 
-abbrev pub token : Pixel → List Pixel → Pixel → List ℕ
-token p c q =
+abbrev pub token : Bool → Pixel → List Pixel → Pixel → List ℕ
+token primed p c q =
   let r = small q.red p.red in
   let g = small q.green p.green in
   let b = small q.blue p.blue in
   let dg = green-delta q.green p.green in
   let rg = relative q.red p.red dg in
   let bg = relative q.blue p.blue dg in
-  choose p c q r g b dg rg bg
+  choose (primed || not (eqb (slot q) 53)) p c q r g b dg rg bg
 
 pub idx-step : (p : Pixel) (c : List Pixel) (i : ℕ) (ts : List ℕ) → i < 64 →
   read 0 p c (i ∷ ts) ≡ lookup c i ∷ read 0 (lookup c i) (save c (lookup c i)) ts
@@ -226,22 +228,22 @@ pub rgb-step : (p : Pixel) (c : List Pixel) (q : Pixel) (ts : List ℕ) → p.al
 unfolding read
 rgb-step p c q ts h = ap (λ a. px q.red q.green q.blue a ∷ read 0 (px q.red q.green q.blue a) (save c (px q.red q.green q.blue a)) ts) h
 
-pub choose-step : (p : Pixel) (c : List Pixel) (q : Pixel) (ts : List ℕ) (r g b dg rg bg : ℕ) →
+pub choose-step : (primed : Bool) (p : Pixel) (c : List Pixel) (q : Pixel) (ts : List ℕ) (r g b dg rg bg : ℕ) →
   (p.red + r + 254) % 256 ≡ q.red → (p.green + g + 254) % 256 ≡ q.green → (p.blue + b + 254) % 256 ≡ q.blue →
   (dg < 64 → (p.red + dg + rg + 216) % 256 ≡ q.red) → (p.green + dg + 224) % 256 ≡ q.green →
   (dg < 64 → (p.blue + dg + bg + 216) % 256 ≡ q.blue) →
-  read 0 p c (choose p c q r g b dg rg bg ++ ts) ≡ q ∷ read 0 q (save c q) ts
-choose-step p c q ts r g b dg rg bg a d e f j k =
+  read 0 p c (choose primed p c q r g b dg rg bg ++ ts) ≡ q ∷ read 0 q (save c q) ts
+choose-step primed p c q ts r g b dg rg bg a d e f j k =
   let i = slot q in
   let h : i < 64 = omega in
   let eta : px q.red q.green q.blue q.alpha ≡ q = refl in
   grind (literal-step p c q ts, rgb-step p c q ts, idx-step p c i ts, equal-pixel (lookup c i) q, diff-step p c r g b ts, luma-step p c rg dg bg ts)
 
-pub token-step : (p : Pixel) (c : List Pixel) (q : Pixel) (ts : List ℕ) →
+pub token-step : (primed : Bool) (p : Pixel) (c : List Pixel) (q : Pixel) (ts : List ℕ) →
   p.red < 256 → p.green < 256 → p.blue < 256 →
   q.red < 256 → q.green < 256 → q.blue < 256 →
-  read 0 p c (token p c q ++ ts) ≡ q ∷ read 0 q (save c q) ts
-token-step p c q ts pr pg pb qr qg qb =
+  read 0 p c (token primed p c q ++ ts) ≡ q ∷ read 0 q (save c q) ts
+token-step primed p c q ts pr pg pb qr qg qb =
   let r = small q.red p.red in
   let g = small q.green p.green in
   let b = small q.blue p.blue in
@@ -254,7 +256,7 @@ token-step p c q ts pr pg pb qr qg qb =
   let f : dg < 64 → (p.red + dg + rg + 216) % 256 ≡ q.red = λ small. omega in
   let j : (p.green + dg + 224) % 256 ≡ q.green = omega in
   let k : dg < 64 → (p.blue + dg + bg + 216) % 256 ≡ q.blue = λ small. omega in
-  choose-step p c q ts r g b dg rg bg a d e f j k
+  choose-step (primed || not (eqb (slot q) 53)) p c q ts r g b dg rg bg a d e f j k
 
 abbrev pub flush : ℕ → List ℕ → List ℕ
 flush n ts = cond (eqb n 0) ts ((191 + n) ∷ ts)
@@ -277,44 +279,44 @@ pub snoc : (n : ℕ) (p : Pixel) (xs : List Pixel) →
 snoc zero p xs = refl
 snoc (suc n) p xs = ap (λ ys. p ∷ ys) (snoc n p xs)
 
-abbrev pub compress : Pixel → List Pixel → ℕ → List Pixel → List ℕ
-compress p c n [] = flush n []
-compress p c n (x ∷ xs) =
+abbrev pub compress : Bool → Pixel → List Pixel → ℕ → List Pixel → List ℕ
+compress primed p c n [] = flush n []
+compress primed p c n (x ∷ xs) =
   let q = norm x in
   let d = after n p c in
   cond (same p q)
-    (cond (eqb n 61) (flush 62 (compress p (save c p) 0 xs)) (compress p c (suc n) xs))
-    (flush n (token p d q ++ compress q (save d q) 0 xs))
+    (cond (eqb n 61) (flush 62 (compress primed p (save c p) 0 xs)) (compress primed p c (suc n) xs))
+    (flush n (token primed p d q ++ compress (primed || eqb (slot q) 53) q (save d q) 0 xs))
 
 pub empty-read : (p : Pixel) (c : List Pixel) → read 0 p c [] ≡ []
 unfolding read
 empty-read p c = refl
 
-pub compressed : (xs : List Pixel) (p : Pixel) (c : List Pixel) (n : ℕ) →
+pub compressed : (xs : List Pixel) (primed : Bool) (p : Pixel) (c : List Pixel) (n : ℕ) →
   p.red < 256 → p.green < 256 → p.blue < 256 → n ≤ 61 →
-  read 0 p c (compress p c n xs) ≡ copies n p (map norm xs)
-compressed [] p c n a b d h = run-step n p c [] (omega) ∙ ap (copies n p) (empty-read p (after n p c))
-compressed (x ∷ xs) p c n a b d h =
+  read 0 p c (compress primed p c n xs) ≡ copies n p (map norm xs)
+compressed [] primed p c n a b d h = run-step n p c [] (omega) ∙ ap (copies n p) (empty-read p (after n p c))
+compressed (x ∷ xs) primed p c n a b d h =
   let q = norm x in
   let cache = after n p c in
-  let rest = compress q (save cache q) 0 xs in
-  let diff = run-step n p c (token p cache q ++ rest) (omega) ∙
-        ap (copies n p) (token-step p cache q rest a b d (omega) (omega) (omega) ∙
-          ap (λ ys. q ∷ ys) (compressed xs q (save cache q) 0 (omega) (omega) (omega) (omega))) in
-  let full = run-step 62 p c (compress p (save c p) 0 xs) (omega) ∙
-        ap (copies 62 p) (compressed xs p (save c p) 0 a b d (omega)) ∙ snoc 61 p (map norm xs) in
-  let more : n < 61 → read 0 p c (compress p c (suc n) xs) ≡ copies n p (p ∷ map norm xs) =
-        λ small. compressed xs p c (suc n) a b d (omega) ∙ snoc n p (map norm xs) in
+  let rest = compress (primed || eqb (slot q) 53) q (save cache q) 0 xs in
+  let diff = run-step n p c (token primed p cache q ++ rest) (omega) ∙
+        ap (copies n p) (token-step primed p cache q rest a b d (omega) (omega) (omega) ∙
+          ap (λ ys. q ∷ ys) (compressed xs (primed || eqb (slot q) 53) q (save cache q) 0 (omega) (omega) (omega) (omega))) in
+  let full = run-step 62 p c (compress primed p (save c p) 0 xs) (omega) ∙
+        ap (copies 62 p) (compressed xs primed p (save c p) 0 a b d (omega)) ∙ snoc 61 p (map norm xs) in
+  let more : n < 61 → read 0 p c (compress primed p c (suc n) xs) ≡ copies n p (p ∷ map norm xs) =
+        λ small. compressed xs primed p c (suc n) a b d (omega) ∙ snoc n p (map norm xs) in
   grind (equal-pixel p q)
 
 pub compressed-file : (xs : List Pixel) (w h ch : ℕ) →
   let p = px 0 0 0 255 in
   let c = replicate 64 (px 0 0 0 0) in
-  read 0 p c (payload (image w h ch (compress p c 0 xs))) ≡ map norm xs
+  read 0 p c (payload (image w h ch (compress false p c 0 xs))) ≡ map norm xs
 compressed-file xs w h ch =
   let p = px 0 0 0 255 in
   let c = replicate 64 (px 0 0 0 0) in
-  ap (read 0 p c) (strip-file w h ch (compress p c 0 xs)) ∙ compressed xs p c 0 (omega) (omega) (omega) (omega)
+  ap (read 0 p c) (strip-file w h ch (compress false p c 0 xs)) ∙ compressed xs false p c 0 (omega) (omega) (omega) (omega)
 
 
 -- Least significant field first. Reverse field order for the dual layout.

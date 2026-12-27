@@ -68,7 +68,10 @@ frame layout, row strides, dimensions and Rust-dialect decoder control
 flow are outside the functional proof. [Interoperability tests](tests/interop.py)
 compare compressed bytes to a signed-delta encoder and check decoded
 pixels in both directions with FFmpeg. These tests include returning to
-black after a leading run, which requires updating cache slot 53.
+black after a leading run. The decoder records that black in slot 53.
+For byte compatibility with FFmpeg, the encoder waits until a non-RUN
+token has written that slot before choosing INDEX there. The model carries
+this distinction in the `primed` flag.
 
 ### Bit streams
 
