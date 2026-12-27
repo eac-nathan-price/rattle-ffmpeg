@@ -102,18 +102,14 @@ impl MovDemuxer {
         while source.left() >= 8 {
             let at = source.pos();
             let h = source.read(8)?;
-            let mut size = be32(&h, 0) as u64;
-            let mut head = 8;
-            if size == 1 {
-                size = source.be64()?;
-                head = 16;
-            } else if size == 0 {
-                size = source.len() - at;
-            }
-            if size < head {
+            let short = be32(&h, 0);
+            let wide = if short == 1 { source.be64()? } else { 0 };
+            let next = avproved::box_next(at, source.len(), short, wide);
+            if next == at {
                 break;
             }
-            let body = size - head;
+            let head = source.pos() - at;
+            let body = next - source.pos();
             match &h[4..8] {
                 b"ftyp" => {
                     let b = source.read_up_to(body as usize)?;
@@ -166,7 +162,7 @@ impl MovDemuxer {
                 }
                 _ => {}
             }
-            source.seek(avproved::box_end(at as usize, source.len() as usize, size) as u64);
+            source.seek(next);
         }
         if tracks.is_empty() {
             return err("the file has no moov box, or no tracks in it");

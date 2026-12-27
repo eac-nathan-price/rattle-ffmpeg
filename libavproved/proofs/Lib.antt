@@ -1,6 +1,12 @@
 from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
+from std.List use reverse-cons, reverse-reverse
+from Rattle.avproved.specs use small, green-delta, relative
+from native.Nat use div-mul_cancel, mul_assoc, mul_comm
+from native.Gcd use gcd, gcd-dvd_left, gcd-dvd_right
+from Rattle.core.specs.Numbers.Int use is_below
+from native.Nat use mul-add-div_right, mul-add-mod_self_right, div-eq_of_lt, mod-mod, mod-lt, add-zero
 from Rattle.avproved.crate.needs use qoi_file-returns-clause-inverse-goal, qoi_file-returns-clause-tags-goal
 from Rattle.avproved.specs use marker, image, payload
 from native.List use length-append
@@ -116,3 +122,329 @@ pub qoi_file-returns-clause-tags {𝓁} : qoi_file-returns-clause-tags-goal {�
 qoi_file-returns-clause-tags known lo hi =
   let body = ap payload known.qoi_wrap.ensures.file ∙ strip-file known.args.w known.args.h known.args.ch known.deref.result.now in
   grind
+
+pub record Pixel : Type 0 where
+  pub red : ℕ
+  pub green : ℕ
+  pub blue : ℕ
+  pub alpha : ℕ
+
+abbrev pub px : ℕ → ℕ → ℕ → ℕ → Pixel
+px r g b a = record { red = r; green = g; blue = b; alpha = a }
+
+abbrev pub norm : Pixel → Pixel
+norm p = px (p.red % 256) (p.green % 256) (p.blue % 256) (p.alpha % 256)
+
+abbrev pub slot : Pixel → ℕ
+slot p = (p.red * 3 + p.green * 5 + p.blue * 7 + p.alpha * 11) % 64
+
+abbrev pub same : Pixel → Pixel → Bool
+same p q = eqb p.red q.red && eqb p.green q.green && eqb p.blue q.blue && eqb p.alpha q.alpha
+
+pub equal-pixel : (p q : Pixel) → same p q ≡ true → p ≡ q
+equal-pixel p q h = let e : px p.red p.green p.blue p.alpha ≡ px q.red q.green q.blue q.alpha = grind in e
+
+abbrev pub copies : ℕ → Pixel → List Pixel → List Pixel
+copies zero p xs = xs
+copies (suc k) p xs = p ∷ copies k p xs
+
+abbrev pub lookup : List Pixel → ℕ → Pixel
+lookup cache i = get_or cache i (px 0 0 0 0)
+
+abbrev pub save : List Pixel → Pixel → List Pixel
+save cache p = set cache (slot p) p
+
+
+-- Skip payload bytes structurally after consuming a tag and its lookahead.
+unfoldable pub read : ℕ → Pixel → List Pixel → List ℕ → List Pixel
+read _ _ _ [] = []
+read (suc k) p c (t ∷ ts) = read k p c ts
+read zero p c (t ∷ ts) =
+  let x = get_or ts 0 0 in
+  let y = get_or ts 1 0 in
+  let z = get_or ts 2 0 in
+  let emit : ℕ → Pixel → List Pixel = λ k q. q ∷ read k q (save c q) ts in
+  cond (eqb t 255) (emit 4 (px x y z (get_or ts 3 0)))
+  (cond (eqb t 254) (emit 3 (px x y z p.alpha))
+  (cond (ltb t 64) (emit 0 (lookup c t))
+  (cond (ltb t 128) (emit 0 (px ((p.red + t / 16 % 4 + 254) % 256)
+    ((p.green + t / 4 % 4 + 254) % 256) ((p.blue + t % 4 + 254) % 256) p.alpha))
+  (cond (ltb t 192) (emit 1 (px ((p.red + t % 64 + x / 16 + 216) % 256)
+    ((p.green + t % 64 + 224) % 256) ((p.blue + t % 64 + x % 16 + 216) % 256) p.alpha))
+    (copies (t - 191) p (read 0 p (save c p) ts))))))
+
+pub diff-step : (p : Pixel) (c : List Pixel) (r g b : ℕ) (ts : List ℕ) →
+  r < 4 → g < 4 → b < 4 →
+  let q = px ((p.red + r + 254) % 256) ((p.green + g + 254) % 256) ((p.blue + b + 254) % 256) p.alpha in
+  read 0 p c ((64 + r * 16 + g * 4 + b) ∷ ts) ≡ q ∷ read 0 q (save c q) ts
+unfolding read
+diff-step p c r g b ts hr hg hb = grind
+
+pub luma-step : (p : Pixel) (c : List Pixel) (r g b : ℕ) (ts : List ℕ) →
+  r < 16 → g < 64 → b < 16 →
+  let q = px ((p.red + g + r + 216) % 256) ((p.green + g + 224) % 256) ((p.blue + g + b + 216) % 256) p.alpha in
+  read 0 p c ((128 + g) ∷ (r * 16 + b) ∷ ts) ≡ q ∷ read 0 q (save c q) ts
+unfolding read
+luma-step p c r g b ts hr hg hb =
+  let e : (128 + g) % 64 ≡ g = omega in
+  let a : (r * 16 + b) / 16 ≡ r = omega in
+  let d : (r * 16 + b) % 16 ≡ b = omega in
+  grind
+
+abbrev pub choose : Pixel → List Pixel → Pixel → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → List ℕ
+choose p c q r g b dg rg bg =
+  let i = slot q in
+  cond (same (lookup c i) q) (i ∷ [])
+  (cond (eqb p.alpha q.alpha)
+    (cond (ltb r 4 && ltb g 4 && ltb b 4) ((64 + r * 16 + g * 4 + b) ∷ [])
+    (cond (ltb dg 64 && ltb rg 16 && ltb bg 16) ((128 + dg) ∷ (rg * 16 + bg) ∷ [])
+      (254 ∷ q.red ∷ q.green ∷ q.blue ∷ [])))
+    (255 ∷ q.red ∷ q.green ∷ q.blue ∷ q.alpha ∷ []))
+
+abbrev pub token : Pixel → List Pixel → Pixel → List ℕ
+token p c q =
+  let r = small q.red p.red in
+  let g = small q.green p.green in
+  let b = small q.blue p.blue in
+  let dg = green-delta q.green p.green in
+  let rg = relative q.red p.red dg in
+  let bg = relative q.blue p.blue dg in
+  choose p c q r g b dg rg bg
+
+pub idx-step : (p : Pixel) (c : List Pixel) (i : ℕ) (ts : List ℕ) → i < 64 →
+  read 0 p c (i ∷ ts) ≡ lookup c i ∷ read 0 (lookup c i) (save c (lookup c i)) ts
+unfolding read
+idx-step p c i ts h = grind
+
+pub literal-step : (p : Pixel) (c : List Pixel) (q : Pixel) (ts : List ℕ) →
+  read 0 p c (255 ∷ q.red ∷ q.green ∷ q.blue ∷ q.alpha ∷ ts) ≡ q ∷ read 0 q (save c q) ts
+unfolding read
+literal-step p c q ts = refl
+
+pub rgb-step : (p : Pixel) (c : List Pixel) (q : Pixel) (ts : List ℕ) → p.alpha ≡ q.alpha →
+  read 0 p c (254 ∷ q.red ∷ q.green ∷ q.blue ∷ ts) ≡ q ∷ read 0 q (save c q) ts
+unfolding read
+rgb-step p c q ts h = ap (λ a. px q.red q.green q.blue a ∷ read 0 (px q.red q.green q.blue a) (save c (px q.red q.green q.blue a)) ts) h
+
+pub choose-step : (p : Pixel) (c : List Pixel) (q : Pixel) (ts : List ℕ) (r g b dg rg bg : ℕ) →
+  (p.red + r + 254) % 256 ≡ q.red → (p.green + g + 254) % 256 ≡ q.green → (p.blue + b + 254) % 256 ≡ q.blue →
+  (dg < 64 → (p.red + dg + rg + 216) % 256 ≡ q.red) → (p.green + dg + 224) % 256 ≡ q.green →
+  (dg < 64 → (p.blue + dg + bg + 216) % 256 ≡ q.blue) →
+  read 0 p c (choose p c q r g b dg rg bg ++ ts) ≡ q ∷ read 0 q (save c q) ts
+choose-step p c q ts r g b dg rg bg a d e f j k =
+  let i = slot q in
+  let h : i < 64 = omega in
+  let eta : px q.red q.green q.blue q.alpha ≡ q = refl in
+  grind (literal-step p c q ts, rgb-step p c q ts, idx-step p c i ts, equal-pixel (lookup c i) q, diff-step p c r g b ts, luma-step p c rg dg bg ts)
+
+pub token-step : (p : Pixel) (c : List Pixel) (q : Pixel) (ts : List ℕ) →
+  p.red < 256 → p.green < 256 → p.blue < 256 →
+  q.red < 256 → q.green < 256 → q.blue < 256 →
+  read 0 p c (token p c q ++ ts) ≡ q ∷ read 0 q (save c q) ts
+token-step p c q ts pr pg pb qr qg qb =
+  let r = small q.red p.red in
+  let g = small q.green p.green in
+  let b = small q.blue p.blue in
+  let dg = green-delta q.green p.green in
+  let rg = relative q.red p.red dg in
+  let bg = relative q.blue p.blue dg in
+  let a : (p.red + r + 254) % 256 ≡ q.red = omega in
+  let d : (p.green + g + 254) % 256 ≡ q.green = omega in
+  let e : (p.blue + b + 254) % 256 ≡ q.blue = omega in
+  let f : dg < 64 → (p.red + dg + rg + 216) % 256 ≡ q.red = λ small. omega in
+  let j : (p.green + dg + 224) % 256 ≡ q.green = omega in
+  let k : dg < 64 → (p.blue + dg + bg + 216) % 256 ≡ q.blue = λ small. omega in
+  choose-step p c q ts r g b dg rg bg a d e f j k
+
+abbrev pub flush : ℕ → List ℕ → List ℕ
+flush n ts = cond (eqb n 0) ts ((191 + n) ∷ ts)
+
+abbrev pub after : ℕ → Pixel → List Pixel → List Pixel
+after n p c = cond (eqb n 0) c (save c p)
+
+pub run-step : (n : ℕ) (p : Pixel) (c : List Pixel) (ts : List ℕ) → n ≤ 62 →
+  read 0 p c (flush n ts) ≡ copies n p (read 0 p (after n p c) ts)
+unfolding read
+run-step zero p c ts h = refl
+run-step (suc n) p c ts h =
+  let e : 191 + suc n - 191 ≡ suc n = omega in
+  let a : read 0 p c ((191 + suc n) ∷ ts) ≡ copies (191 + suc n - 191) p (read 0 p (save c p) ts) = grind in
+  let b : read 0 p c ((191 + suc n) ∷ ts) ≡ copies (suc n) p (read 0 p (save c p) ts) = a ∙ ap (λ k. copies k p (read 0 p (save c p) ts)) e in
+  grind only (b)
+
+pub snoc : (n : ℕ) (p : Pixel) (xs : List Pixel) →
+  copies (suc n) p xs ≡ copies n p (p ∷ xs)
+snoc zero p xs = refl
+snoc (suc n) p xs = ap (λ ys. p ∷ ys) (snoc n p xs)
+
+abbrev pub compress : Pixel → List Pixel → ℕ → List Pixel → List ℕ
+compress p c n [] = flush n []
+compress p c n (x ∷ xs) =
+  let q = norm x in
+  let d = after n p c in
+  cond (same p q)
+    (cond (eqb n 61) (flush 62 (compress p (save c p) 0 xs)) (compress p c (suc n) xs))
+    (flush n (token p d q ++ compress q (save d q) 0 xs))
+
+pub empty-read : (p : Pixel) (c : List Pixel) → read 0 p c [] ≡ []
+unfolding read
+empty-read p c = refl
+
+pub compressed : (xs : List Pixel) (p : Pixel) (c : List Pixel) (n : ℕ) →
+  p.red < 256 → p.green < 256 → p.blue < 256 → n ≤ 61 →
+  read 0 p c (compress p c n xs) ≡ copies n p (map norm xs)
+compressed [] p c n a b d h = run-step n p c [] (omega) ∙ ap (copies n p) (empty-read p (after n p c))
+compressed (x ∷ xs) p c n a b d h =
+  let q = norm x in
+  let cache = after n p c in
+  let rest = compress q (save cache q) 0 xs in
+  let diff = run-step n p c (token p cache q ++ rest) (omega) ∙
+        ap (copies n p) (token-step p cache q rest a b d (omega) (omega) (omega) ∙
+          ap (λ ys. q ∷ ys) (compressed xs q (save cache q) 0 (omega) (omega) (omega) (omega))) in
+  let full = run-step 62 p c (compress p (save c p) 0 xs) (omega) ∙
+        ap (copies 62 p) (compressed xs p (save c p) 0 a b d (omega)) ∙ snoc 61 p (map norm xs) in
+  let more : n < 61 → read 0 p c (compress p c (suc n) xs) ≡ copies n p (p ∷ map norm xs) =
+        λ small. compressed xs p c (suc n) a b d (omega) ∙ snoc n p (map norm xs) in
+  grind (equal-pixel p q)
+
+pub compressed-file : (xs : List Pixel) (w h ch : ℕ) →
+  let p = px 0 0 0 255 in
+  let c = replicate 64 (px 0 0 0 0) in
+  read 0 p c (payload (image w h ch (compress p c 0 xs))) ≡ map norm xs
+compressed-file xs w h ch =
+  let p = px 0 0 0 255 in
+  let c = replicate 64 (px 0 0 0 0) in
+  ap (read 0 p c) (strip-file w h ch (compress p c 0 xs)) ∙ compressed xs p c 0 (omega) (omega) (omega) (omega)
+
+
+-- Least significant field first. Reverse field order for the dual layout.
+pub record Field : Type 0 where
+  pub width : ℕ
+  pub value : ℕ
+  pub align : Bool
+
+abbrev pub span : ℕ → Field → ℕ
+span cursor f = cond f.align ((8 - cursor % 8) % 8) f.width
+
+abbrev pub digit : ℕ → Field → ℕ
+digit cursor f = cond f.align 0 f.value % (2 ^ span cursor f)
+
+abbrev pub pack : ℕ → List Field → ℕ
+pack _ [] = 0
+pack cursor (f ∷ fs) = pack (cursor + span cursor f) fs * (2 ^ span cursor f) + digit cursor f
+
+abbrev pub unpack : ℕ → List Field → ℕ → List ℕ
+unpack _ [] _ = []
+unpack cursor (f ∷ fs) x =
+  let m = 2 ^ span cursor f in
+  x % m ∷ unpack (cursor + span cursor f) fs (x / m)
+
+abbrev pub expected : ℕ → List Field → List ℕ
+expected _ [] = []
+expected cursor (f ∷ fs) = digit cursor f ∷ expected (cursor + span cursor f) fs
+
+pub fields-roundtrip : (cursor : ℕ) (fs : List Field) →
+  unpack cursor fs (pack cursor fs) ≡ expected cursor fs
+fields-roundtrip cursor [] = refl
+fields-roundtrip cursor (f ∷ fs) =
+  let next = cursor + span cursor f in
+  let rest = pack next fs in
+  let m = 2 ^ span cursor f in
+  let v = cond f.align 0 f.value in
+  let h = two-pow-pos (span cursor f) in
+  let low = mul-add-mod_self_right rest m (v % m) ∙ mod-mod v m in
+  let high = mul-add-div_right h rest (v % m) ∙ ap (λ x. rest + x) (div-eq_of_lt (mod-lt v h)) ∙ add-zero rest in
+  grind (fields-roundtrip next fs)
+
+pub aligned : (cursor : ℕ) → (cursor + (8 - cursor % 8) % 8) % 8 ≡ 0
+aligned cursor = omega
+
+
+-- Exact reduction before converting a ratio to machine-sized factors.
+pub reduction : (a b : ℕ) → a / gcd a b * b ≡ b / gcd a b * a
+reduction a b =
+  let g = gcd a b in
+  let x = a / g in
+  let y = b / g in
+  ap (λ n. x * n) (sym (div-mul_cancel g (gcd-dvd_right a b))) ∙
+  sym (mul_assoc x y g) ∙ ap (λ n. n * g) (mul_comm x y) ∙ mul_assoc y x g ∙
+  ap (λ n. y * n) (div-mul_cancel g (gcd-dvd_left a b))
+
+-- Queue heads in a common tick unit. Equal times retain the earlier stream.
+abbrev pub earliest : ℤ → List ℤ → ℤ
+earliest t [] = t
+earliest t (x ∷ xs) = earliest (cond (is_below x t) x t) xs
+
+pub no-later : (xs : List ℤ) (t : ℤ) → earliest t xs ≤ℤ t
+no-later [] t = grind
+no-later (x ∷ xs) t = grind (no-later xs x, no-later xs t)
+
+pub head-order : (xs : List ℤ) (t x : ℤ) (i : ℕ) →
+  get_elem? xs i ≡ Some x → earliest t xs ≤ℤ x
+head-order [] t x i h = grind
+head-order (y ∷ ys) t x zero h = grind (no-later ys t, no-later ys y)
+head-order (y ∷ ys) t x (suc i) h = grind (head-order ys t x i, head-order ys y x i)
+
+-- A trace of effective box lengths after resolving zero and extended headers.
+abbrev pub visit : ℕ → ℕ → List ℕ → List ℕ
+visit at limit [] = []
+visit at limit (n ∷ ns) =
+  cond (leb (at + 8) limit && leb 8 n)
+    (at ∷ visit (min (at + n) limit) limit ns) []
+
+pub visit-bound : (ns : List ℕ) (at limit : ℕ) →
+  length (visit at limit ns) * 8 ≤ limit - at
+visit-bound [] at limit = grind
+visit-bound (n ∷ ns) at limit = grind (visit-bound ns (min (at + n) limit) limit)
+
+abbrev pub fits : ℕ → ℕ → List ℕ → Bool
+fits at limit [] = true
+fits at limit (n ∷ ns) = leb 8 n && leb (at + n) limit && fits (at + n) limit ns
+
+abbrev pub starts : ℕ → List ℕ → List ℕ
+starts at [] = []
+starts at (n ∷ ns) = at ∷ starts (at + n) ns
+
+pub complete : (ns : List ℕ) (at limit : ℕ) →
+  fits at limit ns ≡ true → visit at limit ns ≡ starts at ns
+complete [] at limit h = refl
+complete (n ∷ ns) at limit h = grind (complete ns (at + n) limit)
+
+-- Resolve padding in forward order, then put the last field at the low end.
+abbrev pub layout : ℕ → List Field → List Field → List Field
+layout _ [] acc = acc
+layout cursor (f ∷ fs) acc =
+  let fixed : Field = record { width = span cursor f; value = cond f.align 0 f.value; align = false } in
+  layout (cursor + span cursor f) fs (fixed ∷ acc)
+
+pub layout-values : (cursor : ℕ) (fs acc : List Field) (k : ℕ) →
+  ((i j : ℕ) → expected i acc ≡ expected j acc) →
+  expected k (layout cursor fs acc) ≡ reverse (expected cursor fs) ++ expected k acc
+layout-values cursor [] acc k stable = refl
+layout-values cursor (f ∷ fs) acc k stable =
+  let fixed : Field = record { width = span cursor f; value = cond f.align 0 f.value; align = false } in
+  let next = cursor + span cursor f in
+  layout-values next fs (fixed ∷ acc) k
+    (λ i j. ap (λ xs. digit cursor f ∷ xs) (stable (i + span cursor f) (j + span cursor f))) ∙
+    ap (λ xs. reverse (expected next fs) ++ (digit cursor f ∷ xs)) (stable (k + span cursor f) k) ∙
+    sym (append_assoc (reverse (expected next fs)) (digit cursor f ∷ []) (expected k acc)) ∙
+    ap (λ xs. xs ++ expected k acc) (sym (reverse-cons (digit cursor f) (expected next fs)))
+
+pub msb-roundtrip : (cursor : ℕ) (fs : List Field) →
+  let order = layout cursor fs [] in
+  reverse (unpack 0 order (pack 0 order)) ≡ expected cursor fs
+msb-roundtrip cursor fs =
+  let order = layout cursor fs [] in
+  let values = expected cursor fs in
+  ap reverse (fields-roundtrip 0 order ∙ layout-values cursor fs [] 0 (λ i j. refl) ∙ append-nil (reverse values)) ∙
+    reverse-reverse values
+
+-- For sorted queues, the replacement head cannot precede the one removed.
+-- All surviving heads are already bounded by head-order.
+pub next-order : (xs : List ℤ) (prev t : ℤ) → prev ≤ℤ t →
+  ((i : ℕ) (x : ℤ) → get_elem? xs i ≡ Some x → prev ≤ℤ x) →
+  prev ≤ℤ earliest t xs
+next-order [] prev t h lower = h
+next-order (x ∷ xs) prev t h lower =
+  next-order xs prev (cond (is_below x t) x t) (grind (lower 0 x refl))
+    (λ i y found. lower (suc i) y found)

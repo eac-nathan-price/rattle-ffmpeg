@@ -26,6 +26,9 @@ resource assumptions.
 | `adler32` | Result matches the modular checksum recurrence | No claim about a surrounding compressed stream |
 | `word16` | High byte times 256 plus low byte, below 65536 | Caller supplies the two bytes |
 | `box_end` | Minimum of the parent limit and the mathematical sum of start and size. Positive sizes advance a cursor inside the parent | No claim that all MP4 parsing terminates |
+| `box_next` | A valid 64-bit cursor advances at least eight bytes or stops, with normal, extended and final sizes bounded by EOF | The caller reads the header |
+| `cross_time` | Exact signed 128-bit cross-product of a timestamp and two unsigned 32-bit factors | Wider time bases use a separate tested path |
+| `qoi_delta` | Chooses the biased DIFF, LUMA or RGB tag and exact LUMA payload | Caller handles alpha changes, runs and cache hits |
 | `qoi_index` | QOI weighted RGBA sum modulo 64 is a valid slot | Optimal index selection is outside this contract |
 | `read_bits`, `read_bit`, `past_end` | Zero-padded MSB/LSB windows, exact extraction, saturating cursor advance, overread iff cursor exceeds the mathematical bit length | Fields up to 32 bits. The one-bit shortcut is MSB-first |
 | `write_bits`, `append_field`, `flush_field` | Masking, concatenation, emitted byte order, residual accumulator and bit count | Up to 7 pending bits in a right-aligned byte, 0–32 new bits |
@@ -43,39 +46,81 @@ time or memory.
 
 ## How to inspect the claims
 
-The [bitstream wrappers](libavutil/src/bits.rt) call the total readers and
-writers. Read contracts use a mathematical byte window with a default
-of zero. Write contracts define the complete bytes appended to the old
-output and the remaining state. These are per-operation guarantees.
-The compound Exp-Golomb and unary routines still have test coverage only.
+### Compressed QOI
 
-The [MP4 parser](libavformat/src/mov.rt) uses a decreasing measure equal to
-the bytes remaining in the clamped region. A short header or an impossible
-size ends iteration. Size zero consumes the rest of the region. A declared
-body beyond its parent is clipped. The [loop invariants](libavproved/proofs/Invariants.antt)
-bound the count even for incomplete inputs. The outer streaming loop uses
-the clamped end calculation but is outside this termination theorem.
+The [codec](libavcodec/src/image.rt) has two paths. In literal mode,
+`qoi_roundtrip` composes production functions and proves tag placement
+and exact recovery of the supplied components.
 
-For QOI, `qoi_roundtrip` composes the two production functions. Induction on
-the component list proves tag placement and recovery. A second lemma
-removes the 14-byte header and eight-byte end marker. The caller handles
-row strides, dimension validation, channel selection and dispatch. The
-theorem applies to the literal mode even when a component byte equals
-an opcode. It does not claim malformed inputs are valid QOI files.
+In compressed mode, [`compressed-file`](libavproved/proofs/Lib.antt)
+proves that reading the framed encoder output recovers every input pixel
+with each component reduced modulo 256. This is identity on byte values.
+The model starts with opaque black and 64 transparent black cache entries.
+RGB input uses alpha 255 throughout. The induction carries a pending run of
+0–61 pixels. At 62 the encoder flushes immediately. The decoder consumes
+the tag and skips exactly the payload bytes, so even a payload byte equal
+to an opcode is unambiguous. The proof covers INDEX collisions, RGB, RGBA,
+DIFF, LUMA, RUN, wraparound and arbitrary suffixes.
 
-The [primitive checks](tests/primitives/src/main.rt) exercise both bit
-orders against a bit-at-a-time implementation, box boundaries, signed
-rounding, copy metadata and QOI. Run `scripts/rattle.sh primitives`.
+This is a theorem about the byte-level model. The production delta helper
+shares its biased arithmetic with the model. Cache updates, dispatch,
+frame layout, row strides, dimensions and Rust-dialect decoder control
+flow are outside the functional proof. [Interoperability tests](tests/interop.py)
+compare compressed bytes to a signed-delta encoder and check decoded
+pixels in both directions with FFmpeg. These tests include returning to
+black after a leading run, which requires updating cache slot 53.
+
+### Bit streams
+
+The [wrappers](libavutil/src/bits.rt) call the total readers and writers.
+The sequence theorems `fields-roundtrip` and `msb-roundtrip` work on
+arbitrary lists of field widths, values and alignment operations. They
+recover each value modulo its radix and return zero for padding. The
+MSB layout resolves alignment before reversing field significance.
+`aligned` checks that padding lands on a byte boundary. Connecting the
+unbounded integer representation to each emitted byte remains a separate
+proof obligation. The primitive tests exercise both orders at all legal
+offsets and widths and over 4,096 mixed operations.
+
+### MP4
+
+The [parser](libavformat/src/mov.rt) uses `box_ranges` for nested regions.
+Its [loop measure](libavproved/proofs/Invariants.antt) is the remaining
+byte count. The streaming loop calls `box_next` before reading a body and
+seeks to the returned position. A zero size means the rest of the file.
+Oversized bodies are clipped. An incomplete extended header may produce
+an I/O error before the helper runs.
+
+On a trace of effective sizes, `visit-bound` bounds the number of visits
+even for invalid sizes. `complete` proves that a fitting sequence visits
+exactly the cumulative starts in order. The trace assumes sizes already
+decoded from headers. The source reads and seeks are tested separately.
+
+### Time bases and muxing
+
+[`rescale_with`](libavutil/src/rational.rt) reduces the conversion ratio
+before scaling. `reduction` proves equality of cross-products after
+division by the mathematical GCD. The implementation uses long division
+when the reduced factors exceed signed 64-bit range. Timestamp comparison
+uses `cross_time` for ordinary time bases and 192-bit products for larger
+factors. The Euclidean loop and wide fallbacks have regression tests.
+
+For [muxer draining](fftools/src/output.rt), `no-later` and `head-order`
+bound the selected time by every available head in common integer ticks.
+`next-order` preserves the lower bound if all replacement heads respect it.
+Global order requires sorted queues and waiting for every active stream.
+The proof does not establish these assumptions for arbitrary input or
+model missing timestamps, queue mutation or format-specific retiming.
+[Conformance tests](tests/conformance.py) compare remuxed packet order,
+PTS, DTS, duration and size against FFmpeg for delayed audio and B-frames.
 
 ## Remaining work
 
-1. Link the optimized QOI index, difference, luma and run transitions
-   to a single inductive encoder and decoder invariant.
-2. Prove the time-base ratio reduction and packet ordering across queues.
-3. Specify box sequence completeness, then extend from nested memory
-   regions to top-level file reads and seeks.
-4. Establish a sequence-level bitstream round trip across arbitrary
-   field boundaries and alignment operations.
+1. Prove that the optimized codec loops implement the compressed model.
+2. Relate bit accumulator flushing and byte windows to the sequence model.
+3. Connect MP4 header decoding and successful file reads to the size trace.
+4. Link the queue model to concrete retiming, missing timestamps and EOF,
+   and verify the wide arithmetic fallbacks.
 
 Review every contract for missing preconditions and vacuous success cases.
 Never disable verification or introduce axioms to make a build pass.

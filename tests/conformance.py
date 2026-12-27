@@ -39,8 +39,39 @@ def png(filter_id, channels):
     return encoded, raw
 
 
+def movie(root, tmp):
+    # Delayed audio, reordered video frames, distinct clocks and EOF times.
+    run("ffmpeg", "-f", "lavfi", "-i", "testsrc2=size=96x64:rate=30000/1001:duration=1.2",
+        "-itsoffset", "0.2", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo:d=0.7",
+        "-c:v", "libx264", "-bf", "2", "-c:a", "aac", "source.mp4", cwd=tmp)
+    data = Path(tmp, "source.mp4").read_bytes()
+    at = 0
+    while data[at+4:at+8] != b"moov":
+        size = int.from_bytes(data[at:at+4], "big")
+        if size < 8:
+            raise ValueError("expected ordinary top-level boxes")
+        at += size
+    # Keep the mdat offsets intact. Visit an extended free box followed by
+    # a final moov extending to EOF.
+    free = struct.pack(">I4sQ", 1, b"free", 19) + b"abc"
+    Path(tmp, "extended.mp4").write_bytes(data[:at] + free + bytes(4) + data[at+4:])
+    fields = "packet=stream_index,pts,dts,duration,size"
+    def packets(path):
+        return run(root / "ffprobe", "-show_entries", fields, "-of", "csv", path, cwd=tmp)
+    baseline = packets("source.mp4")
+    if not baseline or packets("extended.mp4") != baseline:
+        raise ValueError("extended and EOF boxes changed the packet table")
+    results = []
+    for tool, name in (("ffmpeg", "ref.mp4"), (root / "ffmpeg", "ours.mp4")):
+        run(tool, "-i", "source.mp4", "-map", "0", "-c", "copy", name, cwd=tmp)
+        results.append(run("ffprobe", "-show_entries", fields, "-of", "csv", name, cwd=tmp))
+    if not results[0] or results[0] != results[1]:
+        raise ValueError("interleaved packet order or timing differs from FFmpeg")
+
+
 def main(root):
     with tempfile.TemporaryDirectory() as tmp:
+        movie(root, tmp)
         tools = ("ffmpeg", root / "ffmpeg")
         for ch, fmt in [(3, "rgb24"), (4, "rgba")]:
             for f in range(5):
@@ -63,7 +94,7 @@ def main(root):
                         got = run(decoder, "-i", "out.flac", "-f", "s16le", "-", cwd=tmp)
                         if raw != got:
                             raise ValueError(("FLAC", channels, frames, encoder, decoder, len(got)))
-    print("20 PNG filter and 40 FLAC interoperability checks passed")
+    print("MP4 traversal and interleaving, 20 PNG filter and 40 FLAC interoperability checks passed")
 
 
 if __name__ == "__main__":

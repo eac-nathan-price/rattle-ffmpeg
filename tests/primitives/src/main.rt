@@ -2,7 +2,7 @@
 #![dialect(Rust)]
 
 use avutil::bits::{BitReader, BitWriter, LsbReader, LsbWriter};
-use avutil::rational::{mul_div, rescale, Rational, Rounding, NOPTS};
+use avutil::rational::{compare_ts, rescale_with, mul_div, rescale, Rational, Rounding, NOPTS};
 
 fn check(ok: bool, name: &str) {
     if !ok {
@@ -44,7 +44,58 @@ fn fields(offset: u32, width: u32, value: u32) {
     check(a.get(32) == 0 && b.get(32) == 0 && a.overread() && b.overread(), "padding");
 }
 
+fn sequences() {
+    let mut big = BitWriter::new();
+    let mut small = LsbWriter::new();
+    let mut state = 77u32;
+    let mut ops = Vec::new();
+    for i in 0..4096 {
+        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+        let width = state % 33;
+        let align = i % 13 == 0 || state % 7 == 0;
+        if align {
+            big.align_zero();
+            small.align();
+        }
+        big.put(width, state);
+        small.put(width, state);
+        ops.push((align, width, state));
+    }
+    let be = big.finish();
+    let le = small.finish();
+    let mut a = BitReader::new(&be);
+    let mut b = LsbReader::new(&le);
+    for (align, width, x) in ops {
+        if align {
+            a.align();
+            b.align();
+        }
+        let value = if width == 32 { x } else { x & ((1u32 << width) - 1) };
+        check(a.get(width) == value && b.get(width) == value, "field sequence");
+    }
+    a.align();
+    b.align();
+    check(a.pos == be.len() * 8 && b.pos == le.len() * 8, "aligned end");
+}
+
 fn main() {
+    sequences();
+    let m = i64::MAX;
+    let a = Rational::new(m, m - 1);
+    let b = Rational::new(m - 2, m - 3);
+    check(compare_ts(m, a, m, b) < 0 && compare_ts(-m, a, -m, b) > 0, "wide order");
+    check(compare_ts(0, a, 0, b) == 0, "wide zero");
+    check(compare_ts(-1001, Rational::new(1, 30000), -3003, Rational::new(1, 90000)) == 0, "DTS tie");
+    check(rescale(m, a, b) == m && rescale(-m, a, b) == -m, "wide nearest");
+    check(rescale_with(m, a, b, Rounding::Down) == m - 1, "wide floor");
+    check(rescale_with(-m, a, b, Rounding::Up) == -m + 1, "wide ceiling");
+    check(rescale(m, Rational::new(m, 1), Rational::new(1, m)) == m, "wide saturation");
+    check(avproved::box_next(8, 23, 1, 16) == 8, "short extended header");
+    check(avproved::box_next(8, 40, 1, 15) == 8, "undersized extended box");
+    check(avproved::box_next(8, 40, 1, u64::MAX) == 40, "extended clip");
+    check(avproved::box_next(8, 40, 0, 0) == 40, "final box");
+    check(avproved::box_next(u64::MAX - 8, u64::MAX, 9, 0) == u64::MAX, "high offset");
+
     for offset in 0..8 {
         for width in 0..33 {
             for x in [0, 1, 0xa55a1234, u32::MAX] {

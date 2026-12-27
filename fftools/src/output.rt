@@ -476,7 +476,7 @@ impl OutputFile {
         }
         let o = &mut self.streams[s];
         if p.pts != NOPTS {
-            let end = (p.pts + p.duration) as f64 * o.tb.to_f64();
+            let end = p.pts.saturating_add(p.duration) as f64 * o.tb.to_f64();
             o.reached = if end > o.reached { end } else { o.reached };
         }
         if self.started {

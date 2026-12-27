@@ -521,3 +521,68 @@ pub fn read_bit(bytes: &[u8], pos: &mut usize) -> u32
     *pos = advance_bits(*pos, 1);
     ((byte >> shift) & 1) as u32
 }
+
+/// Top-level ISO BMFF boxes. Returning the same offset signals a stop.
+#[total]
+pub fn box_next(at: u64, limit: u64, short: u32, wide: u64) -> u64
+    ensures bounded { at ≤ limit → result ≤ limit }
+    ensures progress { result ≡ at ⊎ at + 8 ≤ result }
+    ensures final_box { short ≡ 0 → at + 8 ≤ limit → result ≡ limit }
+    ensures normal { 8 ≤ short → at + 8 ≤ limit → result ≡ min limit (at + short) }
+    ensures extended { short ≡ 1 → 16 ≤ wide → at + 16 ≤ limit → result ≡ min limit (at + wide) }
+    ensures invalid { result ≡ at → at + 8 ≤ limit → 0 < short → short < 8 }
+{
+    if at >= limit || limit - at < 8 { return at; }
+    if short == 0 { return limit; }
+    let size = if short == 1 {
+        if limit - at < 16 || wide < 16 { return at; }
+        wide
+    } else {
+        if short < 8 { return at; }
+        short as u64
+    };
+    if size >= limit - at { limit } else { at + size }
+}
+
+/// Signed cross-products fit in i128 for 32-bit time bases.
+#[total]
+pub fn cross_time(stamp: i64, numerator: u32, denominator: u32) -> i128
+    ensures { result ≡ stamp *ℤ pos numerator *ℤ pos denominator }
+{
+    stamp as i128 * numerator as i128 * denominator as i128
+}
+
+/// Select DIFF, LUMA or RGB for an unchanged alpha after a cache miss.
+#[total]
+pub fn qoi_delta(r: u8, g: u8, b: u8, x: u8, y: u8, z: u8) -> (u8, u8)
+    ensures tag {
+        let dr = specs.small r x in
+        let dg = specs.small g y in
+        let db = specs.small b z in
+        let green = specs.green-delta g y in
+        let rg = specs.relative r x green in
+        let bg = specs.relative b z green in
+        result.0 ≡ cond (ltb dr 4 && ltb dg 4 && ltb db 4) (64 + dr * 16 + dg * 4 + db)
+          (cond (ltb green 64 && ltb rg 16 && ltb bg 16) (128 + green) 254)
+    }
+    ensures pair {
+        let green = specs.green-delta g y in
+        128 ≤ result.0 → result.0 < 192 →
+        result.1 ≡ specs.relative r x green * 16 + specs.relative b z green
+    }
+{
+    let dr = (r as u16 + 258 - x as u16) % 256;
+    let dg = (g as u16 + 258 - y as u16) % 256;
+    let db = (b as u16 + 258 - z as u16) % 256;
+    if dr < 4 && dg < 4 && db < 4 {
+        return ((64 + dr * 16 + dg * 4 + db) as u8, 0);
+    }
+    let green = (g as u16 + 288 - y as u16) % 256;
+    let rg = (r as u16 + 552 - x as u16 - green) % 256;
+    let bg = (b as u16 + 552 - z as u16 - green) % 256;
+    if green < 64 && rg < 16 && bg < 16 {
+        ((128 + green) as u8, (rg * 16 + bg) as u8)
+    } else {
+        (254, 0)
+    }
+}

@@ -421,12 +421,14 @@ fn encode_qoi_mode(f: &VideoFrame, literal: bool) -> Result<Vec<u8>> {
                 run += 1;
                 if run == 62 {
                     o.push(avproved::qoi_run(run));
+                    seen[qoi_hash(last)] = last;
                     run = 0;
                 }
                 continue;
             }
             if run > 0 {
                 o.push(avproved::qoi_run(run));
+                seen[qoi_hash(last)] = last;
                 run = 0;
             }
             let at = qoi_hash(p);
@@ -434,25 +436,17 @@ fn encode_qoi_mode(f: &VideoFrame, literal: bool) -> Result<Vec<u8>> {
                 o.push(at as u8);
             } else {
                 seen[at] = p;
-                let d = [
-                    p[0].wrapping_sub(last[0]) as i8 as i32,
-                    p[1].wrapping_sub(last[1]) as i8 as i32,
-                    p[2].wrapping_sub(last[2]) as i8 as i32,
-                ];
-                let rg = d[0] - d[1];
-                let bg = d[2] - d[1];
-                let near = |v: i32, low: i32, high: i32| v >= low && v <= high;
                 if p[3] != last[3] {
                     o.push(0xff);
                     o.extend_from_slice(&p);
-                } else if near(d[0], -2, 1) && near(d[1], -2, 1) && near(d[2], -2, 1) {
-                    o.push((0x40 | (d[0] + 2) << 4 | (d[1] + 2) << 2 | (d[2] + 2)) as u8);
-                } else if near(d[1], -32, 31) && near(rg, -8, 7) && near(bg, -8, 7) {
-                    o.push((0x80 | (d[1] + 32)) as u8);
-                    o.push(((rg + 8) << 4 | (bg + 8)) as u8);
                 } else {
-                    o.push(0xfe);
-                    o.extend_from_slice(&p[..3]);
+                    let (tag, extra) = avproved::qoi_delta(p[0], p[1], p[2], last[0], last[1], last[2]);
+                    o.push(tag);
+                    if tag == 0xfe {
+                        o.extend_from_slice(&p[..3]);
+                    } else if tag >= 128 {
+                        o.push(extra);
+                    }
                 }
             }
             last = p;

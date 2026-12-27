@@ -19,12 +19,15 @@ build/ffmpeg -i talk.mp4 -filter_complex "[0:v]split[a][b];[b]hflip[c];[a][c]hst
 build/ffprobe -show_streams -of json talk.mp4
 ```
 
-## Proof-backed QOI mode
+## QOI round trips
 
 Use `-compression_level 0` to write a QOI file with one literal opcode per
 pixel. This trades file size for a machine-checked round trip of the color
 components. Both RGB24 and RGBA are supported. Omitting the option selects
-the original compressed encoder.
+the compressed encoder. A separate machine-checked model proves the
+compressed round trip across all six opcodes. The production encoder uses
+checked helpers for delta selection, cache indices and run lengths. Tests
+compare its bytes with an independent encoder and decode them with FFmpeg.
 
 ```sh
 build/ffmpeg -i input.png -pix_fmt rgba -compression_level 0 output.qoi

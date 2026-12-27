@@ -14,10 +14,11 @@ may produce different metadata, frames or defaults.
 | NEAR | Per-case PSNR thresholds and length checks |
 | PROBE | Output text for selected streams, packets, frames, chapters and output formats. Trailing CSV commas are normalized |
 | COPY | Reference ffprobe reads both outputs and compares packet hashes, order, timestamps, sizes and chapters |
-| QOI interoperability | Source RGB and RGBA bytes across six writer/reader combinations, exact literal files and JSON metadata |
+| QOI interoperability | Source RGB and RGBA bytes across six writer/reader combinations, exact literal files, compressed opcode bytes and JSON metadata |
+| MP4 | Extended and final box traversal plus packet ordering and timing with B-frames and delayed audio |
 | PNG | Independent generation of all five row filters for RGB and RGBA with a split IDAT stream |
 | FLAC | Exact mono and stereo PCM recovery at 1, 4095, 4096, 4097 and 9217 samples with both writers and readers |
-| Primitives | 1,056 width, offset and value combinations in each bit order, box ranges, timestamp boundary cases and QOI |
+| Primitives | 1,056 width, offset and value combinations and 4,096 consecutive operations in each bit order, box ranges, timestamp boundary cases and QOI |
 | Output handling | Filename aliases, literal percent signs and explicit WebM selection |
 
 Use `scripts/rattle.sh test --strict` for the full check. With named cases

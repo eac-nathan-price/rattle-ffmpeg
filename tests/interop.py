@@ -20,9 +20,53 @@ def samples(channels):
     other = bytes([64, 0, 0, 255][:channels])
     for width in (1, 61, 62, 63, 124, 125):
         yield width, 1, black * width
+    # A RUN of the initial pixel populates slot 53 before the INDEX.
+    yield 3, 1, black + bytes([32, 0, 0, 255][:channels]) + black
+    # Cross a scanline with a split run, wrap both delta encodings, then
+    # overwrite the same cache slot with a different alpha or red.
+    seq = [black] * 63
+    for pixel in [(255, 1, 254, 255), (24, 30, 26, 255), (0, 0, 0, 0),
+                  (0, 0, 0, 64), (0, 0, 0, 0), (0, 0, 0, 255), (64, 0, 0, 255)]:
+        seq.append(bytes(pixel[:channels]))
+    yield 10, 7, b"".join(seq)
     yield 257, 1, (black + other) * 128 + black
     yield 31, 17, rng.randbytes(31 * 17 * channels)
     yield 256, 1, b"".join(bytes([x] * channels) for x in range(256))
+
+
+def compressed(raw, channels):
+    """Independent signed-delta encoder for the modeled opcode priorities."""
+    slots = [bytes(4)] * 64
+    prev = bytes([0, 0, 0, 255])
+    out = bytearray()
+    pending = 0
+    for at in range(0, len(raw), channels):
+        p = raw[at:at+channels] + (b"\xff" if channels == 3 else b"")
+        i = sum(x * weight for x, weight in zip(p, (3, 5, 7, 11))) % 64
+        if p == prev:
+            pending += 1
+            if pending == 62:
+                out.append(253)
+                pending = 0
+        else:
+            if pending:
+                out.append(191 + pending)
+                pending = 0
+            r, g, b = ((x - y + 128) % 256 - 128 for x, y in zip(p[:3], prev))
+            if slots[i] == p:
+                out.append(i)
+            elif p[3] != prev[3]:
+                out.extend(b"\xff" + p)
+            elif all(-2 <= x <= 1 for x in (r, g, b)):
+                out.append(64 + (r+2)*16 + (g+2)*4 + b+2)
+            elif -32 <= g <= 31 and -8 <= r-g <= 7 and -8 <= b-g <= 7:
+                out.extend((160+g, (r-g+8)*16 + b-g+8))
+            else:
+                out.extend(b"\xfe" + p[:3])
+        slots[i] = prev = p
+    if pending:
+        out.append(191 + pending)
+    return out
 
 
 def main(root):
@@ -35,6 +79,9 @@ def main(root):
                 for encoder, extra in [("ffmpeg", []), (root / "ffmpeg", []),
                                        (root / "ffmpeg", ["-compression_level", "0"])]:
                     run(encoder, "-y", "-i", "in.pam", "-pix_fmt", fmt, *extra, "out.qoi", cwd=tmp)
+                    if encoder == root / "ffmpeg" and not extra:
+                        if Path(tmp, "out.qoi").read_bytes()[14:-8] != compressed(raw, channels):
+                            raise ValueError(("unexpected compressed encoding", w, h, channels))
                     if extra:
                         prefix = struct.pack(">4sIIBB", b"qoif", w, h, channels, 0)
                         tag = bytes([251 + channels])

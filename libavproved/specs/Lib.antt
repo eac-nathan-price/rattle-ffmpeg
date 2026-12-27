@@ -113,3 +113,13 @@ signed-scale x a d mode =
   let neg = λ (v : ℤ). is_below v (pos 0) in
   let product = cond (neg x) (not (neg a)) (neg a) in
   rounded (magnitude x) (magnitude a) (magnitude d) (cond (neg d) (not product) product) mode
+
+-- Biased differences, with enough whole turns to avoid natural subtraction underflow.
+abbrev pub small : ℕ → ℕ → ℕ
+small x y = (x + 258 - y) % 256
+
+abbrev pub green-delta : ℕ → ℕ → ℕ
+green-delta x y = (x + 288 - y) % 256
+
+abbrev pub relative : ℕ → ℕ → ℕ → ℕ
+relative x y g = (x + 552 - y - g) % 256
