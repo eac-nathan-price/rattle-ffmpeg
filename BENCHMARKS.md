@@ -29,3 +29,13 @@ Use the manually dispatched workflow to collect a fresh report on a hosted
 runner. Compare timings on the same machine. Before expanding the table to
 encoding, define a fixed quality target, report output sizes and measure
 quality with an independent decoder.
+
+## Extended workloads
+
+Run `python3 benchmarks/run.py --extended --runs 5` to add VP8 and VP9
+decoding, H.264 decoding with 640×360 scaling, and MP4 to Matroska stream
+copy. VP8 and VP9 inputs come from the same H.264 clip, encoded using
+libvpx in realtime mode with one thread. Creation and validation are
+outside the timed loop. The decoder comparisons require matching decoded
+MD5 output before collecting timings. Timing the scale and remux cases
+measures the entire command, including decoding or file I/O as applicable.

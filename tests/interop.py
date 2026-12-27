@@ -2,6 +2,7 @@
 import json
 from pathlib import Path
 import random
+import struct
 import subprocess
 import sys
 import tempfile
@@ -31,8 +32,15 @@ def main(root):
             for w, h, raw in samples(channels):
                 header = f"P7\nWIDTH {w}\nHEIGHT {h}\nDEPTH {channels}\nMAXVAL 255\nTUPLTYPE {kind}\nENDHDR\n"
                 Path(tmp, "in.pam").write_bytes(header.encode() + raw)
-                for encoder in ("ffmpeg", root / "ffmpeg"):
-                    run(encoder, "-y", "-i", "in.pam", "-pix_fmt", fmt, "out.qoi", cwd=tmp)
+                for encoder, extra in [("ffmpeg", []), (root / "ffmpeg", []),
+                                       (root / "ffmpeg", ["-compression_level", "0"])]:
+                    run(encoder, "-y", "-i", "in.pam", "-pix_fmt", fmt, *extra, "out.qoi", cwd=tmp)
+                    if extra:
+                        prefix = struct.pack(">4sIIBB", b"qoif", w, h, channels, 0)
+                        tag = bytes([251 + channels])
+                        body = b"".join(tag + raw[i:i+channels] for i in range(0, len(raw), channels))
+                        if Path(tmp, "out.qoi").read_bytes() != prefix + body + bytes(7) + b"\x01":
+                            raise ValueError(("unexpected literal encoding", w, h, channels))
                     for decoder in ("ffmpeg", root / "ffmpeg"):
                         got = run(decoder, "-i", "out.qoi", "-pix_fmt", fmt, "-f", "rawvideo", "-", cwd=tmp)
                         if raw != got:

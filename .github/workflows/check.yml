@@ -16,14 +16,14 @@ jobs:
       BAZEL: /home/runner/tools/bazel
       RATTLE_HOME: /home/runner/tools/rattle-0.2.0-linux-x86_64
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - run: |
           sudo apt-get update
           sudo apt-get install -y ffmpeg
           python3 -m unittest discover -s tests
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/tools/bazel
@@ -36,8 +36,10 @@ jobs:
       - name: Compare media and probe output
         shell: bash
         run: |
+          scripts/rattle.sh primitives
           python3 tests/output_safety.py build/ffmpeg
           python3 tests/interop.py build
+          python3 tests/conformance.py build
           python3 tests/compare.py --ours build --strict --verbose | tee comparison.log
           tail -1 comparison.log >> "$GITHUB_STEP_SUMMARY"
       - name: Package checked binaries and notices
@@ -45,8 +47,8 @@ jobs:
         run: scripts/package.sh
       - name: Benchmark
         if: github.event_name == 'workflow_dispatch'
-        run: python3 benchmarks/run.py > benchmark.json
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        run: python3 benchmarks/run.py --extended > benchmark.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: reports
@@ -54,7 +56,7 @@ jobs:
             proof.log
             comparison.log
             benchmark.json
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: github.event_name == 'push'
         with:
           name: linux-x86_64-${{ github.sha }}

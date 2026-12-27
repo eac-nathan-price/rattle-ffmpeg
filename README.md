@@ -19,6 +19,21 @@ build/ffmpeg -i talk.mp4 -filter_complex "[0:v]split[a][b];[b]hflip[c];[a][c]hst
 build/ffprobe -show_streams -of json talk.mp4
 ```
 
+## Proof-backed QOI mode
+
+Use `-compression_level 0` to write a QOI file with one literal opcode per
+pixel. This trades file size for a machine-checked round trip of the color
+components. Both RGB24 and RGBA are supported. Omitting the option selects
+the original compressed encoder.
+
+```sh
+build/ffmpeg -i input.png -pix_fmt rgba -compression_level 0 output.qoi
+build/ffmpeg -i output.qoi restored.png
+```
+
+See the [proof boundaries](VERIFICATION.md) for what is checked in the
+bitstream, MP4, timestamp and stream-copy paths.
+
 ## What it can do
 
 |            | Reads                                                                                                                                  | Writes                                                 |
@@ -74,6 +89,7 @@ Both programs build with proof checking enabled. [VERIFICATION.md](VERIFICATION.
 
 ```sh
 python3 -m unittest discover -s tests
+scripts/rattle.sh primitives
 scripts/rattle.sh test --strict
 scripts/rattle.sh test 'h264*' 'srt*'
 ```

@@ -1,0 +1,104 @@
+//! Differential checks against deliberately simple per-bit operations.
+#![dialect(Rust)]
+
+use avutil::bits::{BitReader, BitWriter, LsbReader, LsbWriter};
+use avutil::rational::{mul_div, rescale, Rational, Rounding, NOPTS};
+
+fn check(ok: bool, name: &str) {
+    if !ok {
+        eprintln!("failed: {}", name);
+        std::process::exit(1);
+    }
+}
+
+fn fields(offset: u32, width: u32, value: u32) {
+    let mut msb = BitWriter::new();
+    let mut lsb = LsbWriter::new();
+    let mut big = vec![0u8; ((offset + width + 10) / 8) as usize];
+    let mut small = big.clone();
+    let mut pos = 0usize;
+    for (n, x) in [(offset, 0xa5u32), (width, value), (3, 5)] {
+        msb.put(n, x);
+        lsb.put(n, x);
+        for i in 0..n {
+            big[pos / 8] |= (((x >> (n - i - 1)) & 1) as u8) << (7 - pos % 8);
+            small[pos / 8] |= (((x >> i) & 1) as u8) << (pos % 8);
+            pos += 1;
+        }
+    }
+    check(msb.bit_count() == pos, "bit count");
+    check(msb.finish() == big, "MSB write");
+    check(lsb.finish() == small, "LSB write");
+    let mut a = BitReader::new(&big);
+    let mut b = LsbReader::new(&small);
+    a.get(offset);
+    b.get(offset);
+    let expected = if width == 32 { value } else { value & ((1u32 << width) - 1) };
+    check(a.peek(width) == expected && b.peek(width) == expected, "peek");
+    check(a.pos == offset as usize && b.pos == a.pos, "peek cursor");
+    check(a.get(width) == expected && b.get(width) == expected, "read");
+    check(a.get(3) == 5 && b.get(3) == 5, "next field");
+    a.align();
+    b.align();
+    check(!a.overread() && !b.overread(), "exact end");
+    check(a.get(32) == 0 && b.get(32) == 0 && a.overread() && b.overread(), "padding");
+}
+
+fn main() {
+    for offset in 0..8 {
+        for width in 0..33 {
+            for x in [0, 1, 0xa55a1234, u32::MAX] {
+                fields(offset, width, x);
+            }
+        }
+    }
+    let mut single = BitReader::new(&[0xa5]);
+    for expected in [1u32, 0, 1, 0, 0, 1, 0, 1, 0] {
+        check(single.bit() == expected, "single bit");
+    }
+    check(single.overread(), "single-bit cursor");
+    for count in 1u8..63 {
+        check(avproved::qoi_repeats(avproved::qoi_run(count)) == count as usize, "run");
+    }
+    check(BitReader::new(&[0xab]).get(12) == 0xab0, "MSB partial");
+    check(LsbReader::new(&[0xab]).get(12) == 0xab, "LSB partial");
+    let boxes = [
+        0u8,0,0,8, 0,0,0,0,
+        0,0,0,1, 0,0,0,0, 0,0,0,0, 0,0,0,17, 5,
+        0,0,0,0, 0,0,0,0, 6,7,
+    ];
+    let ranges = avproved::box_ranges(&boxes, 0, usize::MAX);
+    check(ranges.len() == 3, "box count");
+    check(ranges[0] == (0, 8, 8) && ranges[1] == (8, 24, 25) && ranges[2] == (25, 33, 35), "box spans");
+    for end in 8..24 {
+        check(avproved::box_ranges(&boxes, 8, end).is_empty(), "partial header");
+    }
+    check(avproved::box_ranges(&boxes, 8, 24)[0].2 == 24, "clipped body");
+    check(avproved::box_ranges(&boxes, 20, 10).is_empty(), "empty region");
+    for n in -25i64..26 {
+        for d in 1i64..10 {
+            for factor in -3i64..4 {
+                let p = n * factor;
+                let lo = p.div_euclid(d);
+                let hi = -(-p).div_euclid(d);
+                let a = p - lo * d;
+                let b = hi * d - p;
+                let near = if a < b || (a == b && p < 0) { lo } else { hi };
+                check(mul_div(n, factor, d, Rounding::Down) == lo, "floor");
+                check(mul_div(n, factor, d, Rounding::Up) == hi, "ceil");
+                check(mul_div(n, -factor, -d, Rounding::Near) == near, "nearest");
+            }
+        }
+    }
+    check(mul_div(i64::MIN, -1, 1, Rounding::Near) == i64::MAX, "saturation");
+    check(mul_div(1, 1, 0, Rounding::Near) == 0, "zero denominator");
+    check(rescale(NOPTS, Rational::new(1, 25), Rational::new(1, 90000)) == NOPTS, "missing time");
+    check(avproved::shift_stamp(NOPTS, -1) == NOPTS, "missing stamp");
+    check(avproved::shift_stamp(i64::MAX, -1) == i64::MAX, "maximum stamp");
+    check(avproved::shift_stamp(-3, 5) == -8, "negative stamp");
+    let (payload, pts, dts, duration) = avproved::copy_fields(&[4, 1, 3], NOPTS, NOPTS, 10, 44, 5);
+    check(payload == vec![4u8, 1, 3] && pts == NOPTS && dts == 39 && duration == 10, "copy");
+    let (pixels, valid) = avproved::qoi_roundtrip(&[255, 254, 0, 128], 1, 1, 4);
+    check(valid && pixels == vec![255u8, 254, 0, 128], "literal QOI");
+    println!("Bit fields, box ranges and timestamp checks passed");
+}

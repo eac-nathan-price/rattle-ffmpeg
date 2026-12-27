@@ -35,10 +35,14 @@ build() {
 case "${1:-}" in
   build) build ;;
   prove) bazel build //libavproved:avproved ;;
+  primitives) bazel build //tests/primitives && bazel-bin/tests/primitives/primitives ;;
   test)
     build
+    bazel build //tests/primitives
+    bazel-bin/tests/primitives/primitives
     python3 tests/output_safety.py build/ffmpeg
     python3 tests/interop.py build
+    python3 tests/conformance.py build
     python3 tests/compare.py --ours build "${@:2}"
     ;;
   bazel) bazel "${@:2}" ;;
