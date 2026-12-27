@@ -1,6 +1,18 @@
 from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
+from Rattle.avproved.crate.needs use qoi_file-returns-clause-inverse-goal, qoi_file-returns-clause-tags-goal
+from Rattle.avproved.specs use marker, image, payload
+from native.List use length-append
+from native.List use take_left, drop-take
+from Rattle.avproved.crate.needs use qoi_pack-returns-clause-inverse-goal, qoi_pack-returns-clause-tags-goal
+from Rattle.avproved.specs use literals, components, tags
+from Rattle.avproved.crate.needs use padded-returns-goal
+from native.Bits use two-pow-pos, two-pow-le-two-pow, bit_and-two-pow-sub-one
+from Rattle.avproved.crate.needs use radix-returns-clause-exact-goal
+from Rattle.avproved.crate.needs use radix-returns-clause-positive-goal
+from Rattle.avproved.crate.needs use radix-returns-clause-bounded-goal
+from Rattle.avproved.crate.needs use radix-returns-clause-small-goal
 from Rattle.avproved.crate.needs use escape-returns-clause-clean-goal, escape-returns-clause-undone-goal
 from Rattle.avproved.specs use escaped, unescaped, zeros-after
 from Rattle.core.specs.Lemmas.Auto use auto
@@ -10,7 +22,7 @@ from RattleGenerated.Prelude use
     inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
     ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
 from native.List use
-    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or-eq_default, get_or, lengths, replicate, set
 from std.List use append-nil, append_assoc, map, reverse
 from std.Path use ap, subst, sym, ◌∙◌
 
@@ -41,7 +53,8 @@ clean run (a ∷ rest) (suc zero) x few first second third =
 clean run (a ∷ rest) (suc (suc i)) x few first second third =
   grind (clean (zeros-after 0 a) rest i x, clean (zeros-after run a) rest (suc i) x)
 
-pub ruleset default_tactic = (auto, append-nil, append_assoc)
+
+pub ruleset default_tactic = (auto, take_left, drop-take, get_or-eq_default, bit_and-two-pow-sub-one, append-nil, append_assoc)
 
 pub escape-returns-clause-undone {𝓁} : escape-returns-clause-undone-goal {𝓁}
 escape-returns-clause-undone known = grind (undone 0 known.args.raw.now, append-nil known.loop-x.out)
@@ -49,3 +62,57 @@ escape-returns-clause-undone known = grind (undone 0 known.args.raw.now, append-
 pub escape-returns-clause-clean {𝓁} : escape-returns-clause-clean-goal {𝓁}
 escape-returns-clause-clean known i x first second third =
   grind (clean 0 known.args.raw.now i x, append-nil known.loop-x.out)
+
+pub radix-returns-clause-exact {𝓁} : radix-returns-clause-exact-goal {𝓁}
+radix-returns-clause-exact known =
+  grind (two-pow-pos known.args.width, two-pow-le-two-pow known.args.width 32 known.requires)
+
+pub radix-returns-clause-positive {𝓁} : radix-returns-clause-positive-goal {𝓁}
+radix-returns-clause-positive known =
+  grind (two-pow-pos known.args.width, two-pow-le-two-pow known.args.width 32 known.requires)
+
+pub radix-returns-clause-bounded {𝓁} : radix-returns-clause-bounded-goal {𝓁}
+radix-returns-clause-bounded known =
+  grind (two-pow-pos known.args.width, two-pow-le-two-pow known.args.width 32 known.requires)
+
+pub radix-returns-clause-small {𝓁} : radix-returns-clause-small-goal {𝓁}
+radix-returns-clause-small known short =
+  grind (two-pow-pos known.args.width, two-pow-le-two-pow known.args.width 32 known.requires, two-pow-le-two-pow known.args.width 7 (omega only short))
+
+pub padded-returns {𝓁} : padded-returns-goal {𝓁}
+padded-returns known = grind (get_elem?-eq-get_or known.args.bytes.now 0 {n = known.args.at},
+    get_or-eq_default known.args.bytes.now 0 {n = known.args.at})
+
+-- Induction over all component lists, including zero bytes and opcode values.
+pub roundtrip : (ch left : ℕ) (xs : List ℕ) →
+  components (suc ch) left (literals (suc ch) left xs) ≡ xs
+roundtrip ch left [] = refl
+roundtrip ch zero (x ∷ xs) = grind (roundtrip ch ch xs)
+roundtrip ch (suc n) (x ∷ xs) = grind (roundtrip ch n xs)
+
+pub valid-tags : (ch left : ℕ) (xs : List ℕ) →
+  tags (suc ch) left (literals (suc ch) left xs) ≡ true
+valid-tags ch left [] = refl
+valid-tags ch zero (x ∷ xs) = grind (valid-tags ch ch xs)
+valid-tags ch (suc n) (x ∷ xs) = grind (valid-tags ch n xs)
+
+pub qoi_pack-returns-clause-inverse {𝓁} : qoi_pack-returns-clause-inverse-goal {𝓁}
+qoi_pack-returns-clause-inverse known lo hi =
+  grind (roundtrip 2 0 known.args.raw.now, roundtrip 3 0 known.args.raw.now, append-nil known.loop-x.out)
+
+pub qoi_pack-returns-clause-tags {𝓁} : qoi_pack-returns-clause-tags-goal {𝓁}
+qoi_pack-returns-clause-tags known lo hi =
+  grind (valid-tags 2 0 known.args.raw.now, valid-tags 3 0 known.args.raw.now, append-nil known.loop-x.out)
+
+pub strip-file : (w h ch : ℕ) (body : List ℕ) → payload (image w h ch body) ≡ body
+strip-file w h ch body = grind (length-append body marker, take_left body marker)
+
+pub qoi_file-returns-clause-inverse {𝓁} : qoi_file-returns-clause-inverse-goal {𝓁}
+qoi_file-returns-clause-inverse known lo hi =
+  let body = ap payload known.qoi_wrap.ensures.file ∙ strip-file known.args.w known.args.h known.args.ch known.deref.result.now in
+  grind
+
+pub qoi_file-returns-clause-tags {𝓁} : qoi_file-returns-clause-tags-goal {𝓁}
+qoi_file-returns-clause-tags known lo hi =
+  let body = ap payload known.qoi_wrap.ensures.file ∙ strip-file known.args.w known.args.h known.args.ch known.deref.result.now in
+  grind

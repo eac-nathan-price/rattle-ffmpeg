@@ -15,61 +15,26 @@ impl<'a> BitReader<'a> {
         BitReader { bytes, pos: 0 }
     }
 
-    #[inline]
-    fn window(&self) -> u64 {
-        let at = self.pos >> 3;
-        let s = self.bytes;
-        if at + 8 <= s.len() {
-            return u64::from_be_bytes([
-                s[at],
-                s[at + 1],
-                s[at + 2],
-                s[at + 3],
-                s[at + 4],
-                s[at + 5],
-                s[at + 6],
-                s[at + 7],
-            ]);
-        }
-        let mut v = 0u64;
-        let mut i = 0;
-        while i < 8 {
-            v <<= 8;
-            if at + i < s.len() {
-                v |= s[at + i] as u64;
-            }
-            i += 1;
-        }
-        v
-    }
-
     /// Looks at the next `n` bits, for `n` of 0 to 32.
     #[inline]
     pub fn peek(&self, n: u32) -> u32 {
-        if n == 0 {
-            return 0;
-        }
-        ((self.window() << (self.pos & 7)) >> (64 - n)) as u32
+        let mut pos = self.pos;
+        avproved::read_bits(self.bytes, &mut pos, n, false)
     }
 
     #[inline]
     pub fn skip(&mut self, n: usize) {
-        self.pos += n;
+        self.pos = avproved::advance_bits(self.pos, n);
     }
 
     #[inline]
     pub fn get(&mut self, n: u32) -> u32 {
-        let v = self.peek(n);
-        self.pos += n as usize;
-        v
+        avproved::read_bits(self.bytes, &mut self.pos, n, false)
     }
 
     #[inline]
     pub fn bit(&mut self) -> u32 {
-        let at = self.pos >> 3;
-        let v = if at < self.bytes.len() { (self.bytes[at] >> (7 - (self.pos & 7))) & 1 } else { 0 };
-        self.pos += 1;
-        v as u32
+        avproved::read_bit(self.bytes, &mut self.pos)
     }
 
     #[inline]
@@ -139,7 +104,7 @@ impl<'a> BitReader<'a> {
     }
 
     pub fn align(&mut self) {
-        self.pos = (self.pos + 7) & !7;
+        self.pos = avproved::advance_bits(self.pos, (8 - self.pos % 8) % 8);
     }
 
     pub fn is_aligned(&self) -> bool {
@@ -156,7 +121,7 @@ impl<'a> BitReader<'a> {
     }
 
     pub fn overread(&self) -> bool {
-        self.pos > self.bytes.len() * 8
+        avproved::past_end(self.pos, self.bytes.len())
     }
 }
 
@@ -179,43 +144,21 @@ impl<'a> LsbReader<'a> {
 
     #[inline]
     pub fn peek(&self, n: u32) -> u32 {
-        let at = self.pos >> 3;
-        let s = self.bytes;
-        let mut v = 0u64;
-        if at + 8 <= s.len() {
-            v = u64::from_le_bytes([
-                s[at],
-                s[at + 1],
-                s[at + 2],
-                s[at + 3],
-                s[at + 4],
-                s[at + 5],
-                s[at + 6],
-                s[at + 7],
-            ]);
-        } else {
-            let mut i = 0;
-            while at + i < s.len() {
-                v |= (s[at + i] as u64) << (8 * i);
-                i += 1;
-            }
-        }
-        ((v >> (self.pos & 7)) & ((1u64 << n) - 1)) as u32
+        let mut pos = self.pos;
+        avproved::read_bits(self.bytes, &mut pos, n, true)
     }
 
     #[inline]
     pub fn get(&mut self, n: u32) -> u32 {
-        let v = self.peek(n);
-        self.pos += n as usize;
-        v
+        avproved::read_bits(self.bytes, &mut self.pos, n, true)
     }
 
     pub fn align(&mut self) {
-        self.pos = (self.pos + 7) & !7;
+        self.pos = avproved::advance_bits(self.pos, (8 - self.pos % 8) % 8);
     }
 
     pub fn overread(&self) -> bool {
-        self.pos > self.bytes.len() * 8
+        avproved::past_end(self.pos, self.bytes.len())
     }
 }
 
@@ -233,17 +176,9 @@ impl BitWriter {
 
     #[inline]
     pub fn put(&mut self, n: u32, v: u32) {
-        if n == 0 {
-            return;
-        }
-        let mask = (1u64 << n) - 1;
-        self.acc = (self.acc << n) | (v as u64 & mask);
-        self.count += n;
-        while self.count >= 8 {
-            self.count -= 8;
-            self.out.push(((self.acc >> self.count) & 0xff) as u8);
-        }
-        self.acc &= (1u64 << self.count) - 1;
+        let state = avproved::write_bits(&mut self.out, self.acc, self.count, n, v, false);
+        self.acc = state.0;
+        self.count = state.1;
     }
 
     #[inline]
@@ -314,20 +249,14 @@ impl LsbWriter {
 
     #[inline]
     pub fn put(&mut self, n: u32, v: u32) {
-        self.acc |= (v as u64) << self.count;
-        self.count += n;
-        while self.count >= 8 {
-            self.out.push((self.acc & 0xff) as u8);
-            self.acc >>= 8;
-            self.count -= 8;
-        }
+        let state = avproved::write_bits(&mut self.out, self.acc, self.count, n, v, true);
+        self.acc = state.0;
+        self.count = state.1;
     }
 
     pub fn align(&mut self) {
         if self.count > 0 {
-            self.out.push((self.acc & 0xff) as u8);
-            self.acc = 0;
-            self.count = 0;
+            self.put(8 - self.count, 0);
         }
     }
 

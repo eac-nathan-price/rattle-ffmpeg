@@ -4,7 +4,7 @@
 
 #![targets("x86_64-linux")]
 
-ghost { from native.List use get_elem? };
+ghost { from native.List use get_elem?, get_or };
 
 /// What comes after a byte: how many zeros end the bytes so far, up to 2.
 #[total]
@@ -141,4 +141,383 @@ pub fn box_end(start: usize, limit: usize, size: u64) -> usize
     } else {
         start + size as usize
     }
+}
+
+/// Extract a field starting at a bit offset in the first byte of a padded word.
+#[total]
+#[inline]
+pub fn read_field(word: u64, offset: u32, width: u32, little: bool) -> u32
+    ensures le { little ≡ true → offset < 8 → width ≤ 32 → result ≡ word / 2 ^ offset % 2 ^ width }
+    ensures be { little ≡ false → offset < 8 → width ≤ 32 → result ≡ word / 2 ^ (64 - offset - width) % 2 ^ width }
+{
+    if width == 0 || width > 32 || offset >= 8 {
+        return 0;
+    }
+    let shift = if little { offset } else { 64 - offset - width };
+    ((word >> shift) & (radix(width) - 1)) as u32
+}
+
+#[total]
+#[inline]
+pub fn advance_bits(pos: usize, width: usize) -> usize
+    ensures { result ≡ min (pos + width) (2 ^ 64 - 1) }
+{
+    pos.saturating_add(width)
+}
+
+#[total]
+#[inline]
+pub fn past_end(pos: usize, bytes: usize) -> bool
+    ensures { result ≡ ltb (bytes * 8) pos }
+{
+    pos / 8 > bytes || (pos / 8 == bytes && pos % 8 != 0)
+}
+
+#[total]
+#[inline]
+fn radix(width: u32) -> u64
+    requires { width ≤ 32 }
+    ensures exact { result ≡ 2 ^ width }
+    ensures positive { 0 < result }
+    ensures bounded { result ≤ 2 ^ 32 }
+    ensures small { width < 8 → result ≤ 128 }
+{
+    1u64 << width
+}
+
+/// Append the low width bits to an accumulator with up to seven pending bits.
+#[total]
+#[inline]
+pub fn append_field(acc: u64, count: u32, width: u32, value: u32, little: bool) -> u64
+    ensures le { little ≡ true → count < 8 → width ≤ 32 → acc < 256 → result ≡ acc + (value % 2 ^ width) * 2 ^ count }
+    ensures be { little ≡ false → count < 8 → width ≤ 32 → acc < 256 → result ≡ acc * 2 ^ width + value % 2 ^ width }
+{
+    if count >= 8 || width > 32 || acc >= 256 {
+        return 0;
+    }
+    let base = radix(width);
+    let field = value as u64 & (base - 1);
+    if little {
+        acc + field * radix(count)
+    } else {
+        acc * base + field
+    }
+}
+
+/// Zero outside the byte slice, including the partial final word.
+#[total]
+#[inline]
+fn padded(bytes: &[u8], at: usize) -> u8
+    ensures { result ≡ get_or bytes.now at 0 }
+{
+    if at < bytes.len() { bytes[at] } else { 0 }
+}
+
+#[total]
+#[inline]
+fn quad(a: u8, b: u8, c: u8, d: u8) -> u32
+    ensures { result ≡ specs.quad a b c d }
+{
+    word16(a, b) * 65536 + word16(c, d)
+}
+
+#[total]
+#[inline]
+pub fn bit_window(bytes: &[u8], pos: usize, little: bool) -> u64
+    ensures { result ≡ specs.window bytes.now (pos / 8) little }
+{
+    let at = pos / 8;
+    let a = padded(bytes, at);
+    let b = padded(bytes, at + 1);
+    let c = padded(bytes, at + 2);
+    let d = padded(bytes, at + 3);
+    let e = padded(bytes, at + 4);
+    let f = padded(bytes, at + 5);
+    let g = padded(bytes, at + 6);
+    let h = padded(bytes, at + 7);
+    if little {
+        quad(h, g, f, e) as u64 * 4294967296 + quad(d, c, b, a) as u64
+    } else {
+        quad(a, b, c, d) as u64 * 4294967296 + quad(e, f, g, h) as u64
+    }
+}
+
+#[total]
+#[inline]
+fn output_byte(word: u64, n: u32, k: u32, little: bool) -> u8
+    requires { k + 8 ≤ n }
+    requires { n < 40 }
+    ensures { result ≡ word / 2 ^ (cond little k (n - k - 8)) % 256 }
+{
+    let shift = if little { k } else { n - k - 8 };
+    ((word >> shift) & 255) as u8
+}
+
+/// Flush every complete byte, leaving a right-aligned partial byte.
+#[total]
+pub fn flush_field(out: &mut Vec<u8>, word: u64, n: u32, little: bool) -> u64
+    ensures bytes { n < 40 → out.new ≡ out.old ++ specs.emitted word n little }
+    ensures le { n < 40 → little ≡ true → result ≡ word / 2 ^ (n - n % 8) }
+    ensures be { n < 40 → little ≡ false → result ≡ word % 2 ^ (n % 8) }
+{
+    if n >= 40 { return 0; }
+    if n >= 8 { out.push(output_byte(word, n, 0, little)); }
+    if n >= 16 { out.push(output_byte(word, n, 8, little)); }
+    if n >= 24 { out.push(output_byte(word, n, 16, little)); }
+    if n >= 32 { out.push(output_byte(word, n, 24, little)); }
+    if little { word >> (n - n % 8) } else { word & (radix(n % 8) - 1) }
+}
+
+#[total]
+#[inline]
+pub fn read_bits(bytes: &[u8], pos: &mut usize, width: u32, little: bool) -> u32
+    ensures cursor { pos.new ≡ min (pos.old + width) (2 ^ 64 - 1) }
+    ensures value { width ≤ 32 → result ≡ specs.field bytes.now pos.old width little }
+{
+    let word = bit_window(bytes, *pos, little);
+    let offset = (*pos % 8) as u32;
+    *pos = advance_bits(*pos, width as usize);
+    read_field(word, offset, width, little)
+}
+
+#[total]
+pub fn write_bits(out: &mut Vec<u8>, acc: u64, count: u32, width: u32, value: u32, little: bool) -> (u64, u32)
+    ensures bytes {
+        count < 8 → width ≤ 32 → acc < 256 →
+        out.new ≡ out.old ++ specs.emitted (specs.packed acc count width value little) (count + width) little
+    }
+    ensures pending { count < 8 → width ≤ 32 → result.1 ≡ (count + width) % 8 }
+    ensures tail {
+        count < 8 → width ≤ 32 → acc < 256 →
+        let word = specs.packed acc count width value little in
+        result.0 ≡ cond little (word / 2 ^ (count + width - result.1)) (word % 2 ^ result.1)
+    }
+{
+    if count >= 8 || width > 32 { return (acc, count); }
+    let word = append_field(acc, count, width, value, little);
+    (flush_field(out, word, count + width, little), (count + width) % 8)
+}
+
+/// Visit only complete MP4 headers. Clamp a declared body to its parent.
+#[total]
+pub fn box_ranges(bytes: &[u8], start: usize, end: usize) -> Vec<(usize, usize, usize)>
+    ensures { length result * 8 ≤ length bytes.now }
+{
+    let limit = if end < bytes.len() { end } else { bytes.len() };
+    let mut at = if start < limit { start } else { limit };
+    let mut out = Vec::new();
+    while limit - at >= 8 {
+        let mut size = quad(bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]) as u64;
+        let mut header = 8usize;
+        if size == 1 {
+            if limit - at < 16 { break; }
+            let hi = quad(bytes[at + 8], bytes[at + 9], bytes[at + 10], bytes[at + 11]);
+            let lo = quad(bytes[at + 12], bytes[at + 13], bytes[at + 14], bytes[at + 15]);
+            size = hi as u64 * 4294967296 + lo as u64;
+            header = 16;
+        } else if size == 0 {
+            size = (limit - at) as u64;
+        }
+        if size < header as u64 { break; }
+        let next = box_end(at, limit, size);
+        out.push((at, at + header, next));
+        at = next;
+    }
+    out
+}
+
+/// Literal QOI payload. The caller supplies whole RGB or RGBA pixels.
+#[total]
+pub fn qoi_pack(raw: &[u8], ch: u8) -> Vec<u8>
+    ensures bytes { 3 ≤ ch → ch ≤ 4 → result ≡ specs.literals ch 0 raw.now }
+    ensures inverse { 3 ≤ ch → ch ≤ 4 → specs.components ch 0 result ≡ raw.now }
+    ensures tags { 3 ≤ ch → ch ≤ 4 → specs.tags ch 0 result ≡ true }
+{
+    let mut out = Vec::new();
+    if ch < 3 || ch > 4 { return out; }
+    let mut left = 0u8;
+    for &x in raw {
+        if left == 0 {
+            out.push(251 + ch);
+            left = ch;
+        }
+        out.push(x);
+        left -= 1;
+    }
+    out
+}
+
+#[total]
+pub fn qoi_unpack(data: &[u8], ch: u8) -> (Vec<u8>, bool)
+    ensures bytes { 3 ≤ ch → ch ≤ 4 → result.0 ≡ specs.components ch 0 data.now }
+    ensures valid { 3 ≤ ch → ch ≤ 4 → result.1 ≡ specs.tags ch 0 data.now }
+{
+    let mut out = Vec::new();
+    if ch < 3 || ch > 4 { return (out, false); }
+    let mut left = 0u8;
+    let mut ok = true;
+    for &x in data {
+        if left == 0 {
+            ok = ok && x == 251 + ch;
+            left = ch;
+        } else {
+            out.push(x);
+            left -= 1;
+        }
+    }
+    (out, ok)
+}
+
+/// Construct the entire literal file, including the standard eight-byte marker.
+#[total]
+pub fn qoi_file(raw: &[u8], w: u16, h: u16, ch: u8) -> Vec<u8>
+    ensures minimum { 22 ≤ length result }
+    ensures file { 3 ≤ ch → ch ≤ 4 → result ≡ specs.image w h ch (specs.literals ch 0 raw.now) }
+    ensures inverse { 3 ≤ ch → ch ≤ 4 → specs.components ch 0 (specs.payload result) ≡ raw.now }
+    ensures tags { 3 ≤ ch → ch ≤ 4 → specs.tags ch 0 (specs.payload result) ≡ true }
+{
+    let body = qoi_pack(raw, ch);
+    qoi_wrap(&body, w, h, ch)
+}
+
+#[total]
+fn qoi_wrap(body: &[u8], w: u16, h: u16, ch: u8) -> Vec<u8>
+    ensures size { length result ≡ 22 + length body.now }
+    ensures file { result ≡ specs.image w h ch body.now }
+{
+    let mut out = Vec::new();
+    out.push(113);
+    out.push(111);
+    out.push(105);
+    out.push(102);
+    out.push(0);
+    out.push(0);
+    out.push((w / 256) as u8);
+    out.push((w % 256) as u8);
+    out.push(0);
+    out.push(0);
+    out.push((h / 256) as u8);
+    out.push((h % 256) as u8);
+    out.push(ch);
+    out.push(0);
+    out.extend_from_slice(body);
+    out.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 1]);
+    out
+}
+
+#[total]
+pub fn qoi_read_file(data: &[u8], ch: u8) -> (Vec<u8>, bool)
+    ensures bytes { 22 ≤ length data.now → 3 ≤ ch → ch ≤ 4 → result.0 ≡ specs.components ch 0 (specs.payload data.now) }
+    ensures valid { 22 ≤ length data.now → 3 ≤ ch → ch ≤ 4 → result.1 ≡ specs.tags ch 0 (specs.payload data.now) }
+{
+    if data.len() < 22 { return (Vec::new(), false); }
+    qoi_unpack(&data[14..data.len() - 8], ch)
+}
+
+/// Round an unsigned product. Mode 0 truncates, 1 rounds up, 2 rounds
+/// to nearest with a half rounded up. A zero denominator maps to zero.
+#[total]
+pub fn scaled(value: u64, num: u64, den: u64, mode: u8) -> u128
+    ensures zero { den ≡ 0 → result ≡ 0 }
+    ensures down { 0 < den → mode ≡ 0 → result ≡ value * num / den }
+    ensures up { 0 < den → mode ≡ 1 → result ≡ (value * num + (den - 1)) / den }
+    ensures near { 0 < den → mode ≡ 2 → result ≡ (value * num + den / 2) / den }
+{
+    if den == 0 { return 0; }
+    let d = den as u128;
+    let bias = if mode == 1 { d - 1 } else if mode == 2 { d / 2 } else { 0 };
+    (value as u128 * num as u128 + bias) / d
+}
+
+/// Missing timestamps are preserved even if the requested shift is nonzero.
+#[total]
+pub fn shift_stamp(stamp: i64, shift: i64) -> i64
+    ensures value { result ≡ specs.stamp stamp shift }
+    ensures missing { stamp ≡ pos 0 -ℤ pos (2 ^ 63) → result ≡ stamp }
+    ensures exact {
+        pos 0 -ℤ pos (2 ^ 63) <ℤ stamp →
+        pos 0 -ℤ pos (2 ^ 63) ≤ℤ stamp -ℤ shift →
+        stamp -ℤ shift <ℤ pos (2 ^ 63) → result ≡ stamp -ℤ shift
+    }
+{
+    if stamp == i64::MIN { stamp } else { stamp.saturating_sub(shift) }
+}
+
+/// Copy the coded bytes and duration unchanged before muxer-specific conversion.
+#[total]
+pub fn copy_fields(bytes: &[u8], pts: i64, dts: i64, duration: i64, estimate: i64, offset: i64) -> (Vec<u8>, i64, i64, i64)
+    ensures payload { result.0 ≡ bytes.now }
+    ensures presentation { result.1 ≡ specs.stamp pts offset }
+    ensures decoding { result.2 ≡ specs.decode-time dts estimate offset }
+    ensures span { result.3 ≡ duration }
+{
+    let mut payload = Vec::new();
+    payload.extend_from_slice(bytes);
+    let decode = if dts == i64::MIN { estimate } else { dts };
+    (payload, shift_stamp(pts, offset), shift_stamp(decode, offset), duration)
+}
+
+#[total]
+pub fn rounded_scale(value: u64, factor: u64, divisor: u64, negative: bool, mode: u8) -> i64
+    ensures { mode ≤ 2 → result ≡ specs.rounded value factor divisor negative mode }
+{
+    let directed = if mode == 2 { 2 } else if (mode == 0) == negative { 1 } else { 0 };
+    let q = scaled(value, factor, divisor, directed);
+    if q > i64::MAX as u128 {
+        if negative { i64::MIN } else { i64::MAX }
+    } else if negative {
+        -(q as i64)
+    } else {
+        q as i64
+    }
+}
+
+#[total]
+pub fn scale_time(value: i64, num: i64, den: i64, mode: u8) -> i64
+    ensures { mode ≤ 2 → result ≡ specs.signed-scale value num den mode }
+{
+    let negative = ((value < 0) != (num < 0)) != (den < 0);
+    rounded_scale(value.unsigned_abs(), num.unsigned_abs(), den.unsigned_abs(), negative, mode)
+}
+
+/// Composition witness for the two shipped literal-mode functions.
+#[total]
+pub fn qoi_roundtrip(raw: &[u8], w: u16, h: u16, ch: u8) -> (Vec<u8>, bool)
+    ensures bytes { 3 ≤ ch → ch ≤ 4 → result.0 ≡ raw.now }
+    ensures valid { 3 ≤ ch → ch ≤ 4 → result.1 ≡ true }
+{
+    let file = qoi_file(raw, w, h, ch);
+    qoi_read_file(&file, ch)
+}
+
+/// A QOI run covers 1..62 repeats. The last two tags are reserved for literals.
+#[total]
+pub fn qoi_run(count: u8) -> u8
+    ensures tag { 1 ≤ count → count ≤ 62 → result ≡ 191 + count }
+    ensures inverse { 1 ≤ count → count ≤ 62 → result % 64 + 1 ≡ count }
+    ensures reserved { result < 254 }
+{
+    if count == 0 || count > 62 { 0 } else { 191 + count }
+}
+
+#[total]
+pub fn qoi_repeats(tag: u8) -> usize
+    ensures size { 192 ≤ tag → tag < 254 → result ≡ tag % 64 + 1 }
+    ensures inverse { 192 ≤ tag → tag < 254 → 191 + result ≡ tag }
+    ensures bound { result ≤ 62 }
+{
+    if tag < 192 || tag >= 254 { 0 } else { (tag - 191) as usize }
+}
+
+/// Single-bit fast path for arithmetic and prefix decoders.
+#[total]
+#[inline]
+pub fn read_bit(bytes: &[u8], pos: &mut usize) -> u32
+    ensures cursor { pos.new ≡ min (pos.old + 1) (2 ^ 64 - 1) }
+    ensures value { result ≡ get_or bytes.now (pos.old / 8) 0 / 2 ^ (7 - pos.old % 8) % 2 }
+{
+    let byte = padded(bytes, *pos / 8);
+    let shift = 7 - *pos % 8;
+    *pos = advance_bits(*pos, 1);
+    ((byte >> shift) & 1) as u32
 }

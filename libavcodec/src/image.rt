@@ -333,6 +333,13 @@ pub fn decode_qoi(b: &[u8]) -> Result<VideoFrame> {
     if ch != 3 && ch != 4 {
         return err("qoi: bad header");
     }
+    // Every literal has one opcode and exactly ch components.
+    if b.len() == 22 + w * h * (ch + 1) && b[14] == 251 + ch as u8 {
+        let (raw, valid) = avproved::qoi_read_file(b, ch as u8);
+        if valid && raw.len() == w * h * ch {
+            return Ok(wrap(w, h, if ch == 3 { PixFmt::Rgb24 } else { PixFmt::Rgba }, raw));
+        }
+    }
     let mut seen = [[0u8; 4]; 64];
     let mut p = [0u8, 0, 0, 255];
     let mut o = Vec::with_capacity(w * h * ch);
@@ -365,7 +372,7 @@ pub fn decode_qoi(b: &[u8]) -> Result<VideoFrame> {
             p[1] = p[1].wrapping_add(g);
             p[2] = p[2].wrapping_add(g).wrapping_add(s & 15).wrapping_sub(8);
         } else {
-            times = (t & 63) as usize + 1;
+            times = avproved::qoi_repeats(t);
         }
         seen[qoi_hash(p)] = p;
         for _ in 0..times {
@@ -378,11 +385,23 @@ pub fn decode_qoi(b: &[u8]) -> Result<VideoFrame> {
 }
 
 pub fn encode_qoi(f: &VideoFrame) -> Result<Vec<u8>> {
+    encode_qoi_mode(f, false)
+}
+
+fn encode_qoi_mode(f: &VideoFrame, literal: bool) -> Result<Vec<u8>> {
     let ch = match f.fmt {
         PixFmt::Rgb24 => 3,
         PixFmt::Rgba => 4,
         other => return fail(format!("qoi can't hold {}", other.name())),
     };
+    if literal {
+        check_size(f.width, f.height)?;
+        let mut raw = Vec::with_capacity(f.width * f.height * ch);
+        for y in 0..f.height {
+            raw.extend_from_slice(&f.planes[0].row(y)[..f.width * ch]);
+        }
+        return Ok(avproved::qoi_file(&raw, f.width as u16, f.height as u16, ch as u8));
+    }
     let mut o = b"qoif".to_vec();
     o.extend_from_slice(&(f.width as u32).to_be_bytes());
     o.extend_from_slice(&(f.height as u32).to_be_bytes());
@@ -401,13 +420,13 @@ pub fn encode_qoi(f: &VideoFrame) -> Result<Vec<u8>> {
             if p == last {
                 run += 1;
                 if run == 62 {
-                    o.push(0xc0 | (run - 1));
+                    o.push(avproved::qoi_run(run));
                     run = 0;
                 }
                 continue;
             }
             if run > 0 {
-                o.push(0xc0 | (run - 1));
+                o.push(avproved::qoi_run(run));
                 run = 0;
             }
             let at = qoi_hash(p);
@@ -440,7 +459,7 @@ pub fn encode_qoi(f: &VideoFrame) -> Result<Vec<u8>> {
         }
     }
     if run > 0 {
-        o.push(0xc0 | (run - 1));
+        o.push(avproved::qoi_run(run));
     }
     o.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 1]);
     Ok(o)
@@ -469,6 +488,7 @@ impl Decoder for ImageDecoder {
 }
 
 pub struct ImageEncoder {
+    literal: bool,
     info: StreamInfo,
 }
 
@@ -476,7 +496,7 @@ impl ImageEncoder {
     pub fn new(config: &EncoderConfig) -> ImageEncoder {
         let mut info = config.input.clone();
         info.extradata.clear();
-        ImageEncoder { info }
+        ImageEncoder { info, literal: config.options.get("compression_level") == Some("0") }
     }
 }
 
@@ -489,7 +509,7 @@ impl Encoder for ImageEncoder {
         if let Frame::Video(v) = frame {
             let bytes = match self.info.codec {
                 CodecId::Bmp => encode_bmp(v)?,
-                CodecId::Qoi => encode_qoi(v)?,
+                CodecId::Qoi => encode_qoi_mode(v, self.literal)?,
                 other => encode_pnm(v, other)?,
             };
             let mut p = Packet::new(bytes);

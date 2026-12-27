@@ -1,5 +1,6 @@
 -- What the functions of this crate compute.
 
+from Rattle.core.specs.Numbers.Int use is_below, least, saturated, magnitude
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
     Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
@@ -37,3 +38,78 @@ adler a b (x ∷ rest) = adler ((a + x) % 65521) ((b + (a + x) % 65521) % 65521)
 -- Clause 9.1.1 of the H.264 standard: 0, 1, 2, 3, 4 and so on stand for 0, 1, -1, 2, -2.
 abbrev pub signed-of-code : ℕ → ℤ
 signed-of-code k = cond (eqb (k % 2) 0) (pos 0 -ℤ pos (k / 2)) (pos (k / 2 + 1))
+
+abbrev pub quad : ℕ → ℕ → ℕ → ℕ → ℕ
+quad a b c d = a * 16777216 + b * 65536 + c * 256 + d
+
+abbrev pub window : List ℕ → ℕ → Bool → ℕ
+window xs i little =
+  let byte = λ (n : ℕ). get_or xs (i + n) 0 in
+  cond little
+    (quad (byte 7) (byte 6) (byte 5) (byte 4) * 4294967296 + quad (byte 3) (byte 2) (byte 1) (byte 0))
+    (quad (byte 0) (byte 1) (byte 2) (byte 3) * 4294967296 + quad (byte 4) (byte 5) (byte 6) (byte 7))
+
+abbrev pub emitted : ℕ → ℕ → Bool → List ℕ
+emitted word n little =
+  let byte = λ (k : ℕ). word / 2 ^ (cond little k (n - k - 8)) % 256 in
+  cond (ltb n 8) [] (byte 0 ∷
+    cond (ltb n 16) [] (byte 8 ∷
+      cond (ltb n 24) [] (byte 16 ∷
+        cond (ltb n 32) [] (byte 24 ∷ []))))
+
+abbrev pub field : List ℕ → ℕ → ℕ → Bool → ℕ
+field bytes p n little =
+  window bytes (p / 8) little / 2 ^ (cond little (p % 8) (64 - p % 8 - n)) % 2 ^ n
+
+abbrev pub packed : ℕ → ℕ → ℕ → ℕ → Bool → ℕ
+packed acc count width value little =
+  cond little (acc + (value % 2 ^ width) * 2 ^ count) (acc * 2 ^ width + value % 2 ^ width)
+
+-- QOI_OP_RGB and QOI_OP_RGBA. The counter is the number of components
+-- remaining in the current pixel, zero when the next byte must be a tag.
+abbrev pub literals : ℕ → ℕ → List ℕ → List ℕ
+literals _ _ [] = []
+literals ch zero (x ∷ rest) = (251 + ch) ∷ x ∷ literals ch (ch - 1) rest
+literals ch (suc n) (x ∷ rest) = x ∷ literals ch n rest
+
+abbrev pub components : ℕ → ℕ → List ℕ → List ℕ
+components _ _ [] = []
+components ch zero (x ∷ rest) = components ch ch rest
+components ch (suc n) (x ∷ rest) = x ∷ components ch n rest
+
+abbrev pub tags : ℕ → ℕ → List ℕ → Bool
+tags _ _ [] = true
+tags ch zero (x ∷ rest) = eqb x (251 + ch) && tags ch ch rest
+tags ch (suc n) (x ∷ rest) = tags ch n rest
+
+abbrev pub marker : List ℕ
+marker = 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 1 ∷ []
+
+abbrev pub image : ℕ → ℕ → ℕ → List ℕ → List ℕ
+image w h ch body =
+  113 ∷ 111 ∷ 105 ∷ 102 ∷ 0 ∷ 0 ∷ (w / 256) ∷ (w % 256) ∷
+  0 ∷ 0 ∷ (h / 256) ∷ (h % 256) ∷ ch ∷ 0 ∷ (body ++ marker)
+
+abbrev pub payload : List ℕ → List ℕ
+payload xs = take (length xs - 22) (drop 14 xs)
+
+-- PTS keeps the missing marker. DTS first falls back to the stream estimate.
+abbrev pub stamp : ℤ → ℤ → ℤ
+stamp x offset = cond (is_below (least 64) x) (saturated 64 (x -ℤ offset)) (least 64)
+
+abbrev pub decode-time : ℤ → ℤ → ℤ → ℤ
+decode-time x estimate offset = stamp (cond (is_below (least 64) x) x estimate) offset
+
+-- Modes are floor, ceiling and nearest (ties away from zero).
+abbrev pub rounded : ℕ → ℕ → ℕ → Bool → ℕ → ℤ
+rounded v a d negative mode =
+  let bias = cond (eqb mode 2) (d / 2)
+    (cond (eqb mode 0) (cond negative (d - 1) 0) (cond negative 0 (d - 1))) in
+  let q = (v * a + bias) / d in
+  cond (eqb d 0) (pos 0) (saturated 64 (cond negative (pos 0 -ℤ pos q) (pos q)))
+
+abbrev pub signed-scale : ℤ → ℤ → ℤ → ℕ → ℤ
+signed-scale x a d mode =
+  let neg = λ (v : ℤ). is_below v (pos 0) in
+  let product = cond (neg x) (not (neg a)) (neg a) in
+  rounded (magnitude x) (magnitude a) (magnitude d) (cond (neg d) (not product) product) mode

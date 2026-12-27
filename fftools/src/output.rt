@@ -610,17 +610,21 @@ impl OutputFile {
                 return self.end_stream(s);
             }
         }
-        let mut p = packet.clone();
+        // Subtitles that change format keep their original time base.
+        let shift = if o.converter.is_some() { 0 } else { rescale(start, MICROS, o.tb) };
+        let (bytes, pts, dts, duration) = avproved::copy_fields(
+            &packet.bytes, packet.pts, packet.dts, packet.duration, estimate, shift,
+        );
+        let mut p = Packet {
+            bytes, pts, dts, duration, stream: packet.stream, key: packet.key,
+            pos: packet.pos, trim: packet.trim,
+        };
         if let Some(c) = &mut o.converter {
             match c.convert(&p.bytes) {
                 Some(b) => p.bytes = b,
                 None => return Ok(()),
             }
         }
-        // Subtitles that change their format keep their times.
-        let shift = if o.converter.is_some() { 0 } else { rescale(start, MICROS, o.tb) };
-        p.pts = if p.pts == NOPTS { NOPTS } else { p.pts - shift };
-        p.dts = if p.dts == NOPTS { estimate } else { p.dts } - shift;
         o.frames += 1;
         let last = o.frames >= o.max_frames;
         self.queue(s, p)?;

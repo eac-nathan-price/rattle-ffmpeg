@@ -4,6 +4,7 @@ rattle_library(
     name = "fftools",
     const_eval = True,
     deps = [
+        "//libavproved:avproved",
         "//libavcodec:avcodec",
         "//libavfilter:avfilter",
         "//libavformat:avformat",
