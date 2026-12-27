@@ -1,0 +1,49 @@
+"""Compare RGB and RGBA pixels across both QOI writers and readers."""
+import json
+from pathlib import Path
+import random
+import subprocess
+import sys
+import tempfile
+
+
+def run(exe, *args, cwd):
+    return subprocess.run([exe, "-v", "error", *args], cwd=cwd, check=True,
+                          timeout=30, stdout=subprocess.PIPE, stdin=subprocess.DEVNULL).stdout
+
+
+def samples(channels):
+    rng = random.Random(2401)
+    black = bytes([0, 0, 0, 255][:channels])
+    # Two distinct pixels that occupy the same QOI index.
+    other = bytes([64, 0, 0, 255][:channels])
+    for width in (1, 61, 62, 63, 124, 125):
+        yield width, 1, black * width
+    yield 257, 1, (black + other) * 128 + black
+    yield 31, 17, rng.randbytes(31 * 17 * channels)
+    yield 256, 1, b"".join(bytes([x] * channels) for x in range(256))
+
+
+def main(root):
+    count = 0
+    with tempfile.TemporaryDirectory() as tmp:
+        for channels, fmt, kind in [(3, "rgb24", "RGB"), (4, "rgba", "RGB_ALPHA")]:
+            for w, h, raw in samples(channels):
+                header = f"P7\nWIDTH {w}\nHEIGHT {h}\nDEPTH {channels}\nMAXVAL 255\nTUPLTYPE {kind}\nENDHDR\n"
+                Path(tmp, "in.pam").write_bytes(header.encode() + raw)
+                for encoder in ("ffmpeg", root / "ffmpeg"):
+                    run(encoder, "-y", "-i", "in.pam", "-pix_fmt", fmt, "out.qoi", cwd=tmp)
+                    for decoder in ("ffmpeg", root / "ffmpeg"):
+                        got = run(decoder, "-i", "out.qoi", "-pix_fmt", fmt, "-f", "rawvideo", "-", cwd=tmp)
+                        if raw != got:
+                            raise ValueError((fmt, w, h, encoder, decoder, len(got)))
+                        count += 1
+                    info = json.loads(run(root / "ffprobe", "-show_entries", "stream=width,height,codec_name",
+                                          "-of", "json", "out.qoi", cwd=tmp))
+                    if info["streams"] != [dict(width=w, height=h, codec_name="qoi")]:
+                        raise ValueError(info)
+    print(f"{count} pixel comparisons and {count // 2} probe checks passed")
+
+
+if __name__ == "__main__":
+    main(Path(sys.argv[1]).resolve())

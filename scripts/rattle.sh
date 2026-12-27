@@ -38,6 +38,7 @@ case "${1:-}" in
   test)
     build
     python3 tests/output_safety.py build/ffmpeg
+    python3 tests/interop.py build
     python3 tests/compare.py --ours build "${@:2}"
     ;;
   bazel) bazel "${@:2}" ;;

@@ -13,6 +13,7 @@ Each case is one of these:
   vp9
 """
 import argparse, math, os, re, shutil, struct, subprocess, sys
+from pathlib import Path
 from array import array
 
 V = "-f lavfi -i testsrc=duration=1:size=320x240:rate=25"
@@ -643,6 +644,7 @@ def main():
     p.add_argument("--ours", required=True)
     p.add_argument("--reference", default="ffmpeg")
     p.add_argument("--work", default="compare-work")
+    p.add_argument("--strict", action="store_true", help="fail on any skipped reference case")
     p.add_argument("--verbose", action="store_true")
     p.add_argument("names", nargs="*")
     a = p.parse_args()
@@ -651,17 +653,21 @@ def main():
     ours = os.path.join(os.path.abspath(a.ours), "ffmpeg") + " -v error -y"
     ref = a.reference + " -v error -nostdin -y -threads 1"
     for f, text in LISTS.items():
-        open(f"{work}/{f}", "w").write(text)
+        Path(work, f).write_text(text)
     # VP9 whose size changes between key frames, which the reference can't make.
     shutil.copy(os.path.join(os.path.dirname(os.path.abspath(__file__)), "resize.ivf"), work)
     done = os.path.join(work, ".setup")
-    if not os.path.exists(done) or open(done).read() != "\n".join(SETUP):
+    if not os.path.exists(done) or Path(done).read_text() != "\n".join(SETUP):
         for s in SETUP:
             r = run(f"{ref} {s.replace(' -i ', ' -i ', 1)}", work)
             if r.returncode:
                 sys.exit(f"setup failed: {s}\n{r.stderr}")
-        open(done, "w").write("\n".join(SETUP))
-    good, bad = 0, []
+        Path(done).write_text("\n".join(SETUP))
+    good, bad, skipped = 0, [], []
+
+    def skip(name, result):
+        skipped.append(name)
+        print("skip", name, "the reference failed:", result.stderr.strip()[:200])
 
     def check(name, ok, why=""):
         nonlocal good
@@ -682,7 +688,7 @@ def main():
         x = run(f"{ref} {args} -bitexact -f framemd5 -", work)
         y = run(f"{ours} {args} -bitexact -f framemd5 -", work)
         if x.returncode:
-            print("skip", name, "the reference failed:", x.stderr.strip()[:200])
+            skip(name, x)
             continue
         fx, fy = frames(x.stdout), frames(y.stdout)
         why = y.stderr.strip()[:300]
@@ -690,20 +696,20 @@ def main():
             k = next((i for i in range(min(len(fx), len(fy))) if fx[i] != fy[i]), min(len(fx), len(fy)))
             same = sum(1 for p, q in zip(fx, fy) if p == q)
             why = f"({same}/{len(fx)} lines agree, ours has {len(fy)})\n     want {fx[k] if k < len(fx) else '-'}\n     got  {fy[k] if k < len(fy) else '-'}"
-        check(name, fx == fy, why)
+        check(name, y.returncode == 0 and fx == fy and fx, why)
     for name, (args, ext) in FILE.items():
         if not chosen(name):
             continue
         x = run(f"{ref} {args} -bitexact ref-{name}.{ext}", work)
         y = run(f"{ours} {args} -bitexact our-{name}.{ext}", work)
         if x.returncode:
-            print("skip", name, "the reference failed:", x.stderr.strip()[:200])
+            skip(name, x)
             continue
         if y.returncode:
             check(name, False, y.stderr.strip()[:300])
             continue
-        bx = open(f"{work}/ref-{name}.{ext}", "rb").read()
-        by = open(f"{work}/our-{name}.{ext}", "rb").read()
+        bx = Path(f"{work}/ref-{name}.{ext}").read_bytes()
+        by = Path(f"{work}/our-{name}.{ext}").read_bytes()
         k = next((i for i in range(min(len(bx), len(by))) if bx[i] != by[i]), min(len(bx), len(by)))
         check(name, bx == by, f"{len(bx)} and {len(by)} bytes, first difference at {k}: {bx[k:k+16].hex()} {by[k:k+16].hex()}")
     for name, (args, ext, mode) in BACK.items():
@@ -729,31 +735,37 @@ def main():
         lossy = mode.startswith("~")
         ok = (lossy or data(x.stdout) == data(z.stdout)) and data(z.stdout) == data(w.stdout) and not z.stderr and data(z.stdout)
         why = "" if ok else f"reference reads it back {'well' if data(x.stdout) == data(z.stdout) else 'wrong'}, ours {'the same' if data(z.stdout) == data(w.stdout) else 'otherwise'}: {z.stderr[:200]} {w.stderr[:200]}"
-        check(name, ok, why)
+        check(name, ok and all(t.returncode == 0 for t in (x, z, w)), why)
     for name, (args, fmt, least) in NEAR.items():
         if not chosen(name):
             continue
         wide = fmt == "s16le" or PCM in args or "-c:a" in args
         out = "-f s16le" if wide else f"-pix_fmt {fmt} -f rawvideo"
         length = None
+        comparisons = []
         if fmt[0] == "@":
             y = run(f"{ours} {args} near.{fmt[1:]}", work)
             plain = "-f s16le" if wide else "-pix_fmt yuv420p -f rawvideo"
             source = re.sub(r" -(c|b|q|crf|qp|profile)(:[av])? \S+", "", args) if wide else YUV
-            run(f"{ref} -i near.{fmt[1:]} {plain} our.raw", work)
-            run(f"{ref} {source} {plain} ref.raw", work)
+            comparisons.append(run(f"{ref} -i near.{fmt[1:]} {plain} our.raw", work))
+            comparisons.append(run(f"{ref} {source} {plain} ref.raw", work))
             if wide:
                 # Formats keep some of the padding, so the length must be that of the reference's own file.
-                run(f"{ref} {args} own.{fmt[1:]}", work)
-                run(f"{ref} -i own.{fmt[1:]} {plain} own.raw", work)
-                length = os.path.getsize(f"{work}/own.raw")
+                comparisons.append(run(f"{ref} {args} own.{fmt[1:]}", work))
+                comparisons.append(run(f"{ref} -i own.{fmt[1:]} {plain} own.raw", work))
+                if not any(t.returncode for t in comparisons):
+                    length = os.path.getsize(f"{work}/own.raw")
         else:
-            run(f"{ref} {args} {out} ref.raw", work)
+            comparisons.append(run(f"{ref} {args} {out} ref.raw", work))
             y = run(f"{ours} {args} {out} our.raw", work)
         if y.returncode:
             check(name, False, y.stderr.strip()[:300])
             continue
-        bx, by = open(f"{work}/ref.raw", "rb").read(), open(f"{work}/our.raw", "rb").read()
+        failed = next((t for t in comparisons if t.returncode), None)
+        if failed:
+            check(name, False, failed.stderr.strip()[:300])
+            continue
+        bx, by = Path(f"{work}/ref.raw").read_bytes(), Path(f"{work}/our.raw").read_bytes()
         d = psnr(bx, by, wide)
         if length is None:
             far = abs(len(bx) - len(by)) > (256 if wide else 0)
@@ -772,17 +784,19 @@ def main():
             fx, fy = ([r.rstrip(",") for r in t.stdout.splitlines()] for t in (x, y))
             rows = [(p, q) for p, q in zip(fx, fy) if p != q]
             why = f"want {rows[0][0]}\n     got  {rows[0][1]}" if rows else y.stderr.strip()[:300]
-            check(full, fx == fy and fx, why)
-    show = "-show_entries packet=stream_index,pts_time,dts_time,duration_time,size:chapter=start_time,end_time:chapter_tags -of csv=p=0"
+            check(full, not (x.returncode or y.returncode) and fx == fy and fx, why)
+    show = "-show_data_hash sha256 -show_entries packet=stream_index,pts_time,dts_time,duration_time,size,data_hash:chapter=start_time,end_time:chapter_tags -of csv=p=0"
     for name, (args, ext) in COPY.items():
         full = f"copy-{name}"
         if not chosen(full):
             continue
-        run(f"{ref} {args} -c copy ref-copy.{ext}", work)
+        original = run(f"{ref} {args} -c copy ref-copy.{ext}", work)
         y = run(f"{ours} {args} -c copy our-copy.{ext}", work)
-        x, z = (run(f"{ref_probe} {show} {p}-copy.{ext}", work).stdout for p in ("ref", "our"))
+        ref_info, our_info = (run(f"{ref_probe} {show} {p}-copy.{ext}", work) for p in ("ref", "our"))
+        x, z = ref_info.stdout, our_info.stdout
+        success = all(t.returncode == 0 for t in (original, y, ref_info, our_info))
         same = sum(1 for p, q in zip(x.splitlines(), z.splitlines()) if p == q)
-        check(full, x == z and x, y.stderr.strip()[:300] or f"{same} of {len(x.splitlines())} packets agree")
+        check(full, success and x == z and x, y.stderr.strip()[:300] or f"{same} of {len(x.splitlines())} packets agree")
     coded = [("h264-" + n, "libx264 " + args, "h264") for n, args in H264.items()]
     coded += [("vp8-" + n, f"libvpx {P420} {args}", "webm") for n, args in VP8.items()]
     coded += [("vp9-" + n, f"libvpx-vp9 {args}", "webm") for n, args in VP9.items()]
@@ -792,18 +806,22 @@ def main():
         make = f"{ref} -f lavfi -i testsrc2=s=176x144:r=25:d=1 -c:v {args}"
         if "-lag-in-frames" in args:
             # Pictures that aren't shown need two passes.
-            run(f"{make} -pass 1 -passlogfile {name} -f null -", work)
+            first = run(f"{make} -pass 1 -passlogfile {name} -f null -", work)
+            if first.returncode:
+                skip(name, first)
+                continue
             make += f" -pass 2 -passlogfile {name}"
         r = run(f"{make} coded-{name}.{ext}", work)
         if r.returncode:
-            print("skip", name, "the reference failed:", r.stderr.strip()[:200])
+            skip(name, r)
             continue
         x = run(f"{ref} -i coded-{name}.{ext} -bitexact -f framemd5 -", work)
         y = run(f"{ours} -i coded-{name}.{ext} -bitexact -f framemd5 -", work)
         fx, fy = frames(x.stdout), frames(y.stdout)
-        check(name, fx == fy and fx, y.stderr.strip()[:300])
-    print(f"{good} passed, {len(bad)} failed")
-    sys.exit(1 if bad else 0)
+        check(name, not (x.returncode or y.returncode) and fx == fy and fx, y.stderr.strip()[:300])
+    print(f"{good} passed, {len(bad)} failed, {len(skipped)} skipped")
+    sys.exit(1 if bad or not good or (a.strict and skipped) else 0)
 
 
-main()
+if __name__ == "__main__":
+    main()
