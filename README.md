@@ -1,11 +1,21 @@
 # rattle-ffmpeg
 
-`ffmpeg` and `ffprobe`, written from scratch in [Rattle](https://github.com/anthropics/rattle). It takes FFmpeg's command lines, and uses no library but Rattle's own. No code comes from FFmpeg.
+Independent implementations of the `ffmpeg` and `ffprobe` command-line tools in [Rattle](https://github.com/anthropics/rattle). They run without FFmpeg libraries or subprocesses. This research project explores how much of a multimedia pipeline can be checked by machine.
+
+**Experimental.** Rattle is an unaudited research preview. A successful verified build establishes memory safety under [specific assumptions](VERIFICATION.md). Codec conformance and resource limits are separate concerns. Keep the tools separate from your system FFmpeg.
+
+[Compatibility](COMPATIBILITY.md) · [Proof coverage](VERIFICATION.md) · [Benchmarks](BENCHMARKS.md) · [Contributing](CONTRIBUTING.md)
+
+## Try it
+
+Use a successful push run under **Actions → Verify and compare**. Download and unzip the Linux artifact, then extract the tarball in an empty directory. Run `sha256sum -c SHA256SUMS` there. To reproduce the checks locally, follow [Building](#building).
+
+With a local recording named `talk.mkv`, try the following commands.
 
 ```sh
 build/ffmpeg -i talk.mkv -vf scale=1280:-2,fps=30 -c:v h264 -crf 23 -c:a aac talk.mp4
 build/ffmpeg -ss 90 -t 10 -i talk.mp4 -c copy part.mkv
-build/ffmpeg -i in.mp4 -filter_complex "[0:v]split[a][b];[b]hflip[c];[a][c]hstack" out.gif
+build/ffmpeg -i talk.mp4 -filter_complex "[0:v]split[a][b];[b]hflip[c];[a][c]hstack" out.gif
 build/ffprobe -show_streams -of json talk.mp4
 ```
 
@@ -21,7 +31,7 @@ build/ffprobe -show_streams -of json talk.mp4
 
 Streams that it can't decode, such as AV1, can still be copied between containers. `build/ffmpeg -codecs`, `-formats` and `-filters` list everything.
 
-It lacks 10-bit video, interlaced H.264, HEVC, AV1, a VP9 encoder, HE-AAC, a Vorbis encoder, subtitles that are pictures, devices, the network and hardware. It uses one thread. With one thread too, FFmpeg decodes H.264 and VP9 two to three times as fast, and encodes H.264 five times as fast, as it has code for each processor.
+It lacks 10-bit video, interlaced H.264, HEVC, AV1, a VP9 encoder, HE-AAC, a Vorbis encoder, subtitles that are pictures, devices, the network and hardware. It uses one thread.
 
 ## Folders
 
@@ -40,46 +50,36 @@ They are named as in FFmpeg. Each library is a crate.
 
 ## Building
 
-You need Bazel, whose version is in `.bazelversion`, and a checkout of Rattle with its compiler in `rattle/build/rattle`. Rattle's README says how to build that, which takes several hours.
+Use Linux x86-64 with AVX2, GCC, curl, Git, Python 3 and GNU tools. Allow at least 16 GiB of memory for a cold build, preferably more. Tests also require stock FFmpeg and ffprobe on PATH.
+
+The installer checks the Bazel binary, community toolchain archive and compiler against pinned SHA-256 values. It prints an export command. These paths assume you used the directory below.
 
 ```sh
-export RATTLE_HOME=~/rattle
-scripts/rattle.sh build    # proves both programs, and writes build/ffmpeg and build/ffprobe
-scripts/rattle.sh prove    # proves only libavproved, for when you change it
-scripts/rattle.sh test     # builds, and compares with the FFmpeg on your PATH
+scripts/install-tools.sh "$HOME/tools"
+export BAZEL="$HOME/tools/bazel"
+export RATTLE_HOME="$HOME/tools/rattle-0.2.0-linux-x86_64"
+export BAZEL_FLAGS=--jobs=2
+scripts/rattle.sh build
+build/ffmpeg -version
+build/ffprobe -version
 ```
 
-On 4 cores the first build takes about 8 minutes for Rattle's own library, and 4 for this.
-
-From the root of this repository, `pnpm nx run rattle-ffmpeg:rattle-build` does the same, and so do `rattle-prove` and `rattle-test`. CI has no Rattle, so it runs none of them.
+The [community distribution](https://github.com/rattle-tools/rattle-toolchain/releases/tag/v0.2.0) packages upstream `3237c1496bb7566637d2bacf51c67d8c984d4e56`. To bootstrap independently, follow [upstream's instructions](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/README.md#building-from-source) and set `RATTLE_HOME` to that checkout. Use Bazel 9.3.1.
 
 ## What is proved
 
-`build` fails unless Rattle proves the following. It assumes that what [Rattle's threat model](https://github.com/anthropics/rattle/blob/main/rattle/docs/THREAT_MODEL.md) lists as trusted is right.
-
-- **Both programs are memory safe.** They have no undefined behavior for any input, so not even a file that was made to do harm gets them to read or write outside their own memory. No crate is left out, and no axiom is added. They can still stop: when a number or an index goes out of range because of a bug, or when memory runs out.
-- **`libavproved` is correct.** Its functions do what their contracts say, always end and never panic. They escape H.264 units, take the escapes out again, compute Adler-32, and turn signed numbers into H.264's codes and back.
-
-That the codecs, containers and filters give the right results is tested, and not proved.
-
-This was last checked with Rattle at commit `3237c1496`, whose compiler had the SHA-256 `f33002fb…47e0`, and all 512 tests passed on the programs that it built.
+Both programs build with proof checking enabled. [VERIFICATION.md](VERIFICATION.md) separates program-wide guarantees from the stronger contracts for selected functions. Run `scripts/rattle.sh prove` for the smaller contract library check.
 
 ## Testing
 
-`tests/compare.py` runs the same commands with this and with the `ffmpeg` and `ffprobe` on your `PATH`, on files that the latter make. It was written against version 6.1.1. Decoders, filters, copies and lossless codecs must give the same bytes and times. Lossy encoders are compared by how close they come to the input. Names choose cases, and may end in `*`:
-
 ```sh
+python3 -m unittest discover -s tests
+scripts/rattle.sh test --strict
 scripts/rattle.sh test 'h264*' 'srt*'
 ```
 
-Known differences from FFmpeg:
+The [comparison suite](tests/compare.py) generates fixtures and compares both tools against FFmpeg 6.1.1. See [compatibility](COMPATIBILITY.md) for tolerances and differences. CI verifies both binaries, runs the tests and retains reports. Successful pushes also package binaries, tool versions, checksums and notices.
 
-- `testsrc2`, `mandelbrot`, `gradients` and `life` draw their own pictures.
-- Scaled pictures differ a little, as they do between FFmpeg's own versions for different processors.
-- Errors exit with 1, not with FFmpeg's several codes.
-- `-ss` before a TS file can start at another packet.
-- Opus voices are brought up to 48 kHz as in libopus, whose decoder the tests ask for. FFmpeg's own decoder does it in another way. Lost packets are silent.
+## License
 
-## Credits
-
-The tables that the standards define were checked against openh264 and libvpx (BSD), oxideav-aac, chelys-mp3 and oxideav-mp3 (MIT), filmcraft-aac and filmcraft-mpa (MIT or Apache 2.0), and puremp3 (MIT or CC0). The VP8 encoder's transform rounds as libvpx does. Opus was written by reading libopus, and VP9 by reading libvpx, and both have their tables. Their licenses (BSD) are `libavcodec/COPYING.opus` and `libavcodec/COPYING.vpx`. None of them is needed to build or run this.
+Original code is licensed under [Apache-2.0](LICENSE). See [third-party credits and notices](THIRD_PARTY.md). This project is independent of FFmpeg and Anthropic.
