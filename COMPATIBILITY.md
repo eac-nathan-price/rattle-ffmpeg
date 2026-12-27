@@ -23,6 +23,17 @@ interoperability still run. The differential runner rejects zero successful
 cases. Strict mode also rejects any skipped reference case. Start a fresh
 work directory with `--work DIR` when changing the reference build.
 
+## Limiting packet inspection
+
+```sh
+build/ffprobe -v error -read_intervals '%+#5' -select_streams v:0 \
+  -show_entries packet=stream_index,pts -of json clip.mp4
+```
+
+The limit counts selected packets across streams, before decoding. Time-based
+and multi-interval requests are rejected. The count does not bound the bytes
+needed to open a container, buffer stdin or find a selected packet.
+
 ## Known differences
 
 

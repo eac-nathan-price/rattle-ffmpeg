@@ -459,6 +459,9 @@ NEAR = {
 # What ffprobe says must be the same to the letter. `%` stands for the file.
 STREAMS = "-show_format -show_streams"
 PROBE = {
+    "limit": ("-read_intervals %+#3 -show_entries packet=stream_index,pts -of csv %", "av.mp4 av.mkv"),
+    "limit-video": ("-read_intervals %+#5 -select_streams v:0 -show_entries packet=stream_index,pts -of json %", "av.mp4 av.mkv"),
+    "limit-count": ("-read_intervals %+#4 -count_packets -show_entries stream=index,nb_read_packets -of csv %", "av.mp4 stereo.wav"),
     "default": (f"{STREAMS} %", "av.mp4 av.mkv stereo.mp3 stereo.wav s24.wav ima.wav alaw.wav stereo.flac rgb1.png vorbis.ogg opus.ogg opus.mp4 opus.webm flac.ogg vp8.webm vp9.webm sub.srt sub.vtt sub.ass sub.mkv"),
     "json": (f"{STREAMS} -of json %", "av.mp4 stereo.wav"),
     "json-compact": (f"{STREAMS} -of json=c=1 %", "av.mkv stereo.wav"),
@@ -779,7 +782,7 @@ def main():
             full = f"probe-{name}-{f}"
             if not chosen(full):
                 continue
-            x, y = (run(f"{p} {args.replace('%', f)}", work) for p in (ref_probe, our_probe))
+            x, y = (run(f"{p} {args.removesuffix('%') + f}", work) for p in (ref_probe, our_probe))
             # Side data, which ours doesn't show, leaves commas behind.
             fx, fy = ([r.rstrip(",") for r in t.stdout.splitlines()] for t in (x, y))
             rows = [(p, q) for p, q in zip(fx, fy) if p != q]

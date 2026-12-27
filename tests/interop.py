@@ -42,6 +42,12 @@ def main(root):
                                           "-of", "json", "out.qoi", cwd=tmp))
                     if info["streams"] != [dict(width=w, height=h, codec_name="qoi")]:
                         raise ValueError(info)
+        for interval in ("%+#-1", "%+#invalid", "1%2", "%+#1,%+#2"):
+            result = subprocess.run([root / "ffprobe", "-v", "error", "-read_intervals",
+                                     interval, "-show_packets", "out.qoi"], cwd=tmp,
+                                    capture_output=True, timeout=10)
+            if result.returncode != 1 or result.stdout or not result.stderr:
+                raise ValueError(("expected a diagnostic for unsupported interval", interval, result))
     print(f"{count} pixel comparisons and {count // 2} probe checks passed")
 
 

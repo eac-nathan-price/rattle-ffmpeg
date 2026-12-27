@@ -99,6 +99,7 @@ struct Request {
     frames: bool,
     count_packets: bool,
     count_frames: bool,
+    packet_limit: usize,
     select: String,
     writer: String,
     /// For each section, the fields that were asked for. No fields means all.
@@ -117,6 +118,7 @@ pub fn main(args: &[String]) -> i32 {
         frames: false,
         count_packets: false,
         count_frames: false,
+        packet_limit: usize::MAX,
         select: String::new(),
         writer: "default".to_string(),
         entries: Vec::new(),
@@ -165,8 +167,8 @@ fn read(args: &[String], r: &mut Request) -> Result<bool> {
             "count_frames" => r.count_frames = true,
             "hide_banner" => banner = false,
             "show_programs" => r.programs = true,
-                    "show_chapters" => r.chapters = true,
-                    "show_error" | "show_private_data" | "private" | "noprivate"
+            "show_chapters" => r.chapters = true,
+            "show_error" | "show_private_data" | "private" | "noprivate"
             | "bitexact" | "show_data" | "unit" | "prefix" | "sexagesimal" | "pretty" => {}
             "h" | "help" | "?" => {
                 println!("usage: ffprobe [OPTIONS] INPUT_FILE\n");
@@ -174,6 +176,7 @@ fn read(args: &[String], r: &mut Request) -> Result<bool> {
                 println!("  -show_entries section=field,field:section=...          only some fields");
                 println!("  -select_streams spec                                   only some streams");
                 println!("  -of default|json|csv|compact|flat|ini                  how to write it");
+                println!("  -read_intervals %+#N                                   inspect at most N selected packets");
                 println!("  -count_packets -count_frames                           count while reading");
                 return Ok(false);
             }
@@ -197,7 +200,16 @@ fn read(args: &[String], r: &mut Request) -> Result<bool> {
                     | "pix_fmt" | "s" | "loop" | "start_number" | "pattern_type" | "ch_layout" => {
                         r.group.opts.push(Opt { name: name.to_string(), spec: String::new(), value: v });
                     }
-                    "probesize" | "analyzeduration" | "threads" | "read_intervals" | "fflags" | "o" => {}
+                    "read_intervals" => {
+                        if !v.starts_with("%+#") {
+                            return fail("Only -read_intervals %+#N is supported".to_string());
+                        }
+                        r.packet_limit = match v[3..].parse::<usize>() {
+                            Ok(n) => n,
+                            Err(_) => return fail(format!("Invalid packet count in '{}'", v)),
+                        };
+                    }
+                    "probesize" | "analyzeduration" | "threads" | "fflags" | "o" => {}
                     other => return fail(format!("Unrecognized option '{}'.", other)),
                 }
             }
@@ -611,11 +623,18 @@ fn run(r: &Request) -> Result<()> {
         for s in &c.streams {
             leads.push(c.lead(s));
         }
-        while let Some(p) = d.next_packet()? {
+        // Count across selected streams and stop before requesting another packet.
+        let mut remaining = r.packet_limit;
+        while remaining > 0 {
+            let p = match d.next_packet()? {
+                Some(packet) => packet,
+                None => break,
+            };
             let i = p.stream;
             if i >= selected.len() || !selected[i] {
                 continue;
             }
+            remaining -= 1;
             read_packets[i] += 1;
             if r.packets {
                 packets.push(packet_section(&p, &c.streams[i]));
