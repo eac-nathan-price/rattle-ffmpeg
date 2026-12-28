@@ -85,10 +85,13 @@ tags ch (suc n) (x ∷ rest) = tags ch n rest
 abbrev pub marker : List ℕ
 marker = 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 1 ∷ []
 
-abbrev pub image : ℕ → ℕ → ℕ → List ℕ → List ℕ
-image w h ch body =
+abbrev pub header : ℕ → ℕ → ℕ → List ℕ
+header w h ch =
   113 ∷ 111 ∷ 105 ∷ 102 ∷ 0 ∷ 0 ∷ (w / 256) ∷ (w % 256) ∷
-  0 ∷ 0 ∷ (h / 256) ∷ (h % 256) ∷ ch ∷ 0 ∷ (body ++ marker)
+  0 ∷ 0 ∷ (h / 256) ∷ (h % 256) ∷ ch ∷ 0 ∷ []
+
+abbrev pub image : ℕ → ℕ → ℕ → List ℕ → List ℕ
+image w h ch body = header w h ch ++ (body ++ marker)
 
 abbrev pub payload : List ℕ → List ℕ
 payload xs = take (length xs - 22) (drop 14 xs)
@@ -243,3 +246,69 @@ extent bytes left =
 abbrev pub earliest : ℤ → List ℤ → ℤ
 earliest t [] = t
 earliest t (x ∷ xs) = earliest (cond (is_below x t) x t) xs
+
+-- Active bytes of a strided RGB24 or RGBA frame. Last-row padding is optional.
+abbrev pub valid-plane : ℕ → ℕ → ℕ → ℕ → ℕ → Bool
+valid-plane size stride w h ch =
+  ltb 0 w && ltb 0 h && (eqb ch 3 || eqb ch 4) && leb (w * ch) stride &&
+  leb ((h - 1) * stride + w * ch) size
+
+abbrev pub sample : List ℕ → ℕ → ℕ → Pixel
+sample xs at ch = px (get_or xs at 0) (get_or xs (at + 1) 0) (get_or xs (at + 2) 0)
+  (cond (eqb ch 4) (get_or xs (at + 3) 0) 255)
+
+abbrev pub raster : List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → List Pixel
+raster _ _ _ _ _ zero = []
+raster xs stride w ch i (suc n) =
+  sample xs (i / w * stride + i % w * ch) ch ∷ raster xs stride w ch (i + 1) n
+
+abbrev pub flatten : ℕ → List Pixel → List ℕ
+flatten _ [] = []
+flatten ch (q ∷ qs) =
+  q.0 ∷ q.1 ∷ q.2 ∷ cond (eqb ch 4) (q.3 ∷ flatten ch qs) (flatten ch qs)
+
+-- A seek can pass EOF. Short exact reads fail without consuming input.
+abbrev pub admitted : ℕ → ℕ → ℕ → Bool → Bool
+admitted size at n exact = not exact || leb n (size - at)
+
+abbrev pub fetched : ℕ → ℕ → ℕ → Bool → ℕ
+fetched size at n exact = cond (admitted size at n exact) (min n (size - at)) 0
+
+abbrev pub cursor-after : ℕ → ℕ → ℕ → Bool → Bool → ℕ
+cursor-after size at n exact peek = at + cond peek 0 (fetched size at n exact)
+
+abbrev pub portion : List ℕ → ℕ → ℕ → Bool → List ℕ
+portion xs at n exact = take (fetched (length xs) at n exact) (drop at xs)
+
+abbrev pub signed-limbs : Bool × ℕ × ℕ → ℤ
+signed-limbs x =
+  let v = pos (x.1 * 2 ^ 64 + x.2) in cond x.0 (pos 0 -ℤ v) v
+
+abbrev pub Head : Type 0
+Head = ℤ × ℤ × ℤ × ℕ
+
+abbrev pub earlier : Head → Head → Bool
+earlier x y = is_below (x.0 *ℤ x.1 *ℤ y.2) (y.0 *ℤ y.1 *ℤ x.2)
+
+abbrev pub select-head : Head → List Head → Head
+select-head best [] = best
+select-head best (x ∷ xs) = select-head (cond (earlier x best) x best) xs
+
+abbrev pub correctable : ℤ → ℤ → ℤ → Bool
+correctable t lo hi =
+  not (is_below hi lo) && not (is_below t (lo +ℤ lo -ℤ hi)) && not (is_below (hi +ℤ hi -ℤ lo) t)
+
+abbrev pub clamp-time : ℤ → ℤ → ℤ → ℤ
+clamp-time t lo hi = cond (is_below t lo) lo (cond (is_below hi t) hi t)
+
+abbrev pub sample-clock : ℤ → ℤ → ℤ → ℤ → ℕ → ℤ
+sample-clock t a b rate mode =
+  cond (is_below (least 64) t)
+    (cond (not (is_below a (pos 1)) && not (is_below (pos 1) a) &&
+           not (is_below b rate) && not (is_below rate b))
+      t (signed-scale t (a *ℤ rate) (b *ℤ pos 1) mode)) t
+
+abbrev pub edge : ℤ → ℤ → ℤ → ℤ → ℕ → ℤ
+edge t a b rate mode =
+  let doubled = cond (eqb mode 0) (t +ℤ t -ℤ pos 1) (t +ℤ t +ℤ pos 1) in
+  signed-scale (sample-clock doubled a b rate mode) (pos 1) (pos 2) mode

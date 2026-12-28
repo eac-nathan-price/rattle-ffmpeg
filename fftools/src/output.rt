@@ -543,22 +543,17 @@ impl OutputFile {
     }
 
     fn pairwise_head(&self, all: bool) -> Option<usize> {
-        let mut best: Option<usize> = None;
+        let mut heads = Vec::new();
         for (i, stream) in self.streams.iter().enumerate() {
             if let Some(p) = stream.queue.front() {
-                if let Some(j) = best {
-                    let q = self.streams[j].queue.front()?;
-                    if compare_ts(p.dts, self.infos[i].time_base, q.dts, self.infos[j].time_base) < 0 {
-                        best = Some(i);
-                    }
-                } else {
-                    best = Some(i);
-                }
+                let tb = self.infos[i].time_base;
+                heads.push((p.dts, tb.num, tb.den, i));
             } else if !all && !stream.done {
                 return None;
             }
         }
-        best
+        if heads.is_empty() { return None; }
+        Some(avproved::fallback_head(heads[0], &heads[1..]).3)
     }
 
     /// When a packet is shown, not counting the start of a sound that is left out.
@@ -782,15 +777,11 @@ fn retime(p: &mut Packet, from: Rational, to: Rational, i: &StreamInfo, expected
         let each = Rational::new(1, i.sample_rate as i64);
         let mut time = rescale(p.dts, from, each);
         let mut out = rescale(p.dts, from, to);
-        if *expected != NOPTS && count > 0 && compare_ts(1, from, 1, to) > 0
-            && p.dts > i64::MIN / 2 && p.dts <= i64::MAX / 2 {
-            let low = rescale_with(2 * p.dts - 1, from, each, Rounding::Down) >> 1;
-            let ceil = rescale_with(2 * p.dts + 1, from, each, Rounding::Up);
-            let high = (ceil >> 1) + (ceil & 1);
-            let expected_time = *expected as i128;
-            if low <= high && expected_time >= 2 * low as i128 - high as i128
-                && expected_time <= 2 * high as i128 - low as i128 {
-                time = (*expected).clamp(low, high);
+        if *expected != NOPTS && count > 0 && compare_ts(1, from, 1, to) > 0 {
+            let (accepted, corrected) = avproved::audio_correction(
+                p.dts, *expected, from.num, from.den, i.sample_rate as i64);
+            if accepted {
+                time = corrected;
                 out = rescale(time, each, to);
             }
         }

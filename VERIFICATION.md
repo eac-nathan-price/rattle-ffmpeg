@@ -32,6 +32,10 @@ resource assumptions.
 | `box_header` | A successful peek yields the cursor prescribed by the header bytes, clamped to EOF | Assumes bytes are from the current file offset |
 | `wide_div`, `wide_scale`, `retime_stamp` | Exact quotient and remainder up to saturation, signed rounding, missing timestamp and identity rules | Modes 0 through 2. The 126-bit bounds on the wide factors follow from the two signed 64-bit time bases |
 | `common_factor`, `queue_tick`, `queue_min`, `queue_index` | Exact nonzero clock factors, waiting and EOF sentinels, first minimum in stream order | Assumes an accurate snapshot of queue heads |
+| `encode_plane`, `pixel_bytes` | Exact raster, file framing, pixel count and RGB24 or RGBA conversion | Requires valid dimensions and storage for every active row |
+| `source_plan`, `source_bytes` | Exact reads, partial reads, peek and cursor behavior for a byte slice | Assumes the backing bytes are stable |
+| `head_before`, `fallback_head` | Signed cross-products and stable minimum selection | Positive time-base denominators for the ordering theorem |
+| `audio_correction` | Acceptance interval and corrected sample clock, with rejection before doubling can overflow | Caller determines sample rate and eligibility |
 | `qoi_delta` | Chooses the biased DIFF, LUMA or RGB tag and exact LUMA payload | Caller handles alpha changes, runs and cache hits |
 | `qoi_index` | QOI weighted RGBA sum modulo 64 is a valid slot | Optimal index selection is outside this contract |
 | `read_bits`, `read_bit`, `past_end` | Zero-padded MSB/LSB windows, exact extraction, saturating cursor advance, overread iff cursor exceeds the mathematical bit length | Fields up to 32 bits. The one-bit shortcut is MSB-first |
@@ -70,21 +74,27 @@ The compressed path has three layers.
    equal the full decoding. A run covering the requested limit can finish
    its opcode. The reader proves both prefix correctness and that every
    returned pixel comes from the decoding.
-3. [`compressed_roundtrip`](libavproved/src/lib.rt) calls the same
-   `compressed_file` and `read_compressed` functions used by the codec.
-   Its unconditional postcondition is `result ≡ raw.now`. The proof uses
-   the byte bounds on each component, the 14-byte header and eight-byte
-   marker. The composition supplies the original vector length explicitly.
+3. [`compressed_roundtrip`](libavproved/src/lib.rt) composes the vector
+   encoder and reader with the unconditional postcondition
+   `result ≡ raw.now`. The production plane encoder and vector encoder
+   share `encode_step`. Its continuation contract quantifies over every
+   possible remaining list of pixels.
 
-The [frame adapter](libavcodec/src/image.rt) still checks dimensions,
-chooses the literal shortcut, walks strided rows and converts between
-RGB24 or RGBA and a temporary four-byte-per-pixel vector. Those operations,
-header consistency and rejection of malformed files are outside the
-round-trip theorem. The compressed reader now excludes the final eight
-bytes from the opcode stream. A truncated file that relied on those bytes
-for pixels can fail earlier. [Interoperability tests](tests/interop.py) compare
-compressed bytes to an independent signed-delta encoder and decode files
-in both directions with FFmpeg.
+The [frame adapter](libavcodec/src/image.rt) passes the original plane to
+`encode_plane`. This writes the header, compressed bytes and marker into
+one buffer. It avoids a full RGBA staging vector and a second copy of the
+encoded body. `valid_plane` checks the dimensions, channels, minimum stride
+and actual extent through the last active byte. Padding after the final
+row is optional. The adapter also checks plane metadata and restricts
+strides to 32 bits. `plane-bound` puts every channel inside the backing
+slice. The file decodes to the specified raster of exactly width times
+height pixels, with opaque alpha synthesized for RGB24.
+
+The decoder still materializes tuples. `pixel_bytes` proves the byte
+layout and length of the selected prefix. External header validation,
+choice of literal shortcut and assembly of the final frame object remain
+outside the proof. [Tests](tests/interop.py) check compressed bytes and
+cross-decode files with FFmpeg.
 
 ### Bit streams
 
@@ -100,11 +110,17 @@ the corresponding masked field in either order. `field-readback` proves
 the same result through the reader window after zero padding. By induction,
 `snapshot-sequence` recovers every field in a legal sequence when observing
 each prefix with zero padding and continuing with the live unpadded
-register. Reading every field from one final buffer is a stronger property.
-The wrapper tests exercise this at every legal offset and width and over
-4,096 mixed operations.
+register.
 
-### MP4
+`final-field` proves the stronger preservation property bit by bit.
+Starting at any legal register state, every bit of the next field can
+be read at its stream position in the buffer returned by `finish` after
+an arbitrary legal suffix. `keeps-register` handles later writes that
+share a byte with the earlier field. The model uses the production
+packing and emission specifications in both bit orders. The wrapper
+tests also exercise the actual window reader over 4,096 mixed operations.
+
+### Input and MP4
 
 The [parser](libavformat/src/mov.rt) uses `box_ranges` for nested regions.
 For each top-level box it peeks up to 16 bytes. `box_header` decodes the
@@ -115,9 +131,19 @@ An incomplete extended header produces an I/O error in the caller.
 Given the successful peeks in order, `replay` relates cursor advancement
 to `visit`. The `visit-bound` theorem limits the number of visited boxes.
 `complete` gives the exact cumulative starts when all extents fit.
-These claims assume the [source](libavutil/src/io.rt) supplies the bytes
-requested at each offset and honors seeks. They do not verify the OS,
-track interpretation or payload allocation policy.
+
+The [source](libavutil/src/io.rt) uses a common plan for bulk reads,
+short reads and peeks. `source_bytes` returns a slice of a single backing
+array. `trace` models sequences of reads, seeks and backing-store errors
+on that same array. `read-partition` shows that the bytes consumed plus
+the remaining suffix reconstruct the original suffix. `retry` and
+`seek-trace` prove cursor behavior on peeks, errors and repositioning.
+After a seek past EOF, a partial read returns no bytes and a positive
+exact read fails. Neither changes the offset.
+
+The file path commits its cursor only after a successful fill. The
+mapping of file windows to immutable bytes, OS calls, individual byte
+fast paths and track interpretation are still assumptions or tested code.
 
 ### Time bases and muxing
 
@@ -138,21 +164,35 @@ collide with either queue sentinel. `queue_index` selects the first
 minimum. `next-order` preserves the lower bound if each replacement head
 respects it. This requires sorted input queues.
 
-If the common clock or a factor does not fit, the muxer falls back to
-pairwise comparison. `wide_product` proves exact reconstruction of the
-192-bit magnitude used there. Sign handling and the fallback scan,
-queue mutation and audio continuity adjustments remain outside that
-proof. [Tests](tests/conformance.py) compare packet order, PTS, DTS,
-duration and size with FFmpeg for delayed audio and reordered frames.
+When a common clock cannot be represented, `signed_product` reconstructs
+the signed cross-product from three 64-bit magnitudes. `head_before`
+compares these exactly. `fallback_head` implements the stable scan.
+`clock-transitive`, `winner-bound` and `fallback-minimum` prove the
+result is no later than any supplied candidate for positive denominators.
+
+The queue model uses a lower bound from the last dispatch. `enqueue-order`
+requires the new timestamp to respect the tail, or the last dispatch
+for an empty queue. `dequeue-order` advances the bound to the removed
+head. `untouched-order` propagates the bound to every other sorted queue
+whose head is no earlier. These theorems concern FIFO operations and
+their preconditions. The Rust-dialect queue mutations and upstream
+monotonicity are not independently certified.
+
+For eligible audio packets, `audio_correction` resolves the two
+half-tick boundaries with directed rounding. It rejects unsafe doubling.
+`correct_drift` accepts the expected sample position within one interval
+width on either side, clamps it into the interval and leaves an in-range
+position unchanged. Sample counting, eligibility and updating the next
+expected position are caller responsibilities. [Tests](tests/conformance.py)
+compare packet order, PTS, DTS, duration and size with FFmpeg.
 
 ## Remaining work
 
-1. Verify frame layout conversion and dimension consistency, and reduce
-   temporary QOI memory use without losing the loop contracts.
-2. Prove that later writes preserve earlier fields in the final byte buffer.
-3. Model source reads, seeks and errors against a single backing byte array.
-4. Verify the fallback queue scan, audio drift correction and preservation
-   of queue ordering across enqueue and dequeue.
+1. Stream QOI decoding into packed rows and verify external header validation.
+2. Connect the bit-by-bit final-buffer theorem to the full cursor-based reader.
+3. Relate file-window refills and the single-byte fast path to the backing array.
+4. Connect concrete FIFO mutations and audio sample counts to the ordering
+   and correction preconditions.
 
 Review every contract for missing preconditions and vacuous success cases.
 Never disable verification or introduce axioms to make a build pass.

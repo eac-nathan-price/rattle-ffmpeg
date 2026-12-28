@@ -1,6 +1,19 @@
 from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
+from RattleIntegers.Integer use positive_part, negative_part, negsuc
+from native.Nat use le_of_mul-le-mul_right
+from Rattle.avproved.specs use Head, earlier, select-head, signed-limbs
+from Rattle.avproved.specs use portion, admitted, cursor-after, fetched
+from native.List use take-append-drop, length-drop
+from native.Bits use test_bit
+from native.Bits use test_bit-mul-two-pow-add_of_lt, test_bit-mul-two-pow-add_of_le, test_bit-mod-two-pow, test_bit-div-two-pow, test_bit-mul-two-pow
+from native.List use get_or-append, get_or-append_right
+from Rattle.avproved.crate.needs use encode_plane-returns-clause-decoded-goal, encode_plane-returns-clause-dimensions-goal
+from Rattle.avproved.specs use valid-plane
+from native.Nat use mul-le-mul_left
+from Rattle.avproved.crate.needs use encode_plane-loop-i-preserved-goal
+from Rattle.avproved.specs use raster, sample, flatten, header
 from Rattle.avproved.crate.needs use queue_index-returns-clause-ready-goal
 from Rattle.avproved.crate.needs use retime_stamp-returns-clause-convert-goal
 from Rattle.core.specs.Numbers.Int use magnitude
@@ -23,7 +36,7 @@ from native.List use take-length, length-take, take_of_length-le
 from Rattle.avproved.crate.needs use decode_pixels-loop-at-preserved-goal, decode_pixels-returns-clause-pixels-goal
 from Rattle.avproved.specs use decode, unpack-tag
 from native.List use drop-eq-get_or-cons, get_or-drop, drop-drop, drop_of_length-le, take-append_of_le
-from Rattle.avproved.crate.needs use encode_pixels-loop-q-preserved-goal
+from Rattle.avproved.crate.needs use encode_step-returns-clause-continuation-goal
 from Rattle.avproved.crate.needs use recall-returns-goal
 from Rattle.avproved.specs use encode, Pixel, px, norm, slot, same, copies, lookup, save, read, choose, token, flush, after, compress
 from std.List use reverse-cons, reverse-reverse
@@ -391,21 +404,19 @@ next-order (x ∷ xs) prev t h lower =
 pub recall-returns {𝓁} : recall-returns-goal {𝓁}
 recall-returns known = grind (get_elem?-eq-get_or known.args.cache.now (px 0 0 0 0) {n = known.args.i})
 
-pub encode_pixels-loop-q-preserved {𝓁} : encode_pixels-loop-q-preserved-goal {𝓁}
-encode_pixels-loop-q-preserved known =
-  let q = known.in-Some.field-0.now in
+pub encode_step-returns-clause-continuation {𝓁} : encode_step-returns-clause-continuation-goal {𝓁}
+encode_step-returns-clause-continuation known xs =
+  let s = known.args in
+  let q = s.q in
   let e : norm q ≡ q = grind in
-  let s = known.loop-q in
-  let xs = known.borrow-next.new in
-  let h : s.out ++ compress s.primed s.p s.cache s.run (q ∷ xs) ≡ encode known.args.raw.now = grind in
-  let d = after s.run s.p s.cache in
+  let d = after s.run s.p s.cache.old in
   let t = token s.primed s.p d q in
   let rest = compress (s.primed || eqb (slot q) 53) q (save d q) 0 xs in
-  let no-run = append_assoc s.out t rest in
-  let with-run = append_assoc (s.out ++ ((191 + s.run) ∷ [])) t rest in
-  let flushed = save s.cache s.p in
-  grind (append_assoc s.out (253 ∷ []) (compress s.primed s.p flushed 0 xs),
-         append_assoc s.out ((191 + s.run) ∷ [])
+  let no-run = append_assoc s.out.old t rest in
+  let with-run = append_assoc (s.out.old ++ ((191 + s.run) ∷ [])) t rest in
+  let flushed = save s.cache.old s.p in
+  grind (append_assoc s.out.old (253 ∷ []) (compress s.primed s.p flushed 0 xs),
+         append_assoc s.out.old ((191 + s.run) ∷ [])
            (token s.primed s.p flushed q ++
             compress (s.primed || eqb (slot q) 53) q (save flushed q) 0 xs))
 
@@ -736,3 +747,282 @@ snapshot-sequence (f ∷ fs) le cursor acc legal bounded =
   let head = field-readback acc count width v le (omega) (grind) bounded in
   let rest = snapshot-sequence fs le (cursor + width) tail (grind) fits-tail in
   grind
+
+pub encode_plane-loop-i-preserved {𝓁} : encode_plane-loop-i-preserved-goal {𝓁}
+encode_plane-loop-i-preserved known =
+  let a = known.args in
+  let i = known.loop-i.i in
+  let n = known.count.result - (i + 1) in
+  let rest = raster a.xs.now a.stride a.w a.ch (i + 1) n in
+  let e : known.count.result - i ≡ suc n = grind in
+  let h : raster a.xs.now a.stride a.w a.ch i (suc n) ≡ known.sample_at-q.result ∷ rest = grind in
+  grind (known.encode_step-next.ensures.continuation rest)
+
+-- Every channel lookup is inside the active part of its row, including
+-- when the caller has omitted padding after the final row.
+pub plane-bound : (size stride w h ch i : ℕ) →
+  valid-plane size stride w h ch ≡ true → i < w * h →
+  i / w * stride + i % w * ch + ch ≤ size
+plane-bound size stride w h ch i valid inside =
+  let y : i / w < h = grind (div-mul-le_self i w, mul_comm w h,
+    λ (e : h ≤ i / w). mul-le-mul_right w e) in
+  let y-bound : i / w ≤ h - 1 = omega in
+  let row = mul-le-mul_right stride y-bound in
+  let col = mul-le-mul_right ch (mod-lt i {m = w} (grind)) in
+  grind (suc-mul (i % w) ch)
+
+pub raster-size : (xs : List ℕ) (stride w ch i n : ℕ) →
+  length (raster xs stride w ch i n) ≡ n
+raster-size xs stride w ch i zero = refl
+raster-size xs stride w ch i (suc n) = grind (raster-size xs stride w ch (i + 1) n)
+
+pub raster-bytes : (xs : List ℕ) (stride w ch i n : ℕ) →
+  ((j : ℕ) → get_or xs j 0 < 256) →
+  map norm (raster xs stride w ch i n) ≡ raster xs stride w ch i n
+raster-bytes xs stride w ch i zero bounded = refl
+raster-bytes xs stride w ch i (suc n) bounded =
+  let at = i / w * stride + i % w * ch in
+  let e : norm (sample xs at ch) ≡ sample xs at ch =
+    grind (bounded at, bounded (at + 1), bounded (at + 2), bounded (at + 3)) in
+  grind (raster-bytes xs stride w ch (i + 1) n bounded)
+
+pub encode_plane-returns-clause-decoded {𝓁} : encode_plane-returns-clause-decoded-goal {𝓁}
+encode_plane-returns-clause-decoded known valid =
+  let a = known.args in
+  let xs = a.xs.now in
+  let bounded : (i : ℕ) → get_or xs i 0 < 256 =
+    λ i. grind (get_elem?-eq-get_or xs 0 {n = i}, get_or-eq_default xs 0 {n = i}) in
+  let raw = raster xs a.stride a.w a.ch 0 (a.w * a.h) in
+  let e = compressed-file raw a.w a.h a.ch ∙ raster-bytes xs a.stride a.w a.ch 0 (a.w * a.h) bounded in
+  let file : known.borrow-extend_from_slice.new ≡ image a.w a.h a.ch (encode raw) =
+    grind (append-nil known.loop-i.out, append_assoc (header a.w a.h a.ch) (encode raw) marker) in
+  ap (λ bytes. decode (payload bytes)) file ∙ e
+
+pub encode_plane-returns-clause-dimensions {𝓁} : encode_plane-returns-clause-dimensions-goal {𝓁}
+encode_plane-returns-clause-dimensions known valid =
+  let a = known.args in
+  grind (encode_plane-returns-clause-decoded known valid, raster-size a.xs.now a.stride a.w a.ch 0 (a.w * a.h))
+
+-- Number bits in stream order, even in an MSB-first partial register.
+abbrev pub lane : Bool → ℕ → ℕ → ℕ → Bool
+lane le w n i = test_bit w (cond le i (n - 1 - i))
+
+abbrev pub wire-bit : Bool → List ℕ → ℕ → Bool
+wire-bit le xs i = lane le (get_or xs (i / 8) 0) 8 (i % 8)
+
+abbrev pub residual : Bool → ℕ → ℕ → ℕ
+residual le w n = cond le (w / 2 ^ (n - n % 8)) (w % 2 ^ (n % 8))
+
+abbrev pub finish : Bool → ℕ → ℕ → List Field → List ℕ
+finish le acc count [] =
+  cond (eqb count 0) [] (cond le acc (acc * 2 ^ (8 - count)) ∷ [])
+finish le acc count (f ∷ fs) =
+  let width = span count f in
+  let w = packed acc count width (cond f.align 0 f.value) le in
+  let n = count + width in
+  emitted w n le ++ finish le (residual le w n) (n % 8) fs
+
+pub emitted-count : (w n : ℕ) (le : Bool) → n < 40 → length (emitted w n le) ≡ n / 8
+emitted-count w n le h = grind
+
+pub emitted-byte : (w n j : ℕ) (le : Bool) → n < 40 → j < n / 8 →
+  get_or (emitted w n le) j 0 ≡ w / 2 ^ (cond le (j * 8) (n - j * 8 - 8)) % 256
+emitted-byte w n j le h in-range = grind
+
+pub register-bit : (w offset j : ℕ) → j < 8 →
+  test_bit (w / 2 ^ offset % 256) j ≡ test_bit w (offset + j)
+register-bit w offset j h =
+  grind (test_bit-mod-two-pow 8 (w / 2 ^ offset) j, test_bit-div-two-pow offset w j)
+
+pub emitted-bit : (w n i : ℕ) (le : Bool) → n < 40 → i < n - n % 8 →
+  wire-bit le (emitted w n le) i ≡ lane le w n i
+emitted-bit w n i le h inside =
+  let j = i / 8 in
+  let offset = cond le (j * 8) (n - j * 8 - 8) in
+  let k = cond le (i % 8) (7 - i % 8) in
+  grind (emitted-byte w n j le h (omega), register-bit w offset k (grind))
+
+pub flush-prefix : (w n i : ℕ) (le : Bool) (xs : List ℕ) → n < 40 → i < n →
+  ((j : ℕ) → j < n % 8 → wire-bit le xs j ≡ lane le (residual le w n) (n % 8) j) →
+  wire-bit le (emitted w n le ++ xs) i ≡ lane le w n i
+flush-prefix w n i le xs short valid suffix =
+  let ys = emitted w n le in
+  let k = n % 8 in
+  let m = n - k in
+  let j = i - m in
+  let size = emitted-count w n le short in
+  let later : m ≤ i → wire-bit le xs j ≡ lane le w n i =
+    λ h. grind (suffix j (omega), test_bit-div-two-pow m w j, test_bit-mod-two-pow k w (k - 1 - j)) in
+  grind (get_or-append ys xs 0 (i / 8), get_or-append_right ys xs 0 (i / 8), emitted-bit w n i le short)
+
+pub pack-old : (a c v b i : ℕ) (le : Bool) → i < c →
+  lane le (packed a c b v le) (c + b) i ≡ lane le a c i
+pack-old a c v b i true h =
+  let x = v % 2 ^ b in
+  let e : a + x * 2 ^ c ≡ x * 2 ^ c + a = omega in
+  grind (test_bit-mul-two-pow-add_of_lt c x a i h)
+pack-old a c v b i false h =
+  grind (test_bit-mul-two-pow-add_of_le b a (v % 2 ^ b) (c + b - 1 - i) (mod-lt v (two-pow-pos b)) (omega))
+
+pub pack-new : (a c v b i : ℕ) (le : Bool) → a < 2 ^ c → i < b →
+  lane le (packed a c b v le) (c + b) (c + i) ≡ lane le v b i
+pack-new a c v b i true bound h =
+  let x = v % 2 ^ b in
+  let e : a + x * 2 ^ c ≡ x * 2 ^ c + a = omega in
+  grind (test_bit-mul-two-pow-add_of_le c x a (c + i) bound (omega), test_bit-mod-two-pow b v i)
+pack-new a c v b i false bound h =
+  grind (test_bit-mul-two-pow-add_of_lt b a (v % 2 ^ b) (b - 1 - i) (omega), test_bit-mod-two-pow b v (b - 1 - i))
+
+pub keeps-register : (fs : List Field) (le : Bool) (a c i : ℕ) →
+  legal-fields fs ≡ true → c < 8 → i < c →
+  wire-bit le (finish le a c fs) i ≡ lane le a c i
+keeps-register [] le a c i legal short inside =
+  grind (test_bit-mul-two-pow (8 - c) a (7 - i))
+keeps-register (f ∷ fs) le a c i legal short inside =
+  let b = span c f in
+  let v = cond f.align 0 f.value in
+  let w = packed a c b v le in
+  let n = c + b in
+  let tail = residual le w n in
+  flush-prefix w n i le (finish le tail (n % 8) fs) (grind) (omega)
+    (λ j h. keeps-register fs le tail (n % 8) j (grind) (omega) h) ∙
+    pack-old a c v b i le inside
+
+-- No restriction on the number of subsequent fields, their values, or
+-- alignment positions. Read the new field from the final buffer itself.
+pub final-field : (fs : List Field) (f : Field) (le : Bool) (a c i : ℕ) →
+  legal-fields (f ∷ fs) ≡ true → c < 8 → a < 2 ^ c → i < span c f →
+  wire-bit le (finish le a c (f ∷ fs)) (c + i) ≡ lane le (cond f.align 0 f.value) (span c f) i
+final-field fs f le a c i legal short bound inside =
+  let b = span c f in
+  let v = cond f.align 0 f.value in
+  let w = packed a c b v le in
+  let n = c + b in
+  let tail = residual le w n in
+  flush-prefix w n (c + i) le (finish le tail (n % 8) fs) (grind) (omega)
+    (λ j h. keeps-register fs le tail (n % 8) j (grind) (omega) h) ∙
+    pack-new a c v b i le bound inside
+
+-- All actions address one immutable source. A failed fill is observable
+-- separately from a successful short read. Neither a peek nor an error moves.
+pub record Request : Type 0 where
+  pub seek : Bool
+  pub amount : ℕ
+  pub exact : Bool
+  pub peek : Bool
+  pub failed : Bool
+
+abbrev pub transfer : List ℕ → ℕ → Request → List ℕ × ℕ × Bool
+transfer xs at r =
+  cond r.seek ([], r.amount, true)
+    (cond (r.failed || not (admitted (length xs) at r.amount r.exact)) ([], at, false)
+      (portion xs at r.amount r.exact, cursor-after (length xs) at r.amount r.exact r.peek, true))
+
+abbrev pub trace : List ℕ → ℕ → List Request → List (List ℕ × ℕ × Bool)
+trace xs at [] = []
+trace xs at (r ∷ rs) =
+  let step = transfer xs at r in step ∷ trace xs step.1 rs
+
+pub retry : (xs : List ℕ) (at : ℕ) (r : Request) (rs : List Request) →
+  r.seek ≡ false → (r.peek || not (transfer xs at r).2) ≡ true →
+  trace xs at (r ∷ rs) ≡ transfer xs at r ∷ trace xs at rs
+retry xs at r rs read-only stable = grind
+
+pub read-partition : (xs : List ℕ) (at n : ℕ) (exact : Bool) →
+  portion xs at n exact ++ drop (cursor-after (length xs) at n exact false) xs ≡ drop at xs
+read-partition xs at n exact =
+  let m = fetched (length xs) at n exact in
+  grind (take-append-drop m (drop at xs), drop-drop m at xs)
+
+-- Seeking back to any prior offset makes a fresh peek from that offset.
+pub seek-trace : (xs : List ℕ) (at : ℕ) (r : Request) (rs : List Request) →
+  r.seek ≡ true → trace xs at (r ∷ rs) ≡ ([], r.amount, true) ∷ trace xs r.amount rs
+seek-trace xs at r rs h = grind
+
+abbrev pub before-or-equal : Head → Head → Type 0
+before-or-equal x y = x.0 *ℤ x.1 *ℤ y.2 ≤ℤ y.0 *ℤ y.1 *ℤ x.2
+
+pub scaled-parts : (a b c : ℤ) → pos 0 <ℤ c →
+  positive_part (a *ℤ c) + negative_part (b *ℤ c) ≡
+    (positive_part a + negative_part b) * positive_part c
+scaled-parts a b c h = grind (add-mul (positive_part a) (negative_part b) (positive_part c))
+
+pub scale-le : (a b c : ℤ) → pos 0 <ℤ c → a ≤ℤ b → a *ℤ c ≤ℤ b *ℤ c
+scale-le a b c h e = record { by_parts =
+  grind (scaled-parts a b c h, scaled-parts b a c h, mul-le-mul_right (positive_part c) e.by_parts) }
+
+pub cancel-le : (a b c : ℤ) → pos 0 <ℤ c → a *ℤ c ≤ℤ b *ℤ c → a ≤ℤ b
+cancel-le a b c h e = record { by_parts =
+  le_of_mul-le-mul_right {k = positive_part c} (grind (scaled-parts a b c h, scaled-parts b a c h)) (grind) }
+
+pub swap-clocks : (x a b : ℤ) → pos 0 <ℤ a → pos 0 <ℤ b → x *ℤ a *ℤ b ≡ x *ℤ b *ℤ a
+swap-clocks x a b h k =
+  let i = positive_part a in
+  let j = positive_part b in
+  let swap : (n : ℕ) → n * i * j ≡ n * j * i =
+    λ n. mul_assoc n i j ∙ ap (λ v. n * v) (mul_comm i j) ∙ sym (mul_assoc n j i) in
+  let plus : (y z : ℤ) → pos 0 <ℤ z → positive_part (y *ℤ z) ≡ positive_part y * positive_part z =
+    λ y z e. grind (scaled-parts y (pos 0) z e) in
+  let minus : (y z : ℤ) → pos 0 <ℤ z → negative_part (y *ℤ z) ≡ negative_part y * positive_part z =
+    λ y z e. grind (scaled-parts (pos 0) y z e) in
+  grind (swap (positive_part x), swap (negative_part x),
+    plus x a h, plus x b k, plus (x *ℤ a) b k, plus (x *ℤ b) a h,
+    minus x a h, minus x b k, minus (x *ℤ a) b k, minus (x *ℤ b) a h)
+
+pub clock-transitive : (x y z : Head) →
+  pos 0 <ℤ x.2 → pos 0 <ℤ y.2 → pos 0 <ℤ z.2 →
+  before-or-equal x y → before-or-equal y z → before-or-equal x z
+clock-transitive x y z a b c h k =
+  let u = x.0 *ℤ x.1 in
+  let v = y.0 *ℤ y.1 in
+  let w = z.0 *ℤ z.1 in
+  let l = scale-le (u *ℤ y.2) (v *ℤ x.2) z.2 c h in
+  let r = scale-le (v *ℤ z.2) (w *ℤ y.2) x.2 a k in
+  cancel-le (u *ℤ z.2) (w *ℤ x.2) y.2 b
+    (grind (swap-clocks u y.2 z.2 b c, swap-clocks v x.2 z.2 a c, swap-clocks w y.2 x.2 b a))
+
+abbrev pub clocks : List Head → Bool
+clocks [] = true
+clocks (x ∷ xs) = is_below (pos 0) x.2 && clocks xs
+
+pub winner-bound : (xs : List Head) (t : Head) → clocks (t ∷ xs) ≡ true →
+  (pos 0 <ℤ (select-head t xs).2) × before-or-equal (select-head t xs) t
+winner-bound [] t valid = grind
+winner-bound (x ∷ xs) t valid =
+  let y = cond (earlier x t) x t in
+  let h = winner-bound xs y (grind) in
+  (h.0, clock-transitive (select-head y xs) y t h.0 (grind) (grind) h.1 (grind))
+
+pub fallback-minimum : (xs : List Head) (t x : Head) (i : ℕ) → clocks (t ∷ xs) ≡ true →
+  get_elem? xs i ≡ Some x → before-or-equal (select-head t xs) x
+fallback-minimum [] t x i valid found = grind
+fallback-minimum (y ∷ ys) t x zero valid found =
+  let z = cond (earlier y t) y t in
+  let h = winner-bound ys z (grind) in
+  clock-transitive (select-head z ys) z x h.0 (grind) (grind) h.1 (grind)
+fallback-minimum (y ∷ ys) t x (suc i) valid found =
+  fallback-minimum ys (cond (earlier y t) y t) x i (grind) (grind)
+
+-- A queue is ordered relative to the previous dispatch. An enqueue
+-- must respect its tail, or the previous dispatch when it was empty.
+abbrev pub ordered : ℤ → List ℤ → Bool
+ordered _ [] = true
+ordered t (x ∷ xs) = not (is_below x t) && ordered x xs
+
+abbrev pub back : ℤ → List ℤ → ℤ
+back t [] = t
+back _ (x ∷ xs) = back x xs
+
+pub enqueue-order : (xs : List ℤ) (last x : ℤ) → ordered last xs ≡ true →
+  back last xs ≤ℤ x → ordered last (xs ++ (x ∷ [])) ≡ true
+enqueue-order [] last x good h = grind
+enqueue-order (y ∷ ys) last x good h = grind (enqueue-order ys y x)
+
+pub dequeue-order : (xs : List ℤ) (last x : ℤ) → ordered last (x ∷ xs) ≡ true →
+  (last ≤ℤ x) × (ordered x xs ≡ true)
+dequeue-order xs last x good = grind
+
+pub untouched-order : (xs : List ℤ) (last x : ℤ) → ordered last xs ≡ true →
+  ((y : ℤ) → get_elem? xs 0 ≡ Some y → x ≤ℤ y) → ordered x xs ≡ true
+untouched-order [] last x good minimum = refl
+untouched-order (y ∷ ys) last x good minimum = grind (minimum y refl)

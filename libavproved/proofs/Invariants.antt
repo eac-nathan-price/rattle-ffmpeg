@@ -1,6 +1,10 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
+from Rattle.avproved.crate.given use fallback_head-given
+from Rattle.avproved.specs use select-head
+from Rattle.avproved.crate.given use encode_plane-given, pixel_bytes-given
+from Rattle.avproved.specs use raster, flatten, header
 from Rattle.avproved.crate.given use queue_index-given
 from Rattle.avproved.crate.given use queue_min-given
 from Rattle.avproved.specs use earliest
@@ -111,4 +115,26 @@ queue_index = record {
   loop-i = λ now. (now.i ≤ length now.heads.now)
     × ((j : ℕ) → j < now.i → get_elem? now.heads.now j ≢ Some now.best);
   loop-i-measure = λ now. length now.heads - now.i;
+}
+
+abbrev pub encode_plane {𝓁} : encode_plane-given {𝓁, _}
+encode_plane = record {
+  loop-i = λ s.
+    (s.i ≤ s.count) × (s.run ≤ 61)
+    × (s.out ++ compress s.primed s.p s.cache s.run (raster s.xs.now s.stride s.w s.ch s.i (s.count - s.i))
+        ≡ header s.w s.h s.ch ++ encode (raster s.xs.now s.stride s.w s.ch 0 s.count));
+  loop-i-measure = λ s. s.count - s.i;
+}
+
+abbrev pub pixel_bytes {𝓁} : pixel_bytes-given {𝓁, _}
+pixel_bytes = record {
+  loop-q = λ s.
+    (s.out ++ flatten s.ch s.q-iterator ≡ flatten s.ch s.pixels.now)
+    × (length s.out + length s.q-iterator * cond (eqb s.ch 4) 4 3
+       ≡ length s.pixels.now * cond (eqb s.ch 4) 4 3);
+}
+
+abbrev pub fallback_head {𝓁} : fallback_head-given {𝓁, _}
+fallback_head = record {
+  loop-x = λ s. select-head s.best s.x-iterator ≡ select-head s.first s.rest.now;
 }
