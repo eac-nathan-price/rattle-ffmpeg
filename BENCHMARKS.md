@@ -39,3 +39,18 @@ libvpx in realtime mode with one thread. Creation and validation are
 outside the timed loop. The decoder comparisons require matching decoded
 MD5 output before collecting timings. Timing the scale and remux cases
 measures the entire command, including decoding or file I/O as applicable.
+
+## QOI frame memory
+
+Save the previous Rattle ffmpeg executable before rebuilding. Compare it
+with the current build on the same Linux machine.
+
+```sh
+python3 benchmarks/qoi.py /path/to/previous/ffmpeg --after build/ffmpeg --runs 6
+```
+
+The test encodes two 1920×1080 RGB24 frames, a test pattern and seeded
+noise. It alternates builds after a warm-up and reports wall time, peak
+process RSS per run, medians and encoded size. It requires identical
+encoded bytes and uses the system FFmpeg to check pixel recovery outside
+the timed loop. RSS includes the input frame, process overhead and output.

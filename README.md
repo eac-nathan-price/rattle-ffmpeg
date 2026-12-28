@@ -25,8 +25,10 @@ The default compressed writer and reader now have a machine-checked
 round trip for the pixel vector. The proof covers all six QOI opcodes,
 including runs and cache collisions. RGB24 uses opaque alpha internally.
 Use `-compression_level 0` to request a separately verified literal file
-with one opcode per pixel. Frame conversion, header validation and file
-I/O remain outside these functional guarantees.
+with one opcode per pixel. The compressed encoder reads strided rows
+directly. Its checked layout contract covers channel conversion, row
+bounds and pixel count. Parsing external headers and performing file I/O
+remain separate concerns.
 
 ```sh
 build/ffmpeg -i input.png -pix_fmt rgba -compression_level 0 output.qoi

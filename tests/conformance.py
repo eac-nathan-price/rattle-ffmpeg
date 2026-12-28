@@ -1,6 +1,7 @@
 """Small generated conformance vectors. No downloaded media or encoder fixtures."""
 from pathlib import Path
 import struct
+import subprocess
 import sys
 import tempfile
 import wave
@@ -53,7 +54,9 @@ def movie(root, tmp):
         at += size
     # Keep the mdat offsets intact. Visit an extended free box followed by
     # a final moov extending to EOF.
-    free = struct.pack(">I4sQ", 1, b"free", 19) + b"abc"
+    # Force a refill beyond the 64 KiB window and a later seek back to mdat.
+    padding = bytes(65539)
+    free = struct.pack(">I4sQ", 1, b"free", 16 + len(padding)) + padding
     Path(tmp, "extended.mp4").write_bytes(data[:at] + free + bytes(4) + data[at+4:])
     fields = "packet=stream_index,pts,dts,duration,size"
     def packets(path):
@@ -61,6 +64,12 @@ def movie(root, tmp):
     baseline = packets("source.mp4")
     if not baseline or packets("extended.mp4") != baseline:
         raise ValueError("extended and EOF boxes changed the packet table")
+    memory = subprocess.run(
+        [root / "ffprobe", "-v", "error", "-show_entries", fields, "-of", "csv", "pipe:0"],
+        input=Path(tmp, "extended.mp4").read_bytes(), cwd=tmp,
+        stdout=subprocess.PIPE, check=True, timeout=30)
+    if memory.stdout != baseline:
+        raise ValueError("memory-backed packet table differs from the file")
     results = []
     for tool, name in (("ffmpeg", "ref.mp4"), (root / "ffmpeg", "ours.mp4")):
         run(tool, "-i", "source.mp4", "-map", "0", "-c", "copy", name, cwd=tmp)

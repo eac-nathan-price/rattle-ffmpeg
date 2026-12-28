@@ -18,7 +18,7 @@ may produce different metadata, frames or defaults.
 | MP4 | Extended and final box traversal plus packet ordering and timing with B-frames and delayed audio |
 | PNG | Independent generation of all five row filters for RGB and RGBA with a split IDAT stream |
 | FLAC | Exact mono and stereo PCM recovery at 1, 4095, 4096, 4097 and 9217 samples with both writers and readers |
-| Primitives | 1,056 width, offset and value combinations and 4,096 consecutive operations in each bit order, short MP4 peeks, wide timestamps, queue dispatch, compressed QOI composition and all 16,384 LUMA payloads |
+| Primitives | 1,056 width, offset and value combinations and 4,096 consecutive operations in each bit order, seeks and short reads, wide timestamps, fallback selection, audio correction, padded image planes, compressed QOI composition and all 16,384 LUMA payloads |
 | Output handling | Filename aliases, literal percent signs and explicit WebM selection |
 
 Use `scripts/rattle.sh test --strict` for the full check. With named cases

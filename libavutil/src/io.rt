@@ -111,27 +111,35 @@ impl Source {
         Ok(want)
     }
 
+    fn transfer(&mut self, n: usize, exact: bool, peek: bool) -> Result<Vec<u8>> {
+        if self.file.is_none() {
+            let (bytes, next, ok) = avproved::source_bytes(&self.window, self.pos, n, exact, peek);
+            if !ok { return err("unexpected end of file"); }
+            self.pos = next;
+            return Ok(bytes);
+        }
+        let (got, next, ok) = avproved::source_plan(self.len, self.pos, n, exact, peek);
+        if !ok { return err("unexpected end of file"); }
+        if got == 0 { return Ok(Vec::new()); }
+        // Do not commit the logical cursor if seeking or reading fails.
+        self.fill(got)?;
+        let at = (self.pos - self.window_at) as usize;
+        let bytes = self.window[at..at + got].to_vec();
+        self.pos = next;
+        Ok(bytes)
+    }
+
     /// Reads `n` bytes, or fails if there are fewer.
     pub fn read(&mut self, n: usize) -> Result<Vec<u8>> {
-        if n as u64 > self.left() {
-            return err("unexpected end of file");
-        }
-        self.read_up_to(n)
+        self.transfer(n, true, false)
     }
 
     pub fn read_up_to(&mut self, n: usize) -> Result<Vec<u8>> {
-        let got = self.fill(n)?;
-        let at = (self.pos - self.window_at) as usize;
-        let v = if got == 0 { Vec::new() } else { self.window[at..at + got].to_vec() };
-        self.pos += got as u64;
-        Ok(v)
+        self.transfer(n, false, false)
     }
 
     pub fn peek(&mut self, n: usize) -> Result<Vec<u8>> {
-        let pos = self.pos;
-        let v = self.read_up_to(n)?;
-        self.pos = pos;
-        Ok(v)
+        self.transfer(n, false, true)
     }
 
     pub fn read_all(&mut self) -> Result<Vec<u8>> {
