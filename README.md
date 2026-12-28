@@ -21,13 +21,12 @@ build/ffprobe -show_streams -of json talk.mp4
 
 ## QOI round trips
 
-Use `-compression_level 0` to write a QOI file with one literal opcode per
-pixel. This trades file size for a machine-checked round trip of the color
-components. Both RGB24 and RGBA are supported. Omitting the option selects
-the compressed encoder. A separate machine-checked model proves the
-compressed round trip across all six opcodes. The production encoder uses
-checked helpers for delta selection, cache indices and run lengths. Tests
-compare its bytes with an independent encoder and decode them with FFmpeg.
+The default compressed writer and reader now have a machine-checked
+round trip for the pixel vector. The proof covers all six QOI opcodes,
+including runs and cache collisions. RGB24 uses opaque alpha internally.
+Use `-compression_level 0` to request a separately verified literal file
+with one opcode per pixel. Frame conversion, header validation and file
+I/O remain outside these functional guarantees.
 
 ```sh
 build/ffmpeg -i input.png -pix_fmt rgba -compression_level 0 output.qoi

@@ -183,65 +183,19 @@ pub fn rescale(value: i64, from: Rational, to: Rational) -> i64 {
 }
 
 pub fn rescale_with(value: i64, from: Rational, to: Rational, rounding: Rounding) -> i64 {
-    if value == NOPTS {
-        return NOPTS;
-    }
-    if from == to {
-        return value;
-    }
-    let num = from.num as i128 * to.den as i128;
-    let den = from.den as i128 * to.num as i128;
-    let mut a = num.unsigned_abs();
-    let mut b = den.unsigned_abs();
-    while b != 0 {
-        let r = a % b;
-        a = b;
-        b = r;
-    }
-    let g = if a == 0 { 1 } else { a as i128 };
-    let n = num / g;
-    let d = den / g;
-    if n >= i64::MIN as i128 && n <= i64::MAX as i128 && d >= i64::MIN as i128 && d <= i64::MAX as i128 {
-        return mul_div(value, n as i64, d as i64, rounding);
-    }
-    if d == 0 {
-        return 0;
-    }
-
-    // Divide the product one bit at a time. Both factors are at most
-    // 2^126, so twice the remainder plus the numerator fits in u128.
-    let negative = ((value < 0) != (n < 0)) != (d < 0);
-    let n = n.unsigned_abs();
-    let d = d.unsigned_abs();
-    let mut q = 0u128;
-    let mut rem = 0u128;
-    for bit in (0..64).rev() {
-        rem *= 2;
-        if (value.unsigned_abs() >> bit) & 1 != 0 {
-            rem += n;
-        }
-        q = (q * 2).saturating_add(rem / d);
-        if q > i64::MAX as u128 {
-            return if negative { i64::MIN } else { i64::MAX };
-        }
-        rem %= d;
-    }
-    let increment = match rounding {
-        Rounding::Near => rem * 2 >= d,
-        Rounding::Down => negative && rem != 0,
-        Rounding::Up => !negative && rem != 0,
+    let mode = match rounding {
+        Rounding::Down => 0,
+        Rounding::Up => 1,
+        Rounding::Near => 2,
     };
-    if increment { q += 1; }
-    if negative { (-(q as i128)) as i64 } else { q.min(i64::MAX as u128) as i64 }
+    avproved::retime_stamp(value, from.num, from.den, to.num, to.den, mode)
 }
 
 // Represent a product of three i64 values by a sign and 192 magnitude bits.
 fn wide_product(a: i64, b: i64, c: i64) -> (bool, u128, u64) {
-    let ab = a.unsigned_abs() as u128 * b.unsigned_abs() as u128;
-    let low = ab as u64 as u128 * c.unsigned_abs() as u128;
-    let high = (ab >> 64) * c.unsigned_abs() as u128 + (low >> 64);
-    let negative = ab != 0 && c != 0 && (((a < 0) != (b < 0)) != (c < 0));
-    (negative, high, low as u64)
+    let (high, low) = avproved::wide_product(a.unsigned_abs(), b.unsigned_abs(), c.unsigned_abs());
+    let negative = (high != 0 || low != 0) && (((a < 0) != (b < 0)) != (c < 0));
+    (negative, high, low)
 }
 
 /// Compares two timestamps in positive time bases, retaining ties.

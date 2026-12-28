@@ -184,6 +184,31 @@ pub struct OutputFile {
     pub keep_non_key: bool,
     cut: f64,
     shift: Option<i64>,
+    factors: Vec<u64>,
+    ticks: Vec<i128>,
+}
+
+// Convert all DTS values to a common integer clock when its factors fit.
+// For unusually large or invalid bases, retain pairwise comparison.
+fn clock_factors(infos: &[StreamInfo]) -> Vec<u64> {
+    let mut clock = 1i64;
+    for info in infos {
+        let tb = info.time_base;
+        if !tb.is_valid() { return Vec::new(); }
+        let unit = tb.den / avutil::rational::gcd(clock, tb.den);
+        match clock.checked_mul(unit) {
+            Some(n) => clock = n,
+            None => return Vec::new(),
+        }
+    }
+    let mut factors = Vec::new();
+    for info in infos {
+        let tb = info.time_base;
+        let f = avproved::common_factor(tb.num as u64, tb.den as u64, clock as u64);
+        if f == 0 { return Vec::new(); }
+        factors.push(f);
+    }
+    factors
 }
 
 impl OutputFile {
@@ -205,6 +230,8 @@ impl OutputFile {
             keep_non_key: false,
             cut: f64::INFINITY,
             shift: None,
+            factors: Vec::new(),
+            ticks: Vec::new(),
         }
     }
 
@@ -304,6 +331,7 @@ impl OutputFile {
         if let Err(e) = self.muxer.start(&mut infos, &self.metadata) {
             return Err(e.context(&format!("Could not write header for '{}'", self.url)));
         }
+        self.factors = clock_factors(&infos);
         self.infos = infos;
         self.started = true;
         self.fresh = true;
@@ -492,32 +520,45 @@ impl OutputFile {
             return Ok(());
         }
         loop {
-            let mut best = usize::MAX;
-            for i in 0..self.streams.len() {
-                match self.streams[i].queue.front() {
-                    Some(p) => {
-                        if best == usize::MAX {
-                            best = i;
-                        } else if let Some(q) = self.streams[best].queue.front() {
-                            if compare_ts(p.dts, self.infos[i].time_base, q.dts, self.infos[best].time_base) < 0 {
-                                best = i;
-                            }
-                        }
-                    }
-                    None => {
-                        if !all && !self.streams[i].done {
-                            return Ok(());
-                        }
-                    }
+            let best = if self.factors.is_empty() {
+                match self.pairwise_head(all) {
+                    Some(i) => i,
+                    None => return Ok(()),
                 }
-            }
-            if best == usize::MAX {
-                return Ok(());
-            }
+            } else {
+                self.ticks.clear();
+                for (i, stream) in self.streams.iter().enumerate() {
+                    let front = stream.queue.front();
+                    let dts = front.map(|p| p.dts).unwrap_or(NOPTS);
+                    self.ticks.push(avproved::queue_tick(front.is_some(), stream.done, all, dts, self.factors[i]));
+                }
+                let index = avproved::queue_index(&self.ticks);
+                if index == self.ticks.len() { return Ok(()); }
+                index
+            };
             if let Some(p) = self.streams[best].queue.pop_front() {
                 self.write(best, p)?;
             }
         }
+    }
+
+    fn pairwise_head(&self, all: bool) -> Option<usize> {
+        let mut best: Option<usize> = None;
+        for (i, stream) in self.streams.iter().enumerate() {
+            if let Some(p) = stream.queue.front() {
+                if let Some(j) = best {
+                    let q = self.streams[j].queue.front()?;
+                    if compare_ts(p.dts, self.infos[i].time_base, q.dts, self.infos[j].time_base) < 0 {
+                        best = Some(i);
+                    }
+                } else {
+                    best = Some(i);
+                }
+            } else if !all && !stream.done {
+                return None;
+            }
+        }
+        best
     }
 
     /// When a packet is shown, not counting the start of a sound that is left out.
@@ -741,15 +782,19 @@ fn retime(p: &mut Packet, from: Rational, to: Rational, i: &StreamInfo, expected
         let each = Rational::new(1, i.sample_rate as i64);
         let mut time = rescale(p.dts, from, each);
         let mut out = rescale(p.dts, from, to);
-        if *expected != NOPTS && count > 0 && from.num * to.den > to.num * from.den {
+        if *expected != NOPTS && count > 0 && compare_ts(1, from, 1, to) > 0
+            && p.dts > i64::MIN / 2 && p.dts <= i64::MAX / 2 {
             let low = rescale_with(2 * p.dts - 1, from, each, Rounding::Down) >> 1;
-            let high = (rescale_with(2 * p.dts + 1, from, each, Rounding::Up) + 1) >> 1;
-            if *expected >= 2 * low - high && *expected <= 2 * high - low {
+            let ceil = rescale_with(2 * p.dts + 1, from, each, Rounding::Up);
+            let high = (ceil >> 1) + (ceil & 1);
+            let expected_time = *expected as i128;
+            if low <= high && expected_time >= 2 * low as i128 - high as i128
+                && expected_time <= 2 * high as i128 - low as i128 {
                 time = (*expected).clamp(low, high);
                 out = rescale(time, each, to);
             }
         }
-        *expected = time + count;
+        *expected = time.saturating_add(count);
         p.dts = out;
         p.pts = out;
         p.duration = rescale(p.duration, from, to);

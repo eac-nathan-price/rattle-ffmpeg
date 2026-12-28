@@ -318,10 +318,6 @@ pub fn encode_pnm(f: &VideoFrame, codec: CodecId) -> Result<Vec<u8>> {
     Ok(o)
 }
 
-fn qoi_hash(p: [u8; 4]) -> usize {
-    avproved::qoi_index(p[0], p[1], p[2], p[3])
-}
-
 pub fn decode_qoi(b: &[u8]) -> Result<VideoFrame> {
     if b.len() < 14 || &b[..4] != b"qoif" {
         return err("not a QOI image");
@@ -340,46 +336,13 @@ pub fn decode_qoi(b: &[u8]) -> Result<VideoFrame> {
             return Ok(wrap(w, h, if ch == 3 { PixFmt::Rgb24 } else { PixFmt::Rgba }, raw));
         }
     }
-    let mut seen = [[0u8; 4]; 64];
-    let mut p = [0u8, 0, 0, 255];
+    let pixels = avproved::read_compressed(b, w * h);
+    if pixels.len() < w * h {
+        return err("qoi: file is too short");
+    }
     let mut o = Vec::with_capacity(w * h * ch);
-    let mut at = 14;
-    let get = |i: usize| if i < b.len() { b[i] } else { 0 };
-    while o.len() < w * h * ch {
-        if at >= b.len() {
-            return err("qoi: file is too short");
-        }
-        let t = b[at];
-        at += 1;
-        let mut times = 1;
-        if t == 0xfe || t == 0xff {
-            let n = if t == 0xff { 4 } else { 3 };
-            for k in 0..n {
-                p[k] = get(at + k);
-            }
-            at += n;
-        } else if t >> 6 == 0 {
-            p = seen[t as usize];
-        } else if t >> 6 == 1 {
-            p[0] = p[0].wrapping_add(t >> 4 & 3).wrapping_sub(2);
-            p[1] = p[1].wrapping_add(t >> 2 & 3).wrapping_sub(2);
-            p[2] = p[2].wrapping_add(t & 3).wrapping_sub(2);
-        } else if t >> 6 == 2 {
-            let s = get(at);
-            at += 1;
-            let g = (t & 63).wrapping_sub(32);
-            p[0] = p[0].wrapping_add(g).wrapping_add(s >> 4).wrapping_sub(8);
-            p[1] = p[1].wrapping_add(g);
-            p[2] = p[2].wrapping_add(g).wrapping_add(s & 15).wrapping_sub(8);
-        } else {
-            times = avproved::qoi_repeats(t);
-        }
-        seen[qoi_hash(p)] = p;
-        for _ in 0..times {
-            if o.len() < w * h * ch {
-                o.extend_from_slice(&p[..ch]);
-            }
-        }
+    for &(r, g, b, a) in &pixels[..w * h] {
+        o.extend_from_slice(&[r, g, b, a][..ch]);
     }
     Ok(wrap(w, h, if ch == 3 { PixFmt::Rgb24 } else { PixFmt::Rgba }, o))
 }
@@ -394,68 +357,24 @@ fn encode_qoi_mode(f: &VideoFrame, literal: bool) -> Result<Vec<u8>> {
         PixFmt::Rgba => 4,
         other => return fail(format!("qoi can't hold {}", other.name())),
     };
+    check_size(f.width, f.height)?;
     if literal {
-        check_size(f.width, f.height)?;
         let mut raw = Vec::with_capacity(f.width * f.height * ch);
         for y in 0..f.height {
             raw.extend_from_slice(&f.planes[0].row(y)[..f.width * ch]);
         }
         return Ok(avproved::qoi_file(&raw, f.width as u16, f.height as u16, ch as u8));
     }
-    let mut o = b"qoif".to_vec();
-    o.extend_from_slice(&(f.width as u32).to_be_bytes());
-    o.extend_from_slice(&(f.height as u32).to_be_bytes());
-    o.push(ch as u8);
-    o.push(0);
-    let mut seen = [[0u8; 4]; 64];
-    let mut last = [0u8, 0, 0, 255];
-    let mut run = 0u8;
+    let mut pixels = Vec::with_capacity(f.width * f.height);
     for y in 0..f.height {
         let row = f.planes[0].row(y);
         for x in 0..f.width {
-            let mut p = [0u8, 0, 0, 255];
-            for k in 0..ch {
-                p[k] = row[x * ch + k];
-            }
-            if p == last {
-                run += 1;
-                if run == 62 {
-                    o.push(avproved::qoi_run(run));
-                    run = 0;
-                }
-                continue;
-            }
-            if run > 0 {
-                o.push(avproved::qoi_run(run));
-                run = 0;
-            }
-            let at = qoi_hash(p);
-            // Match FFmpeg by populating the encoder cache only on non-RUN tokens.
-            if seen[at] == p {
-                o.push(at as u8);
-            } else {
-                seen[at] = p;
-                if p[3] != last[3] {
-                    o.push(0xff);
-                    o.extend_from_slice(&p);
-                } else {
-                    let (tag, extra) = avproved::qoi_delta(p[0], p[1], p[2], last[0], last[1], last[2]);
-                    o.push(tag);
-                    if tag == 0xfe {
-                        o.extend_from_slice(&p[..3]);
-                    } else if tag >= 128 {
-                        o.push(extra);
-                    }
-                }
-            }
-            last = p;
+            let i = x * ch;
+            let a = if ch == 4 { row[i + 3] } else { 255 };
+            pixels.push((row[i], row[i + 1], row[i + 2], a));
         }
     }
-    if run > 0 {
-        o.push(avproved::qoi_run(run));
-    }
-    o.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 1]);
-    Ok(o)
+    Ok(avproved::compressed_file(&pixels, f.width as u16, f.height as u16, ch as u8))
 }
 
 pub struct ImageDecoder {

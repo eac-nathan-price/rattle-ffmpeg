@@ -123,3 +123,123 @@ green-delta x y = (x + 288 - y) % 256
 
 abbrev pub relative : ℕ → ℕ → ℕ → ℕ
 relative x y g = (x + 552 - y - g) % 256
+
+abbrev pub Pixel : Type 0
+Pixel = ℕ × ℕ × ℕ × ℕ
+
+abbrev pub px : ℕ → ℕ → ℕ → ℕ → Pixel
+px r g b a = (r, g, b, a)
+
+abbrev pub norm : Pixel → Pixel
+norm p = px (p.0 % 256) (p.1 % 256) (p.2 % 256) (p.3 % 256)
+
+abbrev pub slot : Pixel → ℕ
+slot p = (p.0 * 3 + p.1 * 5 + p.2 * 7 + p.3 * 11) % 64
+
+abbrev pub same : Pixel → Pixel → Bool
+same p q = eqb p.0 q.0 && eqb p.1 q.1 && eqb p.2 q.2 && eqb p.3 q.3
+
+abbrev pub copies : ℕ → Pixel → List Pixel → List Pixel
+copies zero p xs = xs
+copies (suc k) p xs = p ∷ copies k p xs
+
+abbrev pub lookup : List Pixel → ℕ → Pixel
+lookup cache i = get_or cache i (px 0 0 0 0)
+
+abbrev pub save : List Pixel → Pixel → List Pixel
+save cache p = set cache (slot p) p
+
+
+-- Skip payload bytes structurally after consuming a tag and its lookahead.
+unfoldable pub read : ℕ → Pixel → List Pixel → List ℕ → List Pixel
+read _ _ _ [] = []
+read (suc k) p c (t ∷ ts) = read k p c ts
+read zero p c (t ∷ ts) =
+  let x = get_or ts 0 0 in
+  let y = get_or ts 1 0 in
+  let z = get_or ts 2 0 in
+  let emit : ℕ → Pixel → List Pixel = λ k q. q ∷ read k q (save c q) ts in
+  cond (eqb t 255) (emit 4 (px x y z (get_or ts 3 0)))
+  (cond (eqb t 254) (emit 3 (px x y z p.3))
+  (cond (ltb t 64) (emit 0 (lookup c t))
+  (cond (ltb t 128) (emit 0 (px ((p.0 + t / 16 % 4 + 254) % 256)
+    ((p.1 + t / 4 % 4 + 254) % 256) ((p.2 + t % 4 + 254) % 256) p.3))
+  (cond (ltb t 192) (emit 1 (px ((p.0 + t % 64 + x / 16 + 216) % 256)
+    ((p.1 + t % 64 + 224) % 256) ((p.2 + t % 64 + x % 16 + 216) % 256) p.3))
+    (copies (t - 191) p (read 0 p (save c p) ts))))))
+
+abbrev pub choose : Bool → Pixel → List Pixel → Pixel → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → List ℕ
+choose primed p c q r g b dg rg bg =
+  let i = slot q in
+  -- RUN updates the decoder cache. The encoder only uses slot 53 after
+  -- a non-RUN token has written it, as in the reference encoder.
+  cond (primed && same (lookup c i) q) (i ∷ [])
+  (cond (eqb p.3 q.3)
+    (cond (ltb r 4 && ltb g 4 && ltb b 4) ((64 + r * 16 + g * 4 + b) ∷ [])
+    (cond (ltb dg 64 && ltb rg 16 && ltb bg 16) ((128 + dg) ∷ (rg * 16 + bg) ∷ [])
+      (254 ∷ q.0 ∷ q.1 ∷ q.2 ∷ [])))
+    (255 ∷ q.0 ∷ q.1 ∷ q.2 ∷ q.3 ∷ []))
+
+abbrev pub token : Bool → Pixel → List Pixel → Pixel → List ℕ
+token primed p c q =
+  let r = small q.0 p.0 in
+  let g = small q.1 p.1 in
+  let b = small q.2 p.2 in
+  let dg = green-delta q.1 p.1 in
+  let rg = relative q.0 p.0 dg in
+  let bg = relative q.2 p.2 dg in
+  choose (primed || not (eqb (slot q) 53)) p c q r g b dg rg bg
+
+abbrev pub flush : ℕ → List ℕ → List ℕ
+flush n ts = cond (eqb n 0) ts ((191 + n) ∷ ts)
+
+abbrev pub after : ℕ → Pixel → List Pixel → List Pixel
+after n p c = cond (eqb n 0) c (save c p)
+
+abbrev pub compress : Bool → Pixel → List Pixel → ℕ → List Pixel → List ℕ
+compress primed p c n [] = flush n []
+compress primed p c n (x ∷ xs) =
+  let q = norm x in
+  let d = after n p c in
+  cond (same p q)
+    (cond (eqb n 61) (flush 62 (compress primed p (save c p) 0 xs)) (compress primed p c (suc n) xs))
+    (flush n (token primed p d q ++ compress (primed || eqb (slot q) 53) q (save d q) 0 xs))
+
+abbrev pub encode : List Pixel → List ℕ
+encode xs = compress false (px 0 0 0 255) (replicate 64 (px 0 0 0 0)) 0 xs
+
+abbrev pub unpack-tag : Pixel → List Pixel → ℕ → ℕ → ℕ → ℕ → ℕ → Pixel × ℕ × ℕ
+unpack-tag p c t x y z a =
+  cond (eqb t 255) (px x y z a, 4, 1)
+  (cond (eqb t 254) (px x y z p.3, 3, 1)
+  (cond (ltb t 64) (lookup c t, 0, 1)
+  (cond (ltb t 128) (px ((p.0 + t / 16 % 4 + 254) % 256)
+    ((p.1 + t / 4 % 4 + 254) % 256) ((p.2 + t % 4 + 254) % 256) p.3, 0, 1)
+  (cond (ltb t 192) (px ((p.0 + t % 64 + x / 16 + 216) % 256)
+    ((p.1 + t % 64 + 224) % 256) ((p.2 + t % 64 + x % 16 + 216) % 256) p.3, 1, 1)
+    (p, 0, t - 191)))))
+
+abbrev pub decode : List ℕ → List Pixel
+decode = read 0 (px 0 0 0 255) (replicate 64 (px 0 0 0 0))
+
+abbrev pub restore : List ℕ → ℕ → ℕ → Bool → ℕ
+restore bytes tail n le =
+  let k = n % 8 in
+  let m = n - k in
+  let w = window bytes 0 le in
+  cond le (w + 2 ^ m * tail) (tail + 2 ^ k * (w / 2 ^ (64 - m)))
+
+-- A successful 16-byte peek can be short at EOF. A zero extent stops the scan.
+abbrev pub extent : List ℕ → ℕ → ℕ
+extent bytes left =
+  let size = quad (get_or bytes 0 0) (get_or bytes 1 0) (get_or bytes 2 0) (get_or bytes 3 0) in
+  let wide = window bytes 8 false in
+  cond (ltb (min left (length bytes)) 8) 0
+    (cond (eqb size 0) left
+      (cond (eqb size 1)
+        (cond (ltb (min left (length bytes)) 16 || ltb wide 16) 0 wide)
+        (cond (ltb size 8) 0 size)))
+
+abbrev pub earliest : ℤ → List ℤ → ℤ
+earliest t [] = t
+earliest t (x ∷ xs) = earliest (cond (is_below x t) x t) xs

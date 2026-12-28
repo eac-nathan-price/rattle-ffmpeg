@@ -1,6 +1,16 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
+from Rattle.avproved.crate.given use queue_index-given
+from Rattle.avproved.crate.given use queue_min-given
+from Rattle.avproved.specs use earliest
+from Rattle.avproved.crate.given use wide_div-given
+from Rattle.avproved.crate.given use decode_pixels-given
+from Rattle.avproved.specs use decode, read
+from Rattle.avproved.crate.given use repeat_pixel-given
+from Rattle.avproved.specs use copies
+from Rattle.avproved.crate.given use encode_pixels-given
+from Rattle.avproved.specs use encode, compress
 from Rattle.avproved.crate.given use qoi_pack-given, qoi_unpack-given
 from Rattle.avproved.specs use literals, components, tags
 from Rattle.avproved.crate.given use box_ranges-given, adler32-given, escape-given, unescape-given
@@ -61,4 +71,44 @@ qoi_unpack = record {
   loop-x = λ now.
     (now.out ++ components now.ch now.left now.x-iterator ≡ components now.ch 0 now.data.now)
     × ((now.ok && tags now.ch now.left now.x-iterator) ≡ tags now.ch 0 now.data.now);
+}
+
+abbrev pub encode_pixels {𝓁} : encode_pixels-given {𝓁, _}
+encode_pixels = record {
+  loop-q = λ now.
+    (now.run ≤ 61)
+    × (now.out ++ compress now.primed now.p now.cache now.run now.q-iterator ≡ encode now.raw.now);
+}
+
+abbrev pub repeat_pixel {𝓁} : repeat_pixel-given {𝓁, _}
+repeat_pixel = record {
+  loop-left = λ now. now.out.old ++ copies now.left now.p [] ≡ now.args.out.old ++ copies now.n now.p [];
+  loop-left-measure = λ now. now.left;
+}
+
+abbrev pub decode_pixels {𝓁} : decode_pixels-given {𝓁, _}
+decode_pixels = record {
+  loop-at = λ now.
+    now.out ++ read 0 now.p now.cache (drop now.at now.wire.now) ≡ decode now.wire.now;
+  loop-at-measure = λ now. length now.wire - now.at;
+}
+
+abbrev pub wide_div {𝓁} : wide_div-given {𝓁, _}
+wide_div = record {
+  loop-left = λ now.
+    (now.left ≤ 64) × (now.q < 2 ^ 63) × (now.rem < now.d)
+    × (now.q * now.d + now.rem ≡ now.value / 2 ^ now.left * now.n);
+  loop-left-measure = λ now. now.left;
+}
+
+abbrev pub queue_min {𝓁} : queue_min-given {𝓁, _}
+queue_min = record {
+  loop-x = λ now. earliest now.best now.x-iterator ≡ earliest (pos (2 ^ 127 - 1)) now.heads.now;
+}
+
+abbrev pub queue_index {𝓁} : queue_index-given {𝓁, _}
+queue_index = record {
+  loop-i = λ now. (now.i ≤ length now.heads.now)
+    × ((j : ℕ) → j < now.i → get_elem? now.heads.now j ≢ Some now.best);
+  loop-i-measure = λ now. length now.heads - now.i;
 }

@@ -282,6 +282,11 @@ pub fn read_bits(bytes: &[u8], pos: &mut usize, width: u32, little: bool) -> u32
 
 #[total]
 pub fn write_bits(out: &mut Vec<u8>, acc: u64, count: u32, width: u32, value: u32, little: bool) -> (u64, u32)
+    ensures reconstruct {
+        count < 8 → width ≤ 32 → acc < 2 ^ count →
+        specs.restore (drop (length out.old) out.new) result.0 (count + width) little ≡
+          specs.packed acc count width value little
+    }
     ensures bytes {
         count < 8 → width ≤ 32 → acc < 256 →
         out.new ≡ out.old ++ specs.emitted (specs.packed acc count width value little) (count + width) little
@@ -527,6 +532,8 @@ pub fn read_bit(bytes: &[u8], pos: &mut usize) -> u32
 pub fn box_next(at: u64, limit: u64, short: u32, wide: u64) -> u64
     ensures bounded { at ≤ limit → result ≤ limit }
     ensures progress { result ≡ at ⊎ at + 8 ≤ result }
+    ensures invalid_short { 1 < short → short < 8 → result ≡ at }
+    ensures invalid_wide { short ≡ 1 → wide < 16 → result ≡ at }
     ensures final_box { short ≡ 0 → at + 8 ≤ limit → result ≡ limit }
     ensures normal { 8 ≤ short → at + 8 ≤ limit → result ≡ min limit (at + short) }
     ensures extended { short ≡ 1 → 16 ≤ wide → at + 16 ≤ limit → result ≡ min limit (at + wide) }
@@ -585,4 +592,349 @@ pub fn qoi_delta(r: u8, g: u8, b: u8, x: u8, y: u8, z: u8) -> (u8, u8)
     } else {
         (254, 0)
     }
+}
+
+pub type Pixel = (u8, u8, u8, u8);
+
+#[total]
+fn identical(p: Pixel, q: Pixel) -> bool
+    ensures { result ≡ specs.same p q }
+{
+    p.0 == q.0 && p.1 == q.1 && p.2 == q.2 && p.3 == q.3
+}
+
+#[total]
+fn recall(cache: &[Pixel], i: usize) -> Pixel
+    requires { i < length cache.now }
+    ensures { result ≡ specs.lookup cache.now i }
+{
+    cache[i]
+}
+
+#[total]
+fn remember(cache: &mut [Pixel], p: Pixel)
+    requires { length cache.old ≡ 64 }
+    ensures saved { cache.new ≡ specs.save cache.old p }
+    ensures size { length cache.new ≡ 64 }
+{
+    cache[qoi_index(p.0, p.1, p.2, p.3)] = p;
+}
+
+#[total]
+fn emit_token(out: &mut Vec<u8>, cache: &[Pixel], primed: bool, p: Pixel, q: Pixel)
+    requires { length cache.now ≡ 64 }
+    ensures { out.new ≡ out.old ++ specs.token primed p cache.now q }
+{
+    let i = qoi_index(q.0, q.1, q.2, q.3);
+    if (primed || i != 53) && identical(recall(cache, i), q) {
+        out.push(i as u8);
+    } else if p.3 != q.3 {
+        out.push(255);
+        out.push(q.0);
+        out.push(q.1);
+        out.push(q.2);
+        out.push(q.3);
+    } else {
+        let (tag, extra) = qoi_delta(q.0, q.1, q.2, p.0, p.1, p.2);
+        out.push(tag);
+        if tag == 254 {
+            out.push(q.0);
+            out.push(q.1);
+            out.push(q.2);
+        } else if tag >= 128 {
+            out.push(extra);
+        }
+    }
+}
+
+/// Compressed opcode stream for row-major RGBA (opaque alpha for RGB).
+#[total]
+pub fn encode_pixels(raw: &[Pixel]) -> Vec<u8>
+    ensures { result ≡ specs.encode raw.now }
+{
+    let mut out = Vec::new();
+    let mut cache = [(0u8, 0u8, 0u8, 0u8); 64];
+    let mut p = (0u8, 0u8, 0u8, 255u8);
+    let mut run = 0u8;
+    let mut primed = false;
+    for &q in raw {
+        if identical(p, q) {
+            if run == 61 {
+                out.push(253);
+                remember(&mut cache, p);
+                run = 0;
+            } else {
+                run += 1;
+            }
+        } else {
+            if run > 0 {
+                out.push(qoi_run(run));
+                remember(&mut cache, p);
+                run = 0;
+            }
+            emit_token(&mut out, &cache, primed, p, q);
+            remember(&mut cache, q);
+            primed = primed || qoi_index(q.0, q.1, q.2, q.3) == 53;
+            p = q;
+        }
+    }
+    if run > 0 { out.push(qoi_run(run)); }
+    out
+}
+
+#[total]
+fn unpack_tag(p: Pixel, cache: &[Pixel], t: u8, x: u8, y: u8, z: u8, a: u8) -> (Pixel, usize, usize)
+    requires { length cache.now ≡ 64 }
+    ensures step { result ≡ specs.unpack-tag p cache.now t x y z a }
+    ensures width { result.1 ≤ 4 }
+    ensures repeats { result.2 ≤ 62 }
+{
+    if t == 255 { return ((x, y, z, a), 4, 1); }
+    if t == 254 { return ((x, y, z, p.3), 3, 1); }
+    if t < 64 { return (recall(cache, t as usize), 0, 1); }
+    let r = p.0 as u16;
+    let g = p.1 as u16;
+    let b = p.2 as u16;
+    let tag = t as u16;
+    if t < 128 {
+        return ((((r + tag / 16 % 4 + 254) % 256) as u8,
+                 ((g + tag / 4 % 4 + 254) % 256) as u8,
+                 ((b + tag % 4 + 254) % 256) as u8, p.3), 0, 1);
+    }
+    if t < 192 {
+        let d = tag % 64;
+        return ((((r + d + x as u16 / 16 + 216) % 256) as u8,
+                 ((g + d + 224) % 256) as u8,
+                 ((b + d + x as u16 % 16 + 216) % 256) as u8, p.3), 1, 1);
+    }
+    (p, 0, qoi_repeats(t))
+}
+
+#[total]
+fn repeat_pixel(out: &mut Vec<Pixel>, p: Pixel, n: usize)
+    ensures { out.new ≡ out.old ++ specs.copies n p [] }
+{
+    let mut left = n;
+    while left > 0 {
+        out.push(p);
+        left -= 1;
+    }
+}
+
+/// Stop at the first complete opcode covering the requested pixels.
+/// A final RUN may straddle the limit. The caller takes the requested prefix.
+#[total]
+pub fn decode_pixels(wire: &[u8], limit: usize) -> Vec<Pixel>
+    ensures pixels { take limit result ≡ take limit (specs.decode wire.now) }
+    ensures prefix { take (length result) (specs.decode wire.now) ≡ result }
+{
+    let mut out = Vec::new();
+    let mut cache = [(0u8, 0u8, 0u8, 0u8); 64];
+    let mut p = (0u8, 0u8, 0u8, 255u8);
+    let mut at = 0usize;
+    while at < wire.len() && out.len() < limit {
+        let (q, extra, n) = unpack_tag(p, &cache, padded(wire, at),
+            padded(wire, at + 1), padded(wire, at + 2),
+            padded(wire, at + 3), padded(wire, at + 4));
+        repeat_pixel(&mut out, q, n);
+        remember(&mut cache, q);
+        p = q;
+        at += 1 + extra;
+    }
+    out
+}
+
+#[total]
+pub fn compressed_file(raw: &[Pixel], w: u16, h: u16, ch: u8) -> Vec<u8>
+    ensures minimum { 22 ≤ length result }
+    ensures file { result ≡ specs.image w h ch (specs.encode raw.now) }
+    ensures inverse { specs.decode (specs.payload result) ≡ raw.now }
+{
+    let body = encode_pixels(raw);
+    qoi_wrap(&body, w, h, ch)
+}
+
+#[total]
+pub fn read_compressed(data: &[u8], limit: usize) -> Vec<Pixel>
+    ensures pixels { 22 ≤ length data.now → take limit result ≡ take limit (specs.decode (specs.payload data.now)) }
+    ensures prefix { 22 ≤ length data.now → take (length result) (specs.decode (specs.payload data.now)) ≡ result }
+{
+    if data.len() < 22 { return Vec::new(); }
+    decode_pixels(&data[14..data.len() - 8], limit)
+}
+
+#[total]
+pub fn compressed_roundtrip(raw: &[Pixel], w: u16, h: u16, ch: u8) -> Vec<Pixel>
+    ensures { result ≡ raw.now }
+{
+    let file = compressed_file(raw, w, h, ch);
+    read_compressed(&file, raw.len())
+}
+
+/// Resolve one top-level ISO BMFF header, including a short peek at EOF.
+#[total]
+pub fn box_header(bytes: &[u8], at: u64, limit: u64) -> (u64, u64)
+    ensures trace { at ≤ limit → result.1 ≡ min (at + specs.extent bytes.now (limit - at)) limit }
+    ensures header { result.0 ≡ 0 ⊎ result.0 ≡ 8 ⊎ result.0 ≡ 16 }
+    ensures stop { result.0 ≡ 0 → result.1 ≡ at }
+    ensures body { 0 < result.0 → at + result.0 ≤ result.1 }
+{
+    if bytes.len() < 8 || at >= limit || limit - at < 8 { return (0, at); }
+    let size = quad(padded(bytes, 0), padded(bytes, 1), padded(bytes, 2), padded(bytes, 3));
+    let wide = if size == 1 {
+        if bytes.len() < 16 || limit - at < 16 { return (0, at); }
+        bit_window(bytes, 64, false)
+    } else { 0 };
+    let next = box_next(at, limit, size, wide);
+    if next == at { (0, at) } else if size == 1 { (16, next) } else { (8, next) }
+}
+
+/// Magnitude of a timestamp cross-product split at bit 64.
+#[total]
+pub fn wide_product(a: u64, b: u64, c: u64) -> (u128, u64)
+    ensures { result.0 * 2 ^ 64 + result.1 ≡ a * b * c }
+{
+    let ab = a as u128 * b as u128;
+    let low = (ab % (1u128 << 64)) * c as u128;
+    let high = (ab / (1u128 << 64)) * c as u128 + low / (1u128 << 64);
+    (high, (low % (1u128 << 64)) as u64)
+}
+
+/// Divide a 190-bit product, stopping at the signed magnitude limit.
+#[total]
+pub fn wide_div(value: u64, n: u128, d: u128) -> (u64, u128)
+    ensures quotient {
+        n ≤ 2 ^ 126 → 0 < d → d ≤ 2 ^ 126 →
+        result.0 ≡ min (2 ^ 63) (value * n / d)
+    }
+    ensures remainder {
+        n ≤ 2 ^ 126 → 0 < d → d ≤ 2 ^ 126 → result.0 < 2 ^ 63 →
+        result.1 ≡ value * n % d
+    }
+{
+    if n > 1u128 << 126 || d == 0 || d > 1u128 << 126 { return (0, 0); }
+    let mut q = 0u64;
+    let mut rem = 0u128;
+    let mut left = 64u32;
+    while left > 0 {
+        left -= 1;
+        let bit = (value >> left) % 2;
+        let next = rem * 2 + if bit == 1 { n } else { 0 };
+        let quotient = q as u128 * 2 + next / d;
+        if quotient >= 1u128 << 63 { return (1u64 << 63, 0); }
+        q = quotient as u64;
+        rem = next % d;
+    }
+    (q, rem)
+}
+
+#[total]
+pub fn wide_scale(value: u64, n: u128, d: u128, negative: bool, mode: u8) -> i64
+    ensures {
+        n ≤ 2 ^ 126 → d ≤ 2 ^ 126 → mode ≤ 2 →
+        result ≡ specs.rounded value n d negative mode
+    }
+{
+    if n > 1u128 << 126 || d == 0 || d > 1u128 << 126 { return 0; }
+    let (q, rem) = wide_div(value, n, d);
+    let bias = if mode == 2 { d / 2 } else if (mode == 0) == negative { d - 1 } else { 0 };
+    if q > i64::MAX as u64 { return if negative { i64::MIN } else { i64::MAX }; }
+    let mag = q as u128 + (rem + bias) / d;
+    if mag > i64::MAX as u128 {
+        if negative { i64::MIN } else { i64::MAX }
+    } else if negative {
+        -(mag as i64)
+    } else {
+        mag as i64
+    }
+}
+
+/// An empty, active queue blocks draining. A finished queue sorts last.
+/// Even the missing DTS sentinel times u64::MAX lies between these bounds.
+#[total]
+pub fn queue_tick(present: bool, done: bool, all: bool, stamp: i64, factor: u64) -> i128
+    ensures tick { present ≡ true → result ≡ stamp *ℤ pos factor }
+    ensures lower { present ≡ true → pos 0 -ℤ pos (2 ^ 127) <ℤ result }
+    ensures upper { present ≡ true → result <ℤ pos (2 ^ 127 - 1) }
+    ensures wait { present ≡ false → done ≡ false → all ≡ false → result ≡ pos 0 -ℤ pos (2 ^ 127) }
+    ensures skip { present ≡ false → (done || all) ≡ true → result ≡ pos (2 ^ 127 - 1) }
+{
+    if present { stamp as i128 * factor as i128 }
+    else if done || all { i128::MAX } else { i128::MIN }
+}
+
+#[total]
+pub fn queue_min(heads: &[i128]) -> i128
+    ensures value { result ≡ specs.earliest (pos (2 ^ 127 - 1)) heads.now }
+    ensures minimum { (i : ℕ) (x : ℤ) → get_elem? heads.now i ≡ Some x → result ≤ℤ x }
+{
+    let mut best = i128::MAX;
+    for &x in heads {
+        if x < best { best = x; }
+    }
+    best
+}
+
+/// Exact time-base conversion. The wide path accepts both full cross-products.
+#[total]
+pub fn retime_stamp(value: i64, a: i64, b: i64, c: i64, d: i64, mode: u8) -> i64
+    ensures missing { value ≡ pos 0 -ℤ pos (2 ^ 63) → result ≡ value }
+    ensures identity { a ≡ c → b ≡ d → result ≡ value }
+    ensures convert {
+        pos 0 -ℤ pos (2 ^ 63) <ℤ value → mode ≤ 2 →
+        (a ≢ c ⊎ b ≢ d) → result ≡ specs.signed-scale value (a *ℤ d) (b *ℤ c) mode
+    }
+{
+    if value == i64::MIN || (a == c && b == d) { return value; }
+    let num = a as i128 * d as i128;
+    let den = b as i128 * c as i128;
+    let negative = ((value < 0) != (num < 0)) != (den < 0);
+    let n = num.unsigned_abs();
+    let divisor = den.unsigned_abs();
+    if n <= u64::MAX as u128 && divisor <= u64::MAX as u128 {
+        rounded_scale(value.unsigned_abs(), n as u64, divisor as u64, negative, mode)
+    } else {
+        wide_scale(value.unsigned_abs(), n, divisor, negative, mode)
+    }
+}
+
+/// Resolve a tied minimum in input order. Both sentinels mean no dispatch.
+#[total]
+pub fn queue_index(heads: &[i128]) -> usize
+    ensures first {
+        (i : ℕ) → i < result → result < length heads.now →
+        get_elem? heads.now i ≢ Some (specs.earliest (pos (2 ^ 127 - 1)) heads.now)
+    }
+    ensures ready {
+        let t = specs.earliest (pos (2 ^ 127 - 1)) heads.now in
+        pos 0 -ℤ pos (2 ^ 127) <ℤ t → t <ℤ pos (2 ^ 127 - 1) → result < length heads.now
+    }
+    ensures bound { result ≤ length heads.now }
+    ensures selected {
+        result < length heads.now →
+        get_elem? heads.now result ≡ Some (specs.earliest (pos (2 ^ 127 - 1)) heads.now)
+    }
+    ensures blocked {
+        specs.earliest (pos (2 ^ 127 - 1)) heads.now ≡ pos 0 -ℤ pos (2 ^ 127) →
+        result ≡ length heads.now
+    }
+{
+    let best = queue_min(heads);
+    if best == i128::MIN || best == i128::MAX { return heads.len(); }
+    let mut i = 0usize;
+    while i < heads.len() {
+        if heads[i] == best { return i; }
+        i += 1;
+    }
+    i
+}
+
+/// A nonzero result converts a stream tick to an exact common clock.
+#[total]
+pub fn common_factor(num: u64, den: u64, clock: u64) -> u64
+    ensures { 0 < result → result * den ≡ num * clock }
+{
+    if den == 0 || clock % den != 0 { return 0; }
+    let f = num as u128 * (clock / den) as u128;
+    if f > u64::MAX as u128 { 0 } else { f as u64 }
 }

@@ -78,7 +78,52 @@ fn sequences() {
     check(a.pos == be.len() * 8 && b.pos == le.len() * 8, "aligned end");
 }
 
+fn compressed_pixels() {
+    let mut raw = vec![(0u8, 0u8, 0u8, 255u8); 125];
+    raw.extend_from_slice(&[(32, 0, 0, 255), (0, 0, 0, 255), (255, 1, 254, 255),
+                            (24, 30, 26, 255), (0, 0, 0, 0), (0, 0, 0, 64), (0, 0, 0, 0)]);
+    let decoded = avproved::compressed_roundtrip(&raw, 12, 11, 4);
+    check(decoded == raw, "compressed file composition");
+    check(avproved::decode_pixels(&[253, 191, 0], 1).len() == 62, "stop after covering run");
+    check(avproved::decode_pixels(&[255, 1, 2, 3, 4], 0).is_empty(), "empty pixel request");
+    check(avproved::read_compressed(&[0; 21], 1).is_empty(), "short file");
+    // All 16,384 LUMA payloads from the initial opaque black pixel.
+    for tag in 128u8..192 {
+        for second in 0u16..256 {
+            let g = tag as i32 - 160;
+            let r = g + (second / 16) as i32 - 8;
+            let b = g + (second % 16) as i32 - 8;
+            let px = (r as u8, g as u8, b as u8, 255u8);
+            let decoded = avproved::decode_pixels(&[tag, second as u8], 1);
+            check(decoded.len() == 1 && decoded[0] == px, "luma wraparound");
+        }
+    }
+}
+
+fn queue_order() {
+    let a = avproved::common_factor(1001, 30000, 90000);
+    let b = avproved::common_factor(1, 90000, 90000);
+    check(a == 3003 && b == 1, "common scale");
+    check(avproved::common_factor(1, 7, 10) == 0, "inexact clock");
+    check(avproved::common_factor(u64::MAX, 1, 2) == 0, "oversized clock");
+    let video = avproved::queue_tick(true, false, false, -1, a);
+    let audio = avproved::queue_tick(true, false, false, -3003, b);
+    let wait = avproved::queue_tick(false, false, false, 0, b);
+    let eof = avproved::queue_tick(false, true, false, 0, b);
+    let flush = avproved::queue_tick(false, false, true, 0, b);
+    let missing = avproved::queue_tick(true, false, false, NOPTS, u64::MAX);
+    check(avproved::queue_index(&[video, audio]) == 0, "stable equal DTS");
+    check(avproved::queue_index(&[video, wait, audio]) == 3, "wait for active stream");
+    check(avproved::queue_index(&[eof, video, flush]) == 1, "drain");
+    check(avproved::queue_index(&[eof, flush]) == 2, "all done");
+    check(avproved::queue_index(&[eof, missing]) == 1, "missing DTS is a packet");
+    check(avproved::queue_index(&[missing, wait]) == 2, "missing DTS still waits");
+    check(avproved::queue_index(&[]) == 0, "no streams");
+}
+
 fn main() {
+    compressed_pixels();
+    queue_order();
     sequences();
     let m = i64::MAX;
     let a = Rational::new(m, m - 1);
@@ -90,6 +135,15 @@ fn main() {
     check(rescale_with(m, a, b, Rounding::Down) == m - 1, "wide floor");
     check(rescale_with(-m, a, b, Rounding::Up) == -m + 1, "wide ceiling");
     check(rescale(m, Rational::new(m, 1), Rational::new(1, m)) == m, "wide saturation");
+    check(rescale(-m, Rational::new(m, 1), Rational::new(1, m)) == i64::MIN, "wide negative saturation");
+    let x = Rational::new(m - 1, m - 7);
+    let y = Rational::new(m - 13, m / 2);
+    // Exact integer division of value * x.num * y.den by x.den * y.num.
+    check(rescale(1234567891234567890, x, y) == 617283945617283946, "190-bit product");
+    check(rescale_with(-1234567891234567890, x, y, Rounding::Down) == -617283945617283947, "190-bit floor");
+    check(avproved::wide_scale(3, 1u128 << 125, 1u128 << 126, true, 2) == -2, "wide tie");
+    let (hi, lo) = avproved::wide_product(u64::MAX, u64::MAX, u64::MAX);
+    check(hi == u128::MAX - 3 * (1u128 << 64) + 3 && lo == u64::MAX, "three full limbs");
     check(avproved::box_next(8, 23, 1, 16) == 8, "short extended header");
     check(avproved::box_next(8, 40, 1, 15) == 8, "undersized extended box");
     check(avproved::box_next(8, 40, 1, u64::MAX) == 40, "extended clip");
@@ -118,6 +172,12 @@ fn main() {
         0,0,0,1, 0,0,0,0, 0,0,0,0, 0,0,0,17, 5,
         0,0,0,0, 0,0,0,0, 6,7,
     ];
+    check(avproved::box_header(&boxes, 0, 35) == (8, 8), "short header bytes");
+    check(avproved::box_header(&boxes[8..], 8, 35) == (16, 25), "wide header bytes");
+    check(avproved::box_header(&boxes[25..], 25, 35) == (8, 35), "EOF header bytes");
+    for len in 0..16 {
+        check(avproved::box_header(&boxes[8..8+len], 8, 35) == (0, 8), "short peek");
+    }
     let ranges = avproved::box_ranges(&boxes, 0, usize::MAX);
     check(ranges.len() == 3, "box count");
     check(ranges[0] == (0, 8, 8) && ranges[1] == (8, 24, 25) && ranges[2] == (25, 33, 35), "box spans");

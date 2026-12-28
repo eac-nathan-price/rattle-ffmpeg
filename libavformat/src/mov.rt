@@ -101,14 +101,15 @@ impl MovDemuxer {
         let mut length = 0i64;
         while source.left() >= 8 {
             let at = source.pos();
-            let h = source.read(8)?;
-            let short = be32(&h, 0);
-            let wide = if short == 1 { source.be64()? } else { 0 };
-            let next = avproved::box_next(at, source.len(), short, wide);
-            if next == at {
+            let h = source.peek(16)?;
+            let (head, next) = avproved::box_header(&h, at, source.len());
+            if head == 0 {
+                if h.len() < 16 && be32(&h, 0) == 1 {
+                    return err("unexpected end of file");
+                }
                 break;
             }
-            let head = source.pos() - at;
+            source.seek(at + head);
             let body = next - source.pos();
             match &h[4..8] {
                 b"ftyp" => {

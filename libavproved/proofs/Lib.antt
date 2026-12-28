@@ -1,6 +1,31 @@
 from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
+from Rattle.avproved.crate.needs use queue_index-returns-clause-ready-goal
+from Rattle.avproved.crate.needs use retime_stamp-returns-clause-convert-goal
+from Rattle.core.specs.Numbers.Int use magnitude
+from Rattle.avproved.crate.needs use queue_min-returns-clause-minimum-goal
+from Rattle.avproved.specs use earliest
+from Rattle.avproved.crate.needs use wide_scale-returns-goal
+from Rattle.avproved.crate.needs use wide_div-returns-then-quotient-clause-quotient-goal, wide_div-loop-left-preserved-goal
+from native.Nat use lt-div-mul-add
+from Rattle.avproved.crate.needs use wide_product-returns-goal
+from Rattle.avproved.specs use extent
+from native.Nat use add-mul, mul-add, mod-add-div', div-le_self
+from Rattle.avproved.crate.needs use write_bits-returns-clause-reconstruct-goal
+from native.List use drop_left
+from native.Nat use div-mul-le_self, mul-le-mul_right, mul-div_cancel, suc-mul
+from Rattle.avproved.specs use restore
+from Rattle.avproved.specs use window, emitted, packed, field
+from native.Nat use pow-add, div-div-eq-div-mul, mod-add-div, mod-eq_of_lt, add-mul-div_right
+from Rattle.avproved.crate.needs use compressed_file-returns-clause-inverse-goal, compressed_roundtrip-returns-goal
+from native.List use take-length, length-take, take_of_length-le
+from Rattle.avproved.crate.needs use decode_pixels-loop-at-preserved-goal, decode_pixels-returns-clause-pixels-goal
+from Rattle.avproved.specs use decode, unpack-tag
+from native.List use drop-eq-get_or-cons, get_or-drop, drop-drop, drop_of_length-le, take-append_of_le
+from Rattle.avproved.crate.needs use encode_pixels-loop-q-preserved-goal
+from Rattle.avproved.crate.needs use recall-returns-goal
+from Rattle.avproved.specs use encode, Pixel, px, norm, slot, same, copies, lookup, save, read, choose, token, flush, after, compress
 from std.List use reverse-cons, reverse-reverse
 from Rattle.avproved.specs use small, green-delta, relative
 from native.Nat use div-mul_cancel, mul_assoc, mul_comm
@@ -123,66 +148,19 @@ qoi_file-returns-clause-tags known lo hi =
   let body = ap payload known.qoi_wrap.ensures.file ∙ strip-file known.args.w known.args.h known.args.ch known.deref.result.now in
   grind
 
-pub record Pixel : Type 0 where
-  pub red : ℕ
-  pub green : ℕ
-  pub blue : ℕ
-  pub alpha : ℕ
-
-abbrev pub px : ℕ → ℕ → ℕ → ℕ → Pixel
-px r g b a = record { red = r; green = g; blue = b; alpha = a }
-
-abbrev pub norm : Pixel → Pixel
-norm p = px (p.red % 256) (p.green % 256) (p.blue % 256) (p.alpha % 256)
-
-abbrev pub slot : Pixel → ℕ
-slot p = (p.red * 3 + p.green * 5 + p.blue * 7 + p.alpha * 11) % 64
-
-abbrev pub same : Pixel → Pixel → Bool
-same p q = eqb p.red q.red && eqb p.green q.green && eqb p.blue q.blue && eqb p.alpha q.alpha
-
 pub equal-pixel : (p q : Pixel) → same p q ≡ true → p ≡ q
-equal-pixel p q h = let e : px p.red p.green p.blue p.alpha ≡ px q.red q.green q.blue q.alpha = grind in e
-
-abbrev pub copies : ℕ → Pixel → List Pixel → List Pixel
-copies zero p xs = xs
-copies (suc k) p xs = p ∷ copies k p xs
-
-abbrev pub lookup : List Pixel → ℕ → Pixel
-lookup cache i = get_or cache i (px 0 0 0 0)
-
-abbrev pub save : List Pixel → Pixel → List Pixel
-save cache p = set cache (slot p) p
-
-
--- Skip payload bytes structurally after consuming a tag and its lookahead.
-unfoldable pub read : ℕ → Pixel → List Pixel → List ℕ → List Pixel
-read _ _ _ [] = []
-read (suc k) p c (t ∷ ts) = read k p c ts
-read zero p c (t ∷ ts) =
-  let x = get_or ts 0 0 in
-  let y = get_or ts 1 0 in
-  let z = get_or ts 2 0 in
-  let emit : ℕ → Pixel → List Pixel = λ k q. q ∷ read k q (save c q) ts in
-  cond (eqb t 255) (emit 4 (px x y z (get_or ts 3 0)))
-  (cond (eqb t 254) (emit 3 (px x y z p.alpha))
-  (cond (ltb t 64) (emit 0 (lookup c t))
-  (cond (ltb t 128) (emit 0 (px ((p.red + t / 16 % 4 + 254) % 256)
-    ((p.green + t / 4 % 4 + 254) % 256) ((p.blue + t % 4 + 254) % 256) p.alpha))
-  (cond (ltb t 192) (emit 1 (px ((p.red + t % 64 + x / 16 + 216) % 256)
-    ((p.green + t % 64 + 224) % 256) ((p.blue + t % 64 + x % 16 + 216) % 256) p.alpha))
-    (copies (t - 191) p (read 0 p (save c p) ts))))))
+equal-pixel p q h = let e : px p.0 p.1 p.2 p.3 ≡ px q.0 q.1 q.2 q.3 = grind in e
 
 pub diff-step : (p : Pixel) (c : List Pixel) (r g b : ℕ) (ts : List ℕ) →
   r < 4 → g < 4 → b < 4 →
-  let q = px ((p.red + r + 254) % 256) ((p.green + g + 254) % 256) ((p.blue + b + 254) % 256) p.alpha in
+  let q = px ((p.0 + r + 254) % 256) ((p.1 + g + 254) % 256) ((p.2 + b + 254) % 256) p.3 in
   read 0 p c ((64 + r * 16 + g * 4 + b) ∷ ts) ≡ q ∷ read 0 q (save c q) ts
 unfolding read
 diff-step p c r g b ts hr hg hb = grind
 
 pub luma-step : (p : Pixel) (c : List Pixel) (r g b : ℕ) (ts : List ℕ) →
   r < 16 → g < 64 → b < 16 →
-  let q = px ((p.red + g + r + 216) % 256) ((p.green + g + 224) % 256) ((p.blue + g + b + 216) % 256) p.alpha in
+  let q = px ((p.0 + g + r + 216) % 256) ((p.1 + g + 224) % 256) ((p.2 + g + b + 216) % 256) p.3 in
   read 0 p c ((128 + g) ∷ (r * 16 + b) ∷ ts) ≡ q ∷ read 0 q (save c q) ts
 unfolding read
 luma-step p c r g b ts hr hg hb =
@@ -191,78 +169,50 @@ luma-step p c r g b ts hr hg hb =
   let d : (r * 16 + b) % 16 ≡ b = omega in
   grind
 
-abbrev pub choose : Bool → Pixel → List Pixel → Pixel → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → List ℕ
-choose primed p c q r g b dg rg bg =
-  let i = slot q in
-  -- RUN updates the decoder cache. The encoder only uses slot 53 after
-  -- a non-RUN token has written it, as in the reference encoder.
-  cond (primed && same (lookup c i) q) (i ∷ [])
-  (cond (eqb p.alpha q.alpha)
-    (cond (ltb r 4 && ltb g 4 && ltb b 4) ((64 + r * 16 + g * 4 + b) ∷ [])
-    (cond (ltb dg 64 && ltb rg 16 && ltb bg 16) ((128 + dg) ∷ (rg * 16 + bg) ∷ [])
-      (254 ∷ q.red ∷ q.green ∷ q.blue ∷ [])))
-    (255 ∷ q.red ∷ q.green ∷ q.blue ∷ q.alpha ∷ []))
-
-abbrev pub token : Bool → Pixel → List Pixel → Pixel → List ℕ
-token primed p c q =
-  let r = small q.red p.red in
-  let g = small q.green p.green in
-  let b = small q.blue p.blue in
-  let dg = green-delta q.green p.green in
-  let rg = relative q.red p.red dg in
-  let bg = relative q.blue p.blue dg in
-  choose (primed || not (eqb (slot q) 53)) p c q r g b dg rg bg
-
 pub idx-step : (p : Pixel) (c : List Pixel) (i : ℕ) (ts : List ℕ) → i < 64 →
   read 0 p c (i ∷ ts) ≡ lookup c i ∷ read 0 (lookup c i) (save c (lookup c i)) ts
 unfolding read
 idx-step p c i ts h = grind
 
 pub literal-step : (p : Pixel) (c : List Pixel) (q : Pixel) (ts : List ℕ) →
-  read 0 p c (255 ∷ q.red ∷ q.green ∷ q.blue ∷ q.alpha ∷ ts) ≡ q ∷ read 0 q (save c q) ts
+  read 0 p c (255 ∷ q.0 ∷ q.1 ∷ q.2 ∷ q.3 ∷ ts) ≡ q ∷ read 0 q (save c q) ts
 unfolding read
 literal-step p c q ts = refl
 
-pub rgb-step : (p : Pixel) (c : List Pixel) (q : Pixel) (ts : List ℕ) → p.alpha ≡ q.alpha →
-  read 0 p c (254 ∷ q.red ∷ q.green ∷ q.blue ∷ ts) ≡ q ∷ read 0 q (save c q) ts
+pub rgb-step : (p : Pixel) (c : List Pixel) (q : Pixel) (ts : List ℕ) → p.3 ≡ q.3 →
+  read 0 p c (254 ∷ q.0 ∷ q.1 ∷ q.2 ∷ ts) ≡ q ∷ read 0 q (save c q) ts
 unfolding read
-rgb-step p c q ts h = ap (λ a. px q.red q.green q.blue a ∷ read 0 (px q.red q.green q.blue a) (save c (px q.red q.green q.blue a)) ts) h
+rgb-step p c q ts h = ap (λ a. px q.0 q.1 q.2 a ∷ read 0 (px q.0 q.1 q.2 a) (save c (px q.0 q.1 q.2 a)) ts) h
 
 pub choose-step : (primed : Bool) (p : Pixel) (c : List Pixel) (q : Pixel) (ts : List ℕ) (r g b dg rg bg : ℕ) →
-  (p.red + r + 254) % 256 ≡ q.red → (p.green + g + 254) % 256 ≡ q.green → (p.blue + b + 254) % 256 ≡ q.blue →
-  (dg < 64 → (p.red + dg + rg + 216) % 256 ≡ q.red) → (p.green + dg + 224) % 256 ≡ q.green →
-  (dg < 64 → (p.blue + dg + bg + 216) % 256 ≡ q.blue) →
+  (p.0 + r + 254) % 256 ≡ q.0 → (p.1 + g + 254) % 256 ≡ q.1 → (p.2 + b + 254) % 256 ≡ q.2 →
+  (dg < 64 → (p.0 + dg + rg + 216) % 256 ≡ q.0) → (p.1 + dg + 224) % 256 ≡ q.1 →
+  (dg < 64 → (p.2 + dg + bg + 216) % 256 ≡ q.2) →
   read 0 p c (choose primed p c q r g b dg rg bg ++ ts) ≡ q ∷ read 0 q (save c q) ts
 choose-step primed p c q ts r g b dg rg bg a d e f j k =
   let i = slot q in
   let h : i < 64 = omega in
-  let eta : px q.red q.green q.blue q.alpha ≡ q = refl in
+  let eta : px q.0 q.1 q.2 q.3 ≡ q = refl in
   grind (literal-step p c q ts, rgb-step p c q ts, idx-step p c i ts, equal-pixel (lookup c i) q, diff-step p c r g b ts, luma-step p c rg dg bg ts)
 
 pub token-step : (primed : Bool) (p : Pixel) (c : List Pixel) (q : Pixel) (ts : List ℕ) →
-  p.red < 256 → p.green < 256 → p.blue < 256 →
-  q.red < 256 → q.green < 256 → q.blue < 256 →
+  p.0 < 256 → p.1 < 256 → p.2 < 256 →
+  q.0 < 256 → q.1 < 256 → q.2 < 256 →
   read 0 p c (token primed p c q ++ ts) ≡ q ∷ read 0 q (save c q) ts
 token-step primed p c q ts pr pg pb qr qg qb =
-  let r = small q.red p.red in
-  let g = small q.green p.green in
-  let b = small q.blue p.blue in
-  let dg = green-delta q.green p.green in
-  let rg = relative q.red p.red dg in
-  let bg = relative q.blue p.blue dg in
-  let a : (p.red + r + 254) % 256 ≡ q.red = omega in
-  let d : (p.green + g + 254) % 256 ≡ q.green = omega in
-  let e : (p.blue + b + 254) % 256 ≡ q.blue = omega in
-  let f : dg < 64 → (p.red + dg + rg + 216) % 256 ≡ q.red = λ small. omega in
-  let j : (p.green + dg + 224) % 256 ≡ q.green = omega in
-  let k : dg < 64 → (p.blue + dg + bg + 216) % 256 ≡ q.blue = λ small. omega in
+  let r = small q.0 p.0 in
+  let g = small q.1 p.1 in
+  let b = small q.2 p.2 in
+  let dg = green-delta q.1 p.1 in
+  let rg = relative q.0 p.0 dg in
+  let bg = relative q.2 p.2 dg in
+  let a : (p.0 + r + 254) % 256 ≡ q.0 = omega in
+  let d : (p.1 + g + 254) % 256 ≡ q.1 = omega in
+  let e : (p.2 + b + 254) % 256 ≡ q.2 = omega in
+  let f : dg < 64 → (p.0 + dg + rg + 216) % 256 ≡ q.0 = λ small. omega in
+  let j : (p.1 + dg + 224) % 256 ≡ q.1 = omega in
+  let k : dg < 64 → (p.2 + dg + bg + 216) % 256 ≡ q.2 = λ small. omega in
   choose-step (primed || not (eqb (slot q) 53)) p c q ts r g b dg rg bg a d e f j k
-
-abbrev pub flush : ℕ → List ℕ → List ℕ
-flush n ts = cond (eqb n 0) ts ((191 + n) ∷ ts)
-
-abbrev pub after : ℕ → Pixel → List Pixel → List Pixel
-after n p c = cond (eqb n 0) c (save c p)
 
 pub run-step : (n : ℕ) (p : Pixel) (c : List Pixel) (ts : List ℕ) → n ≤ 62 →
   read 0 p c (flush n ts) ≡ copies n p (read 0 p (after n p c) ts)
@@ -279,21 +229,12 @@ pub snoc : (n : ℕ) (p : Pixel) (xs : List Pixel) →
 snoc zero p xs = refl
 snoc (suc n) p xs = ap (λ ys. p ∷ ys) (snoc n p xs)
 
-abbrev pub compress : Bool → Pixel → List Pixel → ℕ → List Pixel → List ℕ
-compress primed p c n [] = flush n []
-compress primed p c n (x ∷ xs) =
-  let q = norm x in
-  let d = after n p c in
-  cond (same p q)
-    (cond (eqb n 61) (flush 62 (compress primed p (save c p) 0 xs)) (compress primed p c (suc n) xs))
-    (flush n (token primed p d q ++ compress (primed || eqb (slot q) 53) q (save d q) 0 xs))
-
 pub empty-read : (p : Pixel) (c : List Pixel) → read 0 p c [] ≡ []
 unfolding read
 empty-read p c = refl
 
 pub compressed : (xs : List Pixel) (primed : Bool) (p : Pixel) (c : List Pixel) (n : ℕ) →
-  p.red < 256 → p.green < 256 → p.blue < 256 → n ≤ 61 →
+  p.0 < 256 → p.1 < 256 → p.2 < 256 → n ≤ 61 →
   read 0 p c (compress primed p c n xs) ≡ copies n p (map norm xs)
 compressed [] primed p c n a b d h = run-step n p c [] (omega) ∙ ap (copies n p) (empty-read p (after n p c))
 compressed (x ∷ xs) primed p c n a b d h =
@@ -373,10 +314,6 @@ reduction a b =
   ap (λ n. y * n) (div-mul_cancel g (gcd-dvd_left a b))
 
 -- Queue heads in a common tick unit. Equal times retain the earlier stream.
-abbrev pub earliest : ℤ → List ℤ → ℤ
-earliest t [] = t
-earliest t (x ∷ xs) = earliest (cond (is_below x t) x t) xs
-
 pub no-later : (xs : List ℤ) (t : ℤ) → earliest t xs ≤ℤ t
 no-later [] t = grind
 no-later (x ∷ xs) t = grind (no-later xs x, no-later xs t)
@@ -450,3 +387,352 @@ next-order [] prev t h lower = h
 next-order (x ∷ xs) prev t h lower =
   next-order xs prev (cond (is_below x t) x t) (grind (lower 0 x refl))
     (λ i y found. lower (suc i) y found)
+
+pub recall-returns {𝓁} : recall-returns-goal {𝓁}
+recall-returns known = grind (get_elem?-eq-get_or known.args.cache.now (px 0 0 0 0) {n = known.args.i})
+
+pub encode_pixels-loop-q-preserved {𝓁} : encode_pixels-loop-q-preserved-goal {𝓁}
+encode_pixels-loop-q-preserved known =
+  let q = known.in-Some.field-0.now in
+  let e : norm q ≡ q = grind in
+  let s = known.loop-q in
+  let xs = known.borrow-next.new in
+  let h : s.out ++ compress s.primed s.p s.cache s.run (q ∷ xs) ≡ encode known.args.raw.now = grind in
+  let d = after s.run s.p s.cache in
+  let t = token s.primed s.p d q in
+  let rest = compress (s.primed || eqb (slot q) 53) q (save d q) 0 xs in
+  let no-run = append_assoc s.out t rest in
+  let with-run = append_assoc (s.out ++ ((191 + s.run) ∷ [])) t rest in
+  let flushed = save s.cache s.p in
+  grind (append_assoc s.out (253 ∷ []) (compress s.primed s.p flushed 0 xs),
+         append_assoc s.out ((191 + s.run) ∷ [])
+           (token s.primed s.p flushed q ++
+            compress (s.primed || eqb (slot q) 53) q (save flushed q) 0 xs))
+
+pub skipped : (ts : List ℕ) (p : Pixel) (c : List Pixel) (k : ℕ) →
+  read k p c ts ≡ read 0 p c (drop k ts)
+unfolding read
+skipped [] p c k = grind
+skipped (x ∷ xs) p c zero = refl
+skipped (x ∷ xs) p c (suc k) = skipped xs p c k
+
+pub consume : (p : Pixel) (c : List Pixel) (t : ℕ) (ts : List ℕ) →
+  let u = unpack-tag p c t (get_or ts 0 0) (get_or ts 1 0) (get_or ts 2 0) (get_or ts 3 0) in
+  read 0 p c (t ∷ ts) ≡ copies u.2 u.0 (read u.1 u.0 (save c u.0) ts)
+unfolding read
+consume p c t ts = grind
+
+pub copies-tail : (n : ℕ) (q : Pixel) (xs : List Pixel) →
+  copies n q xs ≡ copies n q [] ++ xs
+copies-tail zero q xs = refl
+copies-tail (suc n) q xs = ap (λ ys. q ∷ ys) (copies-tail n q xs)
+
+pub advance : (wire : List ℕ) (i : ℕ) (p : Pixel) (c : List Pixel) → i < length wire →
+  let u = unpack-tag p c (get_or wire i 0) (get_or wire (i + 1) 0) (get_or wire (i + 2) 0)
+          (get_or wire (i + 3) 0) (get_or wire (i + 4) 0) in
+  read 0 p c (drop i wire) ≡ copies u.2 u.0 [] ++ read 0 u.0 (save c u.0) (drop (i + 1 + u.1) wire)
+advance wire i p c h =
+  let ts = drop (suc i) wire in
+  let t = get_or wire i 0 in
+  let u = unpack-tag p c t (get_or ts 0 0) (get_or ts 1 0) (get_or ts 2 0) (get_or ts 3 0) in
+  let a = ap (read 0 p c) (drop-eq-get_or-cons wire i 0 h) ∙ consume p c t ts ∙
+          copies-tail u.2 u.0 (read u.1 u.0 (save c u.0) ts) in
+  grind (skipped ts u.0 (save c u.0) u.1, drop-drop u.1 (suc i) wire,
+         get_or-drop (suc i) wire 0 0, get_or-drop (suc i) wire 1 0,
+         get_or-drop (suc i) wire 2 0, get_or-drop (suc i) wire 3 0)
+
+pub decode_pixels-loop-at-preserved {𝓁} : decode_pixels-loop-at-preserved-goal {𝓁}
+decode_pixels-loop-at-preserved known =
+  let s = known.loop-at in
+  let u = known.unpack_tag-q.result in
+  let wire = known.args.wire.now in
+  let step = advance wire s.at s.p s.cache (grind) in
+  let rest = read 0 u.0 (save s.cache u.0) (drop known.at.result wire) in
+  grind (append_assoc s.out (copies u.2 u.0 []) rest)
+
+pub decode_pixels-returns-clause-pixels {𝓁} : decode_pixels-returns-clause-pixels-goal {𝓁}
+decode_pixels-returns-clause-pixels known =
+  let s = known.loop-at in
+  let wire = known.args.wire.now in
+  let rest = read 0 s.p s.cache (drop s.at wire) in
+  grind (drop_of_length-le wire {i = s.at}, empty-read s.p s.cache, append-nil s.out,
+         take-append_of_le known.args.limit s.out rest)
+
+pub normalized : (xs : List Pixel) →
+  ((i : ℕ) (q : Pixel) → get_elem? xs i ≡ Some q → norm q ≡ q) → map norm xs ≡ xs
+normalized [] bounded = refl
+normalized (x ∷ xs) bounded =
+  let e = bounded 0 x refl in
+  let h = normalized xs (λ i q found. bounded (suc i) q found) in
+  grind
+
+pub compressed_file-returns-clause-inverse {𝓁} : compressed_file-returns-clause-inverse-goal {𝓁}
+compressed_file-returns-clause-inverse known =
+  let a = known.args in
+  let h = compressed-file a.raw.now a.w a.h a.ch ∙ normalized a.raw.now (λ i q found. grind) in
+  grind
+
+pub compressed_roundtrip-returns {𝓁} : compressed_roundtrip-returns-goal {𝓁}
+compressed_roundtrip-returns known =
+  let xs = known.args.raw.now in
+  let ys = known.read_compressed.result in
+  grind (take-length xs, length-take (length xs) ys, take_of_length-le xs {i = length ys})
+
+-- Flush the whole bytes of a field and read them back with the actual
+-- padded window. Resolve the residual bit count before byte extraction.
+pub shift-pair : (w a b : ℕ) → w / 2 ^ a / 2 ^ b ≡ w / 2 ^ (a + b)
+shift-pair w a b = div-div-eq-div-mul w (2 ^ a) (2 ^ b) ∙
+  ap (λ m. w / m) (sym (pow-add 2 a b))
+
+pub whole : (w n : ℕ) (le : Bool) →
+  emitted w n le ≡ emitted (cond le w (w / 2 ^ (n % 8))) (n - n % 8) le
+whole w n true = grind
+whole w n false =
+  let k = n % 8 in
+  let m = n - k in
+  grind (shift-pair w k (m - 8), shift-pair w k (m - 16),
+         shift-pair w k (m - 24), shift-pair w k (m - 32))
+
+pub bytes-window : (w m : ℕ) (le : Bool) → m % 8 ≡ 0 → m ≤ 32 →
+  window (emitted w m le) 0 le ≡ cond le (w % 2 ^ m) (w % 2 ^ m * 2 ^ (64 - m))
+bytes-window w m true aligned-size bound =
+  let one : window (emitted w 8 true) 0 true ≡ w % 256 = grind in
+  let two : window (emitted w 16 true) 0 true ≡ w % 65536 = grind in
+  let three : window (emitted w 24 true) 0 true ≡ w % 16777216 = grind in
+  let four : window (emitted w 32 true) 0 true ≡ w % 4294967296 = grind in
+  grind
+bytes-window w m false aligned-size bound =
+  let one : window (emitted w 8 false) 0 false ≡ w % 256 * 2 ^ 56 = grind in
+  let two : window (emitted w 16 false) 0 false ≡ w % 65536 * 2 ^ 48 = grind in
+  let three : window (emitted w 24 false) 0 false ≡ w % 16777216 * 2 ^ 40 = grind in
+  let four : window (emitted w 32 false) 0 false ≡ w % 4294967296 * 2 ^ 32 = grind in
+  grind
+
+pub shift-bound : (w m k : ℕ) → w < 2 ^ (m + k) → w / 2 ^ k < 2 ^ m
+shift-bound w m k h =
+  let a : 2 ^ m ≤ w / 2 ^ k → 2 ^ m * 2 ^ k ≤ w / 2 ^ k * 2 ^ k =
+    λ e. mul-le-mul_right (2 ^ k) e in
+  grind (div-mul-le_self w (2 ^ k), pow-add 2 m k)
+
+pub recover : (w n : ℕ) (le : Bool) → n < 40 → w < 2 ^ n →
+  restore (emitted w n le) (cond le (w / 2 ^ (n - n % 8)) (w % 2 ^ (n % 8))) n le ≡ w
+recover w n true short fits-word =
+  let m = n - n % 8 in
+  let e = ap (λ xs. window xs 0 true) (whole w n true) ∙ bytes-window w m true (omega) (omega) in
+  grind (mod-add-div w (2 ^ m))
+recover w n false short fits-word =
+  let k = n % 8 in
+  let m = n - k in
+  let q = w / 2 ^ k in
+  let e = ap (λ xs. window xs 0 false) (whole w n false) ∙ bytes-window q m false (omega) (omega) in
+  let h = mod-eq_of_lt (shift-bound w m k (grind)) in
+  grind (mul-div_cancel q (two-pow-pos (64 - m)), mod-add-div w (2 ^ k))
+
+pub join-bound : (x a y b : ℕ) → x < a → y < b → x * b + y < a * b
+join-bound x a y b h g = grind (mul-le-mul_right b h, suc-mul x b)
+
+pub packed-bound : (acc count width value : ℕ) (le : Bool) → acc < 2 ^ count →
+  packed acc count width value le < 2 ^ (count + width)
+packed-bound acc count width value true h =
+  grind (join-bound (value % 2 ^ width) (2 ^ width) acc (2 ^ count) (mod-lt value (two-pow-pos width)) h, pow-add 2 width count)
+packed-bound acc count width value false h =
+  grind (join-bound acc (2 ^ count) (value % 2 ^ width) (2 ^ width) h (mod-lt value (two-pow-pos width)), pow-add 2 count width)
+
+pub write_bits-returns-clause-reconstruct {𝓁} : write_bits-returns-clause-reconstruct-goal {𝓁}
+write_bits-returns-clause-reconstruct known short legal bounded =
+  let a = known.args in
+  let n = a.count + a.width in
+  let w = packed a.acc a.count a.width a.value a.little in
+  let h = recover w n a.little (omega) (packed-bound a.acc a.count a.width a.value a.little bounded) in
+  grind (two-pow-le-two-pow a.count 8 (omega), drop_left a.out.old (emitted w n a.little))
+
+-- The recovered word gives back the same digit as the sequence model.
+pub recover-digit : (acc count width v : ℕ) (le : Bool) → acc < 2 ^ count →
+  packed acc count width v le / 2 ^ (cond le count 0) % 2 ^ width ≡ v % 2 ^ width
+recover-digit acc count width v true h =
+  grind (add-mul-div_right acc (v % 2 ^ width) (two-pow-pos count), div-eq_of_lt h, mod-mod v (2 ^ width))
+recover-digit acc count width v false h =
+  grind (mul-add-mod_self_right acc (2 ^ width) (v % 2 ^ width), mod-mod v (2 ^ width))
+
+-- Replay the successful source peeks using the cursor equation of box_header.
+abbrev pub headers : ℕ → ℕ → List (List ℕ) → List ℕ
+headers _ _ [] = []
+headers at limit (h ∷ hs) =
+  let n = extent h (limit - at) in
+  n ∷ headers (min (at + n) limit) limit hs
+
+abbrev pub offsets : ℕ → ℕ → List (List ℕ) → List ℕ
+offsets _ _ [] = []
+offsets at limit (h ∷ hs) =
+  let next = min (at + extent h (limit - at)) limit in
+  cond (ltb at next) (at ∷ offsets next limit hs) []
+
+pub replay : (hs : List (List ℕ)) (at limit : ℕ) →
+  offsets at limit hs ≡ visit at limit (headers at limit hs)
+replay [] at limit = refl
+replay (h ∷ hs) at limit =
+  let n = extent h (limit - at) in
+  grind (replay hs (min (at + n) limit) limit)
+
+pub wide_product-returns {𝓁} : wide_product-returns-goal {𝓁}
+wide_product-returns known =
+  let x = known.ab.result in
+  let c = known.args.c in
+  let m = 2 ^ 64 in
+  let h = ap (λ n. n * c) (mod-add-div x m) in
+  grind (add-mul (x % m) (m * (x / m)) c, mul_assoc m (x / m) c, mod-add-div known.low.result m)
+
+-- Bring down one dividend bit. Re-establish quotient * divisor + remainder.
+pub divide-step : (v n d q r i next : ℕ) →
+  q * d + r ≡ v / 2 ^ (i + 1) * n →
+  next ≡ r * 2 + cond (eqb (v / 2 ^ i % 2) 1) n 0 →
+  (q * 2 + next / d) * d + next % d ≡ v / 2 ^ i * n
+divide-step v n d q r i next inv step =
+  let x = v / 2 ^ i in
+  let digit-product : x % 2 * n ≡ cond (eqb (x % 2) 1) n 0 = grind in
+  let e = ap (λ m. m * n) (mod-add-div x 2) in
+  grind (add-mul (x % 2) (2 * (x / 2)) n, mul_assoc 2 (x / 2) n,
+    shift-pair v i 1, mod-add-div' next d, add-mul (q * 2) (next / d) d,
+    mul_comm q 2, mul_assoc 2 q d)
+
+pub wide_div-loop-left-preserved {𝓁} : wide_div-loop-left-preserved-goal {𝓁}
+wide_div-loop-left-preserved known =
+  let a = known.args in
+  let s = known.loop-left in
+  let e = divide-step a.value a.n a.d s.q s.rem known.left.result known.next.result (grind) (grind) in
+  grind
+
+pub cap-prefix : (v n d i q r : ℕ) → 0 < d → q * d + r ≡ v / 2 ^ i * n → q ≤ v * n / d
+cap-prefix v n d i q r h e =
+  let a : v * n / d < q → suc (v * n / d) * d ≤ q * d =
+        λ small. mul-le-mul_right d small in
+  grind (mul-le-mul_right n (div-le_self v (2 ^ i)), lt-div-mul-add {a = v * n} h, suc-mul (v * n / d) d)
+
+pub wide_div-returns-then-quotient-clause-quotient {𝓁} : wide_div-returns-then-quotient-clause-quotient-goal {𝓁}
+wide_div-returns-then-quotient-clause-quotient known hn hd upper =
+  let a = known.args in
+  let s = known.loop-left in
+  let e = divide-step a.value a.n a.d s.q s.rem known.left.result known.next.result (grind) (grind) in
+  grind (cap-prefix a.value a.n a.d known.left.result known.quotient.result (known.next.result % a.d) hd)
+
+pub add-bias : (v d b : ℕ) → 0 < d → (v + b) / d ≡ v / d + (v % d + b) / d
+add-bias v d b h =
+  let e : v + b ≡ v / d * d + (v % d + b) = grind (mod-add-div' v d) in
+  ap (λ x. x / d) e ∙ mul-add-div_right h (v / d) (v % d + b)
+
+pub wide_scale-returns {𝓁} : wide_scale-returns-goal {𝓁}
+wide_scale-returns known hn hd mode =
+  let a = known.args in
+  let e = add-bias (a.value * a.n) a.d known.if-mode-eq2.bias (grind) in
+  grind
+
+pub queue_min-returns-clause-minimum {𝓁} : queue_min-returns-clause-minimum-goal {𝓁}
+queue_min-returns-clause-minimum known i x found =
+  grind (head-order known.args.heads.now (pos (2 ^ 127 - 1)) x i found)
+
+pub retime_stamp-returns-clause-convert {𝓁} : retime_stamp-returns-clause-convert-goal {𝓁}
+retime_stamp-returns-clause-convert known valid mode different =
+  let h : magnitude known.num.result ≤ 2 ^ 126 = grind in
+  let k : magnitude known.den.result ≤ 2 ^ 126 = grind in
+  grind
+
+pub absent : (xs : List ℤ) (t x : ℤ) → t ≢ x →
+  ((i : ℕ) → i < length xs → get_elem? xs i ≢ Some x) → earliest t xs ≢ x
+absent [] t x h none = h
+absent (y ∷ ys) t x h none =
+  absent ys (cond (is_below y t) y t) x (grind (none 0 (omega)))
+    (λ i small. none (suc i) (omega))
+
+pub queue_index-returns-clause-ready {𝓁} : queue_index-returns-clause-ready-goal {𝓁}
+queue_index-returns-clause-ready known active finite =
+  let xs = known.args.heads.now in
+  let t = pos (2 ^ 127 - 1) in
+  let h : length xs ≤ known.loop-i.i → earliest t xs ≢ earliest t xs =
+    λ exhausted. absent xs t (earliest t xs) (grind) (λ i small. grind) in
+  grind
+
+-- The pending register supplies the next byte, zero-padded on the
+-- appropriate side. For an aligned field the extra byte is a zero.
+pub window-snoc : (w m b : ℕ) (le : Bool) → m % 8 ≡ 0 → m ≤ 32 →
+  window (emitted w m le ++ (b ∷ [])) 0 le ≡
+  window (emitted w m le) 0 le + b * 2 ^ (cond le m (56 - m))
+window-snoc w m b true aligned-size bound = grind
+window-snoc w m b false aligned-size bound = grind
+
+pub padding-product : (q r m k : ℕ) → m ≤ 32 → k < 8 →
+  q * 2 ^ (64 - m) + r * 2 ^ (8 - k) * 2 ^ (56 - m) ≡
+  (q * 2 ^ k + r) * 2 ^ (64 - (m + k))
+padding-product q r m k bound small =
+  let s = 64 - (m + k) in
+  grind (mul_assoc r (2 ^ (8 - k)) (2 ^ (56 - m)), pow-add 2 (8 - k) (56 - m),
+         add-mul (q * 2 ^ k) r (2 ^ s), mul_assoc q (2 ^ k) (2 ^ s), pow-add 2 k s)
+
+pub final-window : (w n : ℕ) (le : Bool) → n < 40 → w < 2 ^ n →
+  let k = n % 8 in
+  let b = cond le (w / 2 ^ (n - k)) (w % 2 ^ k * 2 ^ (8 - k)) in
+  window (emitted w n le ++ (b ∷ [])) 0 le ≡ cond le w (w * 2 ^ (64 - n))
+final-window w n true short fits-word =
+  let m = n - n % 8 in
+  let h = window-snoc w m (w / 2 ^ m) true (omega) (omega) in
+  grind (whole w n true, bytes-window w m true (omega) (omega), mod-add-div' w (2 ^ m))
+final-window w n false short fits-word =
+  let k = n % 8 in
+  let m = n - k in
+  let q = w / 2 ^ k in
+  let r = w % 2 ^ k in
+  let a = mod-eq_of_lt (shift-bound w m k (grind)) in
+  let h = window-snoc q m (r * 2 ^ (8 - k)) false (omega) (omega) in
+  let e : q * 2 ^ k + r ≡ w = grind (mod-add-div' w (2 ^ k)) in
+  grind (whole w n false, bytes-window q m false (omega) (omega),
+         padding-product q r m k (omega) (omega))
+
+pub field-readback : (acc count width value : ℕ) (le : Bool) →
+  count < 8 → width ≤ 32 → acc < 2 ^ count →
+  let w = packed acc count width value le in
+  let n = count + width in
+  let k = n % 8 in
+  let b = cond le (w / 2 ^ (n - k)) (w % 2 ^ k * 2 ^ (8 - k)) in
+  field (emitted w n le ++ (b ∷ [])) count width le ≡ value % 2 ^ width
+field-readback acc count width value le short legal bounded =
+  let w = packed acc count width value le in
+  let n = count + width in
+  let h = final-window w n le (omega) (packed-bound acc count width value le bounded) in
+  grind (recover-digit acc count width value le bounded, mul-div_cancel w (two-pow-pos (64 - n)))
+
+-- Observe each prefix through the reader before continuing with the
+-- unpadded register. Padding the snapshot never advances the live cursor.
+abbrev pub legal-fields : List Field → Bool
+legal-fields [] = true
+legal-fields (f ∷ fs) = (f.align || leb f.width 32) && legal-fields fs
+
+abbrev pub snapshots : Bool → ℕ → ℕ → List Field → List ℕ
+snapshots _ _ _ [] = []
+snapshots le cursor acc (f ∷ fs) =
+  let count = cursor % 8 in
+  let width = span cursor f in
+  let w = packed acc count width (cond f.align 0 f.value) le in
+  let n = count + width in
+  let k = n % 8 in
+  let tail = cond le (w / 2 ^ (n - k)) (w % 2 ^ k) in
+  let b = cond le tail (tail * 2 ^ (8 - k)) in
+  field (emitted w n le ++ (b ∷ [])) count width le ∷ snapshots le (cursor + width) tail fs
+
+pub snapshot-sequence : (fs : List Field) (le : Bool) (cursor acc : ℕ) →
+  legal-fields fs ≡ true → acc < 2 ^ (cursor % 8) →
+  snapshots le cursor acc fs ≡ expected cursor fs
+snapshot-sequence [] le cursor acc legal bounded = refl
+snapshot-sequence (f ∷ fs) le cursor acc legal bounded =
+  let count = cursor % 8 in
+  let width = span cursor f in
+  let v = cond f.align 0 f.value in
+  let w = packed acc count width v le in
+  let n = count + width in
+  let k = n % 8 in
+  let tail = cond le (w / 2 ^ (n - k)) (w % 2 ^ k) in
+  let m : (cursor + width) % 8 ≡ k = omega in
+  let fits-word = packed-bound acc count width v le bounded in
+  let fits-tail : tail < 2 ^ ((cursor + width) % 8) =
+    grind (shift-bound w k (n - k) (grind), mod-lt w (two-pow-pos k)) in
+  let head = field-readback acc count width v le (omega) (grind) bounded in
+  let rest = snapshot-sequence fs le (cursor + width) tail (grind) fits-tail in
+  grind
